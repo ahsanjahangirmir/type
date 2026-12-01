@@ -28,8 +28,8 @@ Live: https://type-product-page.vercel.app
 | `src/scripts/theme.ts` | The theme panel. The choice is saved in `localStorage` |
 | `src/scripts/text.ts` | Split-text reveals and scrambled labels |
 | `public/models/type-icon.glb` | The app icon as a 3D model, made in Blender |
-| `public/media/themes/` | The editor in each of the 16 theme looks, used as textures on the window plane |
-| `public/media/shots/` | Feature captures at 1600 and 900 pixels wide |
+| `public/media/themes/` | The editor in each of the 16 theme looks, used as textures on the window plane (2400 wide, and 1200 for phones) |
+| `public/media/shots/` | Feature captures at 2400 and 1200 pixels wide |
 | `public/media/film/` | The product film, its poster, and a muted teaser |
 
 ## Develop
@@ -71,10 +71,12 @@ Scores and notes are in `QA.md`.
 
 ## Performance rules
 
-- The stage renders at most 1.5× device pixels and at most 2560×1440 render pixels. It lowers its own resolution when frames run long.
+- The stage renders at full device resolution, up to 2× and about 6.3 million pixels, so the app captures on the window stay as sharp as the page. If frames run long for more than a second it steps down by 0.25× (never below 1×), and steps back up after five smooth seconds.
+- The fluid wake and its extra render passes run only while the icon is on stage. Elsewhere the scene renders in a single pass.
 - Phones and touch screens (`lite`) skip post-processing, use fewer keycaps, and load the stage after the page is visible and idle.
 - Setup work yields to the browser between steps, and shaders compile before the first frame, so nothing blocks input for long.
-- Theme textures load one at a time while the browser is idle. Only the first ones are fetched up front.
+- Theme textures are decoded off the main thread before they reach the GPU. At most six stay on the GPU, the next theme is fetched ahead of the scroll, and the rest are warmed in the HTTP cache at low priority.
+- Nothing keeps a permanent compositing layer: no `will-change` on split text or cards, shadows are `box-shadow` instead of `drop-shadow` filters, and there is no full-screen blend overlay. During the theme journey the colors switch at once and only the page background fades, so Safari does not re-run style for every element on each frame.
 - Media is WebP with `srcset`, and below-the-fold images are lazy. The film loads only when its section comes near.
 - With reduced motion: no smooth scrolling, no 3D, and every reveal is shown at once.
 

@@ -51,21 +51,30 @@ float sdRound(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return length(
 void main() {
   vec2 uv = (vUv - 0.5) * uPad + 0.5;
   vec2 p = (vUv - 0.5) * uSize * uPad;
-  float d = sdRound(p, uSize * 0.5, uRadius);
-  float inside = 1.0 - smoothstep(-1.0, 1.0, d);
-  vec4 a = texture2D(uA, uv);
-  vec4 b = texture2D(uB, uv);
-  // A noisy wipe from top-left to bottom-right, with a glowing seam in the theme's accent.
-  float n = fbm(uv * vec2(4.0, 2.6) + vec2(uTime * 0.03, 0.0)) * 0.55 + (uv.x * 0.6 + (1.0 - uv.y) * 0.4) * 0.45;
-  float th = uMix * 1.25 - 0.12;
-  float m = smoothstep(th - 0.025, th + 0.025, n);
-  vec4 c = mix(b, a, m);
-  float seam = (1.0 - smoothstep(0.0, 0.035, abs(n - th))) * step(0.001, uMix) * step(uMix, 0.999);
-  c.rgb = mix(c.rgb, uEdge, seam * 0.9);
-  c.a = max(c.a, seam);
-  float ca = c.a * inside;
+  // Derivatives first, so sampling inside the branches below still picks the right mip level.
+  vec2 gx = dFdx(uv), gy = dFdy(uv);
   float sd = sdRound(p + vec2(0.0, uSize.y * 0.035), uSize * 0.5, uRadius);
   float sa = (1.0 - smoothstep(-uSize.y * 0.02, uSize.y * 0.09, sd)) * uShadow;
+  float d = sdRound(p, uSize * 0.5, uRadius);
+  if (d > 1.0 && sa <= 0.0) discard;
+  float inside = 1.0 - smoothstep(-1.0, 1.0, d);
+  vec4 c = vec4(0.0);
+  if (d <= 1.0) {
+    // Between themes: a wipe from top-left to bottom-right, with a glowing seam in the theme's accent.
+    if (uMix <= 0.001) c = textureGrad(uA, uv, gx, gy);
+    else if (uMix >= 0.999) c = textureGrad(uB, uv, gx, gy);
+    else {
+      // Mostly a diagonal sweep; the noise only roughens the edge so the seam reads as a line, not patches.
+      float n = (uv.x * 0.62 + (1.0 - uv.y) * 0.38) * 0.8 + fbm(uv * vec2(3.2, 2.0) + vec2(uTime * 0.03, 0.0)) * 0.2;
+      float th = uMix * 1.16 - 0.06;
+      float m = smoothstep(th - 0.012, th + 0.012, n);
+      c = mix(textureGrad(uB, uv, gx, gy), textureGrad(uA, uv, gx, gy), m);
+      float seam = 1.0 - smoothstep(0.0, 0.022, abs(n - th));
+      c.rgb = mix(c.rgb, uEdge, seam * 0.9);
+      c.a = max(c.a, seam);
+    }
+  }
+  float ca = c.a * inside;
   float alpha = ca + sa * (1.0 - ca);
   vec3 rgb = alpha > 0.0 ? (c.rgb * ca) / alpha : vec3(0.0);
   gl_FragColor = vec4(rgb, alpha * uOpacity);
@@ -164,13 +173,14 @@ export const createStage = async (o: StageOptions) => {
   const coarse = matchMedia('(pointer: coarse)').matches;
   const small = innerWidth < 761;
   const lite = coarse || small;
-  const renderer = new WebGLRenderer({ canvas, alpha: true, antialias: lite, powerPreference: 'high-performance', premultipliedAlpha: true });
+  const renderer = new WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance', premultipliedAlpha: true });
   if (!renderer.capabilities.isWebGL2) throw new Error('WebGL2 is required');
   renderer.setClearColor(0x000000, 0);
   renderer.outputColorSpace = SRGBColorSpace;
   renderer.toneMapping = NoToneMapping;
   const usePost = !lite;
-  let maxDpr = Math.min(1.5, devicePixelRatio || 1);
+  // Full device resolution, so the app's screenshots stay as sharp as the page around them.
+  const maxDpr = Math.min(2, devicePixelRatio || 1);
   let dpr = maxDpr;
   let W = innerWidth, H = innerHeight;
 
@@ -250,21 +260,34 @@ export const createStage = async (o: StageOptions) => {
   await breathe();
   /* ----- the window plane ----- */
   const loader = new TextureLoader();
+  // Screenshots are big (2400 px wide), so only the few in use live on the GPU. Each is decoded off the main
+  // thread before upload, and the least recently used are let go once more than a handful are resident.
   const textures = new Map<string, Promise<Texture>>();
   const ready = new Map<string, Texture>();
+  const lastUsed = new Map<string, number>();
+  const RESIDENT = 6;
   const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  const urlOf = (key: string) => `/media/themes/${key}${lite ? '-1200' : ''}.webp`;
   const tex = (key: string) => {
     let p = textures.get(key);
     if (!p) {
-      p = loader.loadAsync(`/media/themes/${key}.webp`).then(t => {
+      p = loader.loadAsync(urlOf(key)).then(async t => {
+        await (t.image as HTMLImageElement).decode?.().catch(() => {});
         t.colorSpace = SRGBColorSpace; t.anisotropy = maxAniso;
         renderer.initTexture(t);
         ready.set(key, t);
+        lastUsed.set(key, now);
         return t;
       });
+      p.catch(() => textures.delete(key));
       textures.set(key, p);
     }
     return p;
+  };
+  const evict = (keep: Set<string>) => {
+    if (ready.size <= RESIDENT) return;
+    const old = [...ready.keys()].filter(k => !keep.has(k)).sort((a, b) => (lastUsed.get(a) ?? 0) - (lastUsed.get(b) ?? 0));
+    for (const k of old.slice(0, ready.size - RESIDENT)) { ready.get(k)!.dispose(); ready.delete(k); textures.delete(k); }
   };
   const blank = new Texture();
   const winMat = new ShaderMaterial({
@@ -300,7 +323,7 @@ export const createStage = async (o: StageOptions) => {
   /* ----- sizing ----- */
   const resize = () => {
     W = innerWidth; H = innerHeight;
-    const cap = Math.sqrt((2560 * 1440) / (W * H));
+    const cap = Math.sqrt((3072 * 2048) / (W * H));
     const r = Math.min(dpr, cap);
     renderer.setPixelRatio(r);
     renderer.setSize(W, H, true);
@@ -405,7 +428,8 @@ export const createStage = async (o: StageOptions) => {
   const X = new Vector3(1, 0, 0);
   const iconRot = new Vector2();
   let spin = 0, spinVel = 0;
-  let frameAvg = 16, slowFrames = 0;
+  let frameAvg = 16, slowFor = 0, fastFor = 0;
+  let wakeOn = false;
 
   const flipAngle = (flipAt: number) => { const t = (now - flipAt) / FLIP; return t <= 0 || t >= 1 ? 0 : easeIO(t) * Math.PI * 2; };
 
@@ -593,6 +617,11 @@ export const createStage = async (o: StageOptions) => {
         } else { fromK = o.journey.from; toK = o.journey.to; mix = o.journey.mix; }
         if (!ready.has(fromK)) void tex(fromK);
         if (!ready.has(toK)) void tex(toK);
+        // Have the next look on the GPU before the scroll reaches it.
+        const ahead = o.journeyKeys[Math.min(o.journeyKeys.length - 1, o.journeyKeys.indexOf(toK) + 1)];
+        if (ahead && !textures.has(ahead)) void tex(ahead);
+        lastUsed.set(fromK, now); lastUsed.set(toK, now);
+        if (ready.size > RESIDENT) evict(new Set([fromK, toK, ahead, meetFrom, meetTo]));
         const tA = ready.get(fromK) ?? ready.get(toK) ?? blank, tB = ready.get(toK) ?? tA;
         winMat.uniforms.uA.value = tA; winMat.uniforms.uB.value = tB; winMat.uniforms.uMix.value = mix;
         winMat.uniforms.uOpacity.value = smooth(-0.1, 0.4, 1 - Math.abs(cy - 0.5)) * (tA === blank ? 0 : 1);
@@ -601,7 +630,10 @@ export const createStage = async (o: StageOptions) => {
     }
 
     /* render */
-    if (rtScene && velA && velB) {
+    const wake = !!(rtScene && velA && velB && A);
+    if (wake && !wakeOn) { for (const rt of [velA!, velB!]) { renderer.setRenderTarget(rt); renderer.clear(); } renderer.setRenderTarget(null); }
+    wakeOn = wake;
+    if (wake && rtScene && velA && velB) {
       velMat.uniforms.uPrev.value = velA.texture;
       velMat.uniforms.uMouse.value.set(mouse.x / W, 1 - mouse.y / H);
       velMat.uniforms.uDelta.value.set(mouseActive ? mouseVel.x : 0, mouseActive ? -mouseVel.y : 0);
@@ -619,10 +651,12 @@ export const createStage = async (o: StageOptions) => {
       renderer.render(scene, camera);
     }
 
-    // If frames run long for a while, render fewer pixels.
+    // If frames run long for a second or more, render fewer pixels; when they're quick again, come back up.
     frameAvg = lerp(frameAvg, dtMs, 0.05);
-    slowFrames = frameAvg > 24 ? slowFrames + 1 : 0;
-    if (slowFrames > 90 && dpr > 0.8) { dpr = Math.max(0.75, dpr - 0.25); slowFrames = 0; resize(); }
+    slowFor = frameAvg > 22 ? slowFor + dtMs : 0;
+    fastFor = frameAvg < 13 ? fastFor + dtMs : 0;
+    if (slowFor > 1200 && dpr > 1) { dpr = Math.max(1, dpr - 0.25); slowFor = 0; resize(); }
+    else if (fastFor > 5000 && dpr < maxDpr) { dpr = Math.min(maxDpr, dpr + 0.25); fastFor = 0; resize(); }
   };
 
   // Warm every shader up while the preloader holds the last 30%.
@@ -635,10 +669,10 @@ export const createStage = async (o: StageOptions) => {
   const spent = performance.now() - t0;
   if (spent < 250) await new Promise(r => setTimeout(r, 250 - spent));
 
-  // Fetch the rest of the theme screenshots in the background, one at a time.
+  // Warm the browser cache with the rest of the screenshots, one at a time, without putting them on the GPU.
   const rest = o.journeyKeys.filter(k => !textures.has(k));
   const idle = (fn: () => void) => ('requestIdleCallback' in window ? (window as Window & { requestIdleCallback: (cb: () => void) => void }).requestIdleCallback(fn) : setTimeout(fn, 200));
-  const pump = () => { const k = rest.shift(); if (k) tex(k).finally(() => idle(pump)); };
+  const pump = () => { const k = rest.shift(); if (k) fetch(urlOf(k), { priority: 'low' } as RequestInit).catch(() => {}).finally(() => idle(pump)); };
   idle(pump);
 
   return {

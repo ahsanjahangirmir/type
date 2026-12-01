@@ -20,7 +20,7 @@ It also uses the real app icon. The user asked for a fun, immersive 3D experienc
 
 Writing in Type means choosing the room you write in. The page becomes those rooms. The visitor scrolls through all sixteen looks, and the whole page (background, ink, accent, selection) changes with each one. Afterwards the page goes back to the visitor's own choice, which they can change at any time from the nav.
 
-- **Signature moment:** a pinned scroll where a 3D window carries the editor through every theme. Each look dissolves into the next along a noisy seam lit in the accent color, and the page around it re-themes in step.
+- **Signature moment:** a pinned scroll where a 3D window carries the editor through every theme. Each look wipes into the next along a diagonal seam lit in the accent color, and the page around it re-themes in step.
 - **Feeling:** play first, then calm. The keycaps are a toy, and the writing surface is quiet.
 - **Motion verb:** settle. Things arrive with weight and come to rest.
 
@@ -67,7 +67,7 @@ The stage is one fixed WebGL2 canvas behind the page. It holds:
 - the app icon, modeled in Blender and exported as GLB, with its caret blinking
 - instanced keycaps that carry real glyphs from a canvas atlas
 - the window plane, with a dissolve shader, rounded corners and a shadow
-- post-processing: MSAA, a velocity buffer for the wake, and an RGB split
+- post-processing while the icon is on stage: MSAA, a velocity buffer for the wake, and an RGB split
 
 Each section's anchor element tells the stage where its objects should sit, so the layout stays in CSS. If WebGL2 is missing, the stage fails, or reduced motion is on, the page uses still images and nothing else changes.
 

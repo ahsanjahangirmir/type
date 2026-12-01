@@ -1,7 +1,8 @@
 ---
 import Base from '../layouts/Base.astro';
 import { site, themes, boardList, pages, smallThings } from '../data/site';
-const shot = (name: string) => ({ src: `/media/shots/${name}.webp`, srcset: `/media/shots/${name}-900.webp 900w, /media/shots/${name}.webp 1600w` });
+const shot = (name: string) => ({ src: `/media/shots/${name}-1200.webp`, srcset: `/media/shots/${name}-1200.webp 1200w, /media/shots/${name}.webp 2400w` });
+const themeImg = (key: string) => ({ src: `/media/themes/${key}-1200.webp`, srcset: `/media/themes/${key}-1200.webp 1200w, /media/themes/${key}.webp 2400w` });
 const keeper = {
   title: 'The keeper',
   sections: [
@@ -24,7 +25,6 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
   </div>
 
   <canvas class="gl" aria-hidden="true"></canvas>
-  <div class="grain" aria-hidden="true"></div>
 
   <header class="nav" data-nav>
     <a class="wordmark" href="#top" aria-label="Type, back to the top">
@@ -85,7 +85,7 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
       </div>
       <div class="window-stage">
         <div class="window-anchor" data-gl-window="meet">
-          <img class="gl-fallback" src="/media/themes/ink-dark.webp" width="1600" height="1000" alt="Type’s window in its Ink theme: notebooks on the left, a page called A little room to think in the middle, and a word count at the bottom." loading="lazy" />
+          <img class="gl-fallback" {...themeImg('ink-dark')} sizes="(max-width: 1080px) 92vw, 60vw" width="2400" height="1500" alt="Type’s window in its Ink theme: notebooks on the left, a page called A little room to think in the middle, and a word count at the bottom." loading="lazy" decoding="async" />
           <ul class="callouts" aria-label="Parts of the window">
             <li style="--x:9%;--y:22%" data-callout><b>Notebooks</b><span>are folders</span></li>
             <li style="--x:30%;--y:47%" data-callout><b>Pages</b><span>are Markdown files</span></li>
@@ -104,7 +104,7 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
           <h2 class="display-sm">Eight rooms to write in.<br /><em>Lights on, or off.</em></h2>
         </div>
         <div class="window-anchor themes-anchor" data-gl-window="themes">
-          <img class="gl-fallback" src="/media/themes/paper-light.webp" width="1600" height="1000" alt="Type in its Paper theme." loading="lazy" />
+          <img class="gl-fallback" {...themeImg('paper-light')} sizes="(max-width: 1080px) 92vw, 60vw" width="2400" height="1500" alt="Type in its Paper theme." loading="lazy" decoding="async" />
         </div>
         <ol class="theme-names" aria-label="Type’s themes">
           {themes.map((t, i) => <li data-theme-name-item={i}><span class="tn-index">0{i + 1}</span><span class="tn-label">{t.label}</span><span class="tn-line">{t.line}</span></li>)}
@@ -161,8 +161,8 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
         </div>
       </div>
       <div class="pair">
-        <figure class="shot tilt" data-reveal><img {...shot('formatbar')} sizes="(max-width: 800px) 92vw, 46vw" width="1600" height="1000" alt="A selection in Type with the format bar above it: text style, bold, italic, strikethrough, highlight, link and list buttons." loading="lazy" /><figcaption><b>A bar over your selection</b> Bold, italic, highlight, links and lists, right where you’re looking.</figcaption></figure>
-        <figure class="shot tilt" data-reveal><img {...shot('focus-keeper-ink')} sizes="(max-width: 800px) 92vw, 46vw" width="1600" height="1000" alt="Focus mode in the Ink theme: every paragraph is dimmed except the one being written." loading="lazy" /><figcaption><b>Focus mode</b> Everything dims except the paragraph you’re in.</figcaption></figure>
+        <figure class="shot tilt" data-reveal><img {...shot('formatbar')} sizes="(max-width: 800px) 92vw, 46vw" width="2400" height="1500" alt="A selection in Type with the format bar above it: text style, bold, italic, strikethrough, highlight, link and list buttons." loading="lazy" decoding="async" /><figcaption><b>A bar over your selection</b> Bold, italic, highlight, links and lists, right where you’re looking.</figcaption></figure>
+        <figure class="shot tilt" data-reveal><img {...shot('focus-keeper-ink')} sizes="(max-width: 800px) 92vw, 46vw" width="2400" height="1500" alt="Focus mode in the Ink theme: every paragraph is dimmed except the one being written." loading="lazy" decoding="async" /><figcaption><b>Focus mode</b> Everything dims except the paragraph you’re in.</figcaption></figure>
       </div>
     </section>
 
@@ -189,7 +189,7 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
               </div>
             ))}
           </div>
-          <img class="outline-shot" data-outline-shot src="/media/shots/outline-fold-900.webp" width="900" height="563" alt="Type with two sections of a story folded under their headings, each showing how many lines it holds." loading="lazy" />
+          <img class="outline-shot" data-outline-shot {...shot('outline-fold')} sizes="(max-width: 1080px) 0px, 30vw" width="2400" height="1500" alt="Type with two sections of a story folded under their headings, each showing how many lines it holds." loading="lazy" decoding="async" />
         </div>
       </div>
     </section>
@@ -212,7 +212,7 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
           ))}
         </div>
       </div>
-      <figure class="shot wide" data-reveal><img {...shot('board-drag-glacier-dark')} sizes="(max-width: 800px) 92vw, 80vw" width="1600" height="1000" alt="A board in the Glacier theme, dark, with a card lifted mid-drag between the Writing and Editing columns." loading="lazy" /><figcaption><b>Drag cards between columns.</b> Collapsed columns and folded cards are remembered.</figcaption></figure>
+      <figure class="shot wide" data-reveal><img {...shot('board-drag-glacier-dark')} sizes="(max-width: 800px) 92vw, 80vw" width="2400" height="1500" alt="A board in the Glacier theme, dark, with a card lifted mid-drag between the Writing and Editing columns." loading="lazy" decoding="async" /><figcaption><b>Drag cards between columns.</b> Collapsed columns and folded cards are remembered.</figcaption></figure>
     </section>
 
     <!-- DIAGRAMS -->
@@ -233,9 +233,9 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
 
     <section class="dia-shots section" data-stage="diagrams-after">
       <div class="trio">
-        <figure class="shot" data-reveal><img {...shot('diagram-mind-rosewood-dark')} sizes="(max-width: 800px) 92vw, 31vw" width="1600" height="1000" alt="A mind map of a story drawn in Type’s Rosewood theme, dark." loading="lazy" /><figcaption><b>Mind maps</b> in Rosewood</figcaption></figure>
-        <figure class="shot" data-reveal><img {...shot('diagram-timeline-glacier')} sizes="(max-width: 800px) 92vw, 31vw" width="1600" height="1000" alt="A timeline of a writing year drawn in the Glacier theme." loading="lazy" /><figcaption><b>Timelines</b> in Glacier</figcaption></figure>
-        <figure class="shot" data-reveal><img {...shot('diagram-editor')} sizes="(max-width: 800px) 92vw, 31vw" width="1600" height="1000" alt="Type’s diagram editor: Mermaid code on the left and the drawn flowchart on the right." loading="lazy" /><figcaption><b>A live editor</b> beside the code</figcaption></figure>
+        <figure class="shot" data-reveal><img {...shot('diagram-mind-rosewood-dark')} sizes="(max-width: 800px) 92vw, 31vw" width="2400" height="1500" alt="A mind map of a story drawn in Type’s Rosewood theme, dark." loading="lazy" decoding="async" /><figcaption><b>Mind maps</b> in Rosewood</figcaption></figure>
+        <figure class="shot" data-reveal><img {...shot('diagram-timeline-glacier')} sizes="(max-width: 800px) 92vw, 31vw" width="2400" height="1500" alt="A timeline of a writing year drawn in the Glacier theme." loading="lazy" decoding="async" /><figcaption><b>Timelines</b> in Glacier</figcaption></figure>
+        <figure class="shot" data-reveal><img {...shot('diagram-editor')} sizes="(max-width: 800px) 92vw, 31vw" width="2400" height="1500" alt="Type’s diagram editor: Mermaid code on the left and the drawn flowchart on the right." loading="lazy" decoding="async" /><figcaption><b>A live editor</b> beside the code</figcaption></figure>
       </div>
     </section>
 
@@ -254,9 +254,9 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
         <script type="application/json" data-pages set:html={JSON.stringify(pages)}></script>
       </div>
       <div class="trio">
-        <figure class="shot" data-reveal><img {...shot('search-rain')} sizes="(max-width: 800px) 92vw, 31vw" width="1600" height="1000" alt="Type’s sidebar search for the word rain, listing matching pages across two notebooks with the word highlighted." loading="lazy" /><figcaption><b>Search every page</b><kbd>⌥⌘F</kbd></figcaption></figure>
-        <figure class="shot" data-reveal><img {...shot('link-preview')} sizes="(max-width: 800px) 92vw, 31vw" width="1600" height="1000" alt="A link to the Reading list page with a hover card previewing its first lines." loading="lazy" /><figcaption><b>Page links with previews</b><kbd>[[</kbd></figcaption></figure>
-        <figure class="shot" data-reveal><img {...shot('item-zoom')} sizes="(max-width: 800px) 92vw, 31vw" width="1600" height="1000" alt="A reading list zoomed into one bullet, with breadcrumbs at the top showing the way back." loading="lazy" /><figcaption><b>Back and forward</b><kbd>⌘[ ⌘]</kbd></figcaption></figure>
+        <figure class="shot" data-reveal><img {...shot('search-rain')} sizes="(max-width: 800px) 92vw, 31vw" width="2400" height="1500" alt="Type’s sidebar search for the word rain, listing matching pages across two notebooks with the word highlighted." loading="lazy" decoding="async" /><figcaption><b>Search every page</b><kbd>⌥⌘F</kbd></figcaption></figure>
+        <figure class="shot" data-reveal><img {...shot('link-preview')} sizes="(max-width: 800px) 92vw, 31vw" width="2400" height="1500" alt="A link to the Reading list page with a hover card previewing its first lines." loading="lazy" decoding="async" /><figcaption><b>Page links with previews</b><kbd>[[</kbd></figcaption></figure>
+        <figure class="shot" data-reveal><img {...shot('item-zoom')} sizes="(max-width: 800px) 92vw, 31vw" width="2400" height="1500" alt="A reading list zoomed into one bullet, with breadcrumbs at the top showing the way back." loading="lazy" decoding="async" /><figcaption><b>Back and forward</b><kbd>⌘[ ⌘]</kbd></figcaption></figure>
       </div>
     </section>
 
@@ -278,7 +278,7 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
         </div>
       </div>
       <div class="deck" data-deck>
-        {['font-sans', 'font-rounded', 'font-mono', 'font-custom'].map((n, i) => <figure class="shot deck-card" style={`--i:${i}`}><img {...shot(n)} sizes="(max-width: 800px) 80vw, 40vw" width="1600" height="1000" alt={['The page set in SF, Type’s sans.', 'The page set in SF Rounded, in the Glacier theme.', 'The page set in SF Mono, in Graphite dark.', 'The page set in Baskerville, in Sepia.'][i]} loading="lazy" /></figure>)}
+        {['font-sans', 'font-rounded', 'font-mono', 'font-custom'].map((n, i) => <figure class="shot deck-card" style={`--i:${i}`}><img {...shot(n)} sizes="(max-width: 800px) 80vw, 40vw" width="2400" height="1500" alt={['The page set in SF, Type’s sans.', 'The page set in SF Rounded, in the Glacier theme.', 'The page set in SF Mono, in Graphite dark.', 'The page set in Baskerville, in Sepia.'][i]} loading="lazy" decoding="async" /></figure>)}
       </div>
     </section>
 
@@ -317,9 +317,9 @@ Some mornings the words arrive all at once. Most mornings they need <span class=
         </div>
       </div>
       <div class="trio things-shots">
-        <figure class="shot" data-reveal><img {...shot('table-characters')} sizes="(max-width: 800px) 92vw, 31vw" width="1600" height="1000" alt="A Characters page with a three-column table of names, roles and wants." loading="lazy" /><figcaption><b>Real tables</b><kbd>Tab</kbd></figcaption></figure>
-        <figure class="shot" data-reveal><img {...shot('comment-scroll')} sizes="(max-width: 800px) 92vw, 31vw" width="1600" height="1000" alt="A page with a checked-off checklist, a highlighted line and a tinted private comment." loading="lazy" /><figcaption><b>Checklists, highlights, comments</b><kbd>⇧⌘M</kbd></figcaption></figure>
-        <figure class="shot" data-reveal><img {...shot('link-suggest')} sizes="(max-width: 800px) 92vw, 31vw" width="1600" height="1000" alt="Typing a page link, with a suggestion for the Reading list page in the Field Notes notebook." loading="lazy" /><figcaption><b>Links that finish themselves</b><kbd>[[</kbd></figcaption></figure>
+        <figure class="shot" data-reveal><img {...shot('table-characters')} sizes="(max-width: 800px) 92vw, 31vw" width="2400" height="1500" alt="A Characters page with a three-column table of names, roles and wants." loading="lazy" decoding="async" /><figcaption><b>Real tables</b><kbd>Tab</kbd></figcaption></figure>
+        <figure class="shot" data-reveal><img {...shot('comment-scroll')} sizes="(max-width: 800px) 92vw, 31vw" width="2400" height="1500" alt="A page with a checked-off checklist, a highlighted line and a tinted private comment." loading="lazy" decoding="async" /><figcaption><b>Checklists, highlights, comments</b><kbd>⇧⌘M</kbd></figcaption></figure>
+        <figure class="shot" data-reveal><img {...shot('link-suggest')} sizes="(max-width: 800px) 92vw, 31vw" width="2400" height="1500" alt="Typing a page link, with a suggestion for the Reading list page in the Field Notes notebook." loading="lazy" decoding="async" /><figcaption><b>Links that finish themselves</b><kbd>[[</kbd></figcaption></figure>
       </div>
       <ul class="things" aria-label="Small things, thought through">
         {smallThings.map(t => <li data-reveal><b>{t.title}</b><span>{t.text}</span><kbd>{t.key}</kbd></li>)}
@@ -342,7 +342,7 @@ Some mornings the words arrive all at once. Most mornings they need <span class=
 
     <!-- FINALE -->
     <section class="finale" data-stage="finale">
-      <div class="finale-icon-anchor" data-gl-icon="finale" aria-hidden="true"><img class="gl-fallback" src="/media/icon.webp" srcset="/media/icon-400.webp 400w, /media/icon.webp 768w" sizes="(max-width: 760px) 60vw, min(34vh, 380px)" width="768" height="768" alt="" loading="lazy" /></div>
+      <div class="finale-icon-anchor" data-gl-icon="finale" aria-hidden="true"><img class="gl-fallback" src="/media/icon.webp" srcset="/media/icon-400.webp 400w, /media/icon.webp 768w" sizes="(max-width: 760px) 60vw, min(34vh, 380px)" width="768" height="768" alt="" loading="lazy" decoding="async" /></div>
       <h2 class="finale-title"><span class="line"><span data-split="chars">Free. Open.</span></span><span class="line"><span data-split="chars">Yours.</span></span></h2>
       <p class="lede center" data-reveal>Type is free to use and its source is on GitHub. Read it, build it with Xcode, and make it yours.</p>
       <div class="finale-ctas" data-reveal>

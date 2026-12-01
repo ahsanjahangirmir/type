@@ -50,7 +50,12 @@ export const initThemes = (glOn: () => boolean) => {
         if (journey.active) borrow(st8.id, st8.mode);
         if (note) note.textContent = st8.mode === 'light' ? 'Light' : 'Dark';
         showName(Math.floor(look / 2));
-        if (!glOn() && fallback) fallback.src = `/media/themes/${st8.key}.webp`;
+        if (!glOn() && fallback) {
+          // Decode the next look before swapping it in, so the swap never stalls the scroll.
+          const url = `/media/themes/${st8.key}-1200.webp`, want = look;
+          const img = new Image(); img.src = url;
+          img.decode().catch(() => {}).then(() => { if (shown === want) { fallback.srcset = ''; fallback.src = url; } });
+        }
         play('key', { gain: 0.5 });
       }
       rail.forEach((r, k) => r.style.setProperty('--p', String(clamp(s / 2 - k))));
@@ -85,7 +90,8 @@ export const initOutline = (reduced: boolean) => {
     steps.forEach((li, k) => li.classList.toggle('is-active', k === i));
     if (shot) {
       gsap.to(shot, { opacity: 0, y: 12, duration: 0.25, ease: EASE_UI, onComplete: () => {
-        shot.src = `/media/shots/${shots[i]}-900.webp`;
+        shot.srcset = `/media/shots/${shots[i]}-1200.webp 1200w, /media/shots/${shots[i]}.webp 2400w`;
+        shot.src = `/media/shots/${shots[i]}-1200.webp`;
         gsap.to(shot, { opacity: 1, y: 0, duration: 0.6, ease: EASE });
       } });
     }
@@ -101,7 +107,7 @@ export const initOutline = (reduced: boolean) => {
     .addLabel('zoom', 1.8)
     .to([title, sections[0], sections[1]], { opacity: 0, y: -30, height: 0, marginTop: 0, marginBottom: 0, stagger: 0.06, duration: 0.9 }, 'zoom')
     .fromTo(crumbs, { opacity: 0, y: -8 }, { opacity: 1, y: 0, duration: 0.6 }, 'zoom+=0.4')
-    .to(sections[2], { scale: 1.12, transformOrigin: '0% 0%', y: 18, duration: 1.1 }, 'zoom')
+    .to(sections[2], { scale: 1.08, width: '92%', transformOrigin: '0% 0%', y: 18, duration: 1.1 }, 'zoom')
     // Move a paragraph up, as one edit.
     .addLabel('move', 3.6)
     .to(p2, { '--wash': 1, duration: 0.3 }, 'move')
@@ -112,11 +118,11 @@ export const initOutline = (reduced: boolean) => {
 
   const mm = gsap.matchMedia();
   mm.add('(min-width: 1081px)', () => {
-    ScrollTrigger.create({ trigger: stage, start: 'top top', end: 'bottom bottom', scrub: 0.6, animation: tl,
+    ScrollTrigger.create({ trigger: stage, start: 'top top', end: 'bottom bottom', scrub: true, animation: tl,
       onUpdate: st => setStep(st.progress < 0.36 ? 0 : st.progress < 0.68 ? 1 : 2) });
   });
   mm.add('(max-width: 1080px)', () => {
-    ScrollTrigger.create({ trigger: page, start: 'top 75%', end: 'bottom 10%', scrub: 0.6, animation: tl,
+    ScrollTrigger.create({ trigger: page, start: 'top 75%', end: 'bottom 10%', scrub: true, animation: tl,
       onUpdate: st => setStep(st.progress < 0.36 ? 0 : st.progress < 0.68 ? 1 : 2) });
   });
   setStep(0);
@@ -149,7 +155,7 @@ export const initBoard = (reduced: boolean) => {
     }, { x: 0, y: 0, rotate: 0, opacity: 1, scale: 1, ease: 'power3.out', duration: 1 }, i * 0.11);
     tl.to(lineFor.get(el)!, { color: 'var(--accent)', duration: 0.2, yoyo: true, repeat: 1 }, i * 0.11);
   });
-  ScrollTrigger.create({ trigger: wrap, start: 'top 82%', end: 'top 22%', scrub: 0.8, animation: tl, invalidateOnRefresh: true });
+  ScrollTrigger.create({ trigger: wrap, start: 'top 82%', end: 'top 22%', scrub: true, animation: tl, invalidateOnRefresh: true });
 
   // Every so often a card is dragged to the next column, the way you'd do it in the app.
   const card = $('[data-board-card="1-1"]', wrap);
@@ -420,7 +426,7 @@ export const initFonts = (reduced: boolean) => {
     const off = k - (cards.length - 1) / 2;
     tl.fromTo(c, { xPercent: -50, x: 0, y: 60, rotate: 0, rotateX: 24 }, { xPercent: -50, x: () => off * Math.min(innerWidth * 0.15, 220), y: Math.abs(off) * 26, rotate: off * 5, rotateX: 0, ease: 'power2.out', duration: 1 }, 0);
   });
-  ScrollTrigger.create({ trigger: deck, start: 'top 90%', end: 'center 45%', scrub: 0.7, animation: tl, invalidateOnRefresh: true });
+  ScrollTrigger.create({ trigger: deck, start: 'top 90%', end: 'center 45%', scrub: true, animation: tl, invalidateOnRefresh: true });
   cards.forEach(c => {
     c.addEventListener('pointerenter', () => gsap.to(c, { y: '-=24', scale: 1.04, zIndex: 5, duration: 0.5, ease: EASE }));
     c.addEventListener('pointerleave', () => gsap.to(c, { y: '+=24', scale: 1, zIndex: 0, duration: 0.6, ease: EASE }));
@@ -502,6 +508,13 @@ export const initMeet = (reduced: boolean) => {
     trigger: '[data-gl-window="meet"]', start: 'top 45%',
     onEnter: () => gsap.to(callouts, { opacity: 1, scale: 1, y: 0, duration: 0.8, stagger: 0.12, ease: 'back.out(1.8)' }),
     onLeaveBack: () => gsap.to(callouts, { opacity: 0, scale: 0.8, y: 12, duration: 0.4, stagger: 0.04, ease: EASE_UI }),
+  });
+  // The window glides on into the theme journey; the callouts stay behind, so they leave first.
+  const list = callouts[0].parentElement!;
+  ScrollTrigger.create({
+    trigger: '[data-gl-window="meet"]', start: 'bottom 62%',
+    onEnter: () => gsap.to(list, { opacity: 0, y: -16, duration: 0.45, ease: EASE_UI, overwrite: true }),
+    onLeaveBack: () => gsap.to(list, { opacity: 1, y: 0, duration: 0.6, ease: EASE, overwrite: true }),
   });
 };
 

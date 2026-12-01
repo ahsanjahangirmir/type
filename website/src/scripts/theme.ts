@@ -46,13 +46,16 @@ export const choose = (id: string, mode: Mode = chosen.mode) => {
   chosen = { id, mode };
   try { localStorage.setItem(KEY_T, id); localStorage.setItem(KEY_M, mode); } catch { /* ignore */ }
   borrowed = false;
+  root.classList.remove('borrowed');
   apply(id, mode);
   syncControls();
 };
 
 /** The theme journey shows a theme without saving it. */
-export const borrow = (id: string, mode: Mode) => { borrowed = true; apply(id, mode); };
-export const giveBack = () => { if (!borrowed) return; borrowed = false; apply(chosen.id, chosen.mode); };
+// While borrowed, the colors switch at once and only the page behind fades (html.borrowed): fading every color
+// on every theme step restyles the whole page each frame, which stutters while scrolling in WebKit.
+export const borrow = (id: string, mode: Mode) => { borrowed = true; root.classList.add('borrowed'); apply(id, mode); };
+export const giveBack = () => { if (!borrowed) return; borrowed = false; root.classList.remove('borrowed'); apply(chosen.id, chosen.mode); };
 
 const syncControls = () => {
   const t = themes.find(x => x.id === chosen.id)!;
