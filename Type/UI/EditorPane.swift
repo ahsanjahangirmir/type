@@ -120,8 +120,14 @@ struct EditorPane: View {
                     .padding(.trailing, railInset)
             }
             .overlay(alignment: .trailing) { headingRail }
+            .overlay(alignment: .topLeading) { zoomBreadcrumbs }
             .overlay(alignment: .topLeading) { formatBarOverlay }
             .overlay(alignment: .topLeading) { slashOverlay }
+            .overlay(alignment: .topLeading) {
+                PageLinkOverlays(navigation: controller.navigation, size: editorSize,
+                                 bottomInset: settings.showStats ? 64 : 16, chromeShown: chromeShown)
+            }
+            .overlay { diagramEditorOverlay }
             .overlay(alignment: .bottom) {
                 VStack(spacing: 10) {
                     if let notice = settings.fontNotice, showFontNotice {
@@ -149,6 +155,8 @@ struct EditorPane: View {
                 controller.reveal(location: mark.location, length: (mark.title as NSString).length + mark.level + 1)
             } onScrub: { mark in
                 controller.rail.scroll(to: mark.y - controller.rail.metrics.visible * 0.3, animated: false)
+            } onZoom: { mark in
+                controller.zoom(into: mark.location)
             }
             .padding(.trailing, 14)
             .padding(.top, 52)
@@ -156,6 +164,19 @@ struct EditorPane: View {
             .opacity(chromeShown ? 1 : 0)
             .allowsHitTesting(chromeShown)
             .transition(.opacity)
+        }
+    }
+
+    /// While zoomed: the way back out, over the text column just under the toolbar.
+    @ViewBuilder
+    private var zoomBreadcrumbs: some View {
+        if !controller.zoomTrail.isEmpty, editorSize.width > 0 {
+            let layout = TypeTextView.columnLayout(width: editorSize.width, textWidth: settings.textWidth.points)
+            ZoomBreadcrumbs(controller: controller, maxWidth: layout.column + 16)
+                // The page icon lines up with the text's left edge.
+                .padding(.leading, layout.side - 13)
+                .padding(.top, chromeShown ? 60 : 14)
+                .transition(Motion.transition(.offset(y: -10).combined(with: .opacity)))
         }
     }
 
@@ -198,11 +219,30 @@ struct EditorPane: View {
         }
     }
 
+    /// The diagram editor floats over the page, which recedes behind a soft veil of its own color.
+    @ViewBuilder
+    private var diagramEditorOverlay: some View {
+        if let state = controller.diagramEditor, let tv = controller.textView {
+            ZStack {
+                Color(nsColor: settings.theme.palette.page).opacity(0.72)
+                    .contentShape(.rect)
+                    .onTapGesture {}
+                    .transition(.opacity)
+                DiagramEditorPanel(controller: controller, state: state, style: tv.diagramStyle)
+                    .id(state.id)
+                    .frame(width: min(920, max(560, editorSize.width - 64)),
+                           height: min(560, max(360, editorSize.height - 140)))
+                    .padding(.top, chromeShown ? 30 : 0)
+                    .transition(Motion.transition(.scale(scale: 0.96).combined(with: .opacity)))
+            }
+        }
+    }
+
     /// Debug builds only: launch arguments that set up a state to look at, with no clicks or keys
     /// (`-TypeOutline YES`, `-TypeScroll 0.4`, `-TypeSelect "some text"`).
     private func applyDebugPreview() {
         #if DEBUG
-        let defaults = UserDefaults.standard
+        let defaults = LaunchArguments()
         if defaults.bool(forKey: "TypeOutline") { showOutline = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             if defaults.object(forKey: "TypeScroll") != nil {
@@ -215,6 +255,21 @@ struct EditorPane: View {
                 tv.setSelectedRange(range)
                 tv.scrollRangeToVisible(range)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { controller.showFormatBar() }
+            }
+            controller.navigation.applyDebugPreview()
+            controller.applyOutlineDebugPreview()
+            // `-TypeDiagramEditor flowchart` (a sample's name, or "empty", or "edit" for the page's first diagram)
+            // opens the diagram editor; `-TypeDiagramHover YES` shows the first diagram's Edit button.
+            if let sample = defaults.string(forKey: "TypeDiagramEditor") {
+                if sample == "edit", let block = controller.textView?.diagramRuns.first?.spec.block {
+                    controller.editDiagram(block: block)
+                } else {
+                    controller.newDiagram(at: (controller.textView?.string as NSString?)?.length ?? 0,
+                                          code: DiagramSamples.all.first(where: { $0.0 == sample })?.1 ?? "")
+                }
+            }
+            if defaults.bool(forKey: "TypeDiagramHover") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { controller.textView?.previewDiagramHover() }
             }
         }
         #endif

@@ -56,10 +56,22 @@ struct EditorTextView: NSViewRepresentable {
         tv.documentBaseURL = baseURL
         let coordinator = context.coordinator
         coordinator.styler.imageProvider = { [weak tv] path in tv?.image(for: path) }
+        coordinator.styler.boardHeightProvider = { [weak tv] ordinal, source in
+            MainActor.assumeIsolated { tv?.boardReservedHeight(ordinal: ordinal, source: source) ?? 200 }
+        }
+        coordinator.styler.diagramSize = { [weak tv] code in tv?.diagramDisplaySize(for: code) ?? .zero }
+        coordinator.styler.diagramShowsCode = { [weak tv] location in tv?.diagramShowingCode == location }
+        tv.onDiagramRestyle = { [weak tv, weak coordinator] in
+            guard let tv, let coordinator else { return }
+            coordinator.restyle(tv, range: nil)
+        }
+        tv.onEditDiagram = { [weak c = self.controller] block in MainActor.assumeIsolated { c?.editDiagram(block: block) } }
         tv.onColumnWidthChange = { [weak tv, weak coordinator] width in
             guard let tv, let coordinator else { return }
             coordinator.styler.columnWidth = width
-            if coordinator.hasImages { coordinator.restyle(tv, range: nil) }
+            if coordinator.hasImages || (tv.string as NSString).range(of: "mermaid", options: .caseInsensitive).location != NSNotFound {
+                coordinator.restyle(tv, range: nil)
+            }
         }
         let controller = self.controller
         tv.imagePasteHandler = { pb in MainActor.assumeIsolated { controller.saveImages(from: pb) } }
@@ -67,6 +79,12 @@ struct EditorTextView: NSViewRepresentable {
         scroll.documentView = tv
         controller.textView = tv
         controller.rail.attach(scroll)
+        controller.navigation.attach(tv, styler: coordinator.styler)
+        tv.restyleAll = { [weak tv, weak coordinator] in
+            guard let tv, let coordinator else { return }
+            coordinator.restyle(tv, range: nil)
+        }
+        controller.attachOutline(tv)
         tv.onSearchMatchesChange = { [weak controller] ranges in
             MainActor.assumeIsolated { controller?.searchMatchesChanged(ranges) }
         }
@@ -150,7 +168,10 @@ struct EditorTextView: NSViewRepresentable {
 
         func saveViewState(of tv: TypeTextView) {
             guard let id = documentID, let clip = tv.enclosingScrollView?.contentView else { return }
-            viewStates[id] = EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y)
+            viewStates[id] = MainActor.assumeIsolated {
+                EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: tv.outlining.state,
+                                boards: tv.boardMemory, diagramEditor: parent.controller.diagramEditorToPark)
+            }
         }
 
         /// Restores the caret and scroll position saved for `id`; false if none was saved.
@@ -160,6 +181,13 @@ struct EditorTextView: NSViewRepresentable {
             let clip = scroll.contentView
             let len = (tv.string as NSString).length
             let loc = min(saved.selection.location, len)
+            MainActor.assumeIsolated {
+                tv.restoreOutline(saved.outline)
+                tv.restoreBoards(saved.boards)
+                if let editor = saved.diagramEditor { parent.controller.reopenDiagramEditor(editor) }
+                // Back and Forward can bring the caret back to a spot folded away since.
+                tv.revealOutline(NSRange(location: loc, length: 0))
+            }
             tv.setSelectedRange(NSRange(location: loc, length: min(saved.selection.length, len - loc)))
             tv.layoutManager?.ensureLayout(forCharacterRange: NSRange(location: 0, length: min(len, loc + 1)))
             let top = -scroll.contentInsets.top
@@ -173,11 +201,14 @@ struct EditorTextView: NSViewRepresentable {
         func switchDocument(to id: AnyHashable?, text: String, baseURL: URL?, in tv: TypeTextView) {
             guard let scroll = tv.enclosingScrollView else { return }
             saveViewState(of: tv)
+            // An open diagram editor stays with its page (saved above, nothing written): it reopens there.
+            MainActor.assumeIsolated { parent.controller.parkDiagramEditor() }
             documentID = id
             tv.breakUndoCoalescing()
             MainActor.assumeIsolated { parent.controller.cancelSlash() }
             tv.documentBaseURL = baseURL
             tv.setSelectedRange(NSRange(location: 0, length: 0))
+            MainActor.assumeIsolated { tv.resetBoards() }
             load(text, into: tv)
             if id == nil || !restoreViewState(for: id!, in: tv) {
                 placeCaretForNewDocument(tv)
@@ -201,6 +232,7 @@ struct EditorTextView: NSViewRepresentable {
         func load(_ text: String, into tv: TypeTextView) {
             let selection = tv.selectedRange()
             tv.resetTypingEffects()
+            MainActor.assumeIsolated { tv.resetOutline() }
             tv.string = text
             tv.bodyAttributes = styler.baseAttributes
             restyle(tv, range: nil)
@@ -290,6 +322,7 @@ struct EditorTextView: NSViewRepresentable {
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let tv = notification.object as? TypeTextView else { return }
             tv.refreshFocusDimming()
+            tv.diagramSelectionChanged()
             Task { @MainActor in
                 let c = self.parent.controller
                 if let slash = c.slash {
@@ -338,6 +371,9 @@ struct EditorTextView: NSViewRepresentable {
             if let tv = textView as? TypeTextView, tv.codeBlock(containing: charIndex) != nil {
                 let code = NSMenu(title: "Code Block")
                 code.addItem(ClosureMenuItem(title: "Copy Code") { [weak tv] in tv?.copyCodeBlock(at: charIndex) })
+                if let block = tv.codeBlock(containing: charIndex), tv.diagramShowingCode == block.location {
+                    code.addItem(ClosureMenuItem(title: "Show Diagram") { [weak tv] in tv?.toggleDiagramCode(block: block) })
+                }
                 code.addItem(.separator())
                 code.addItem(ClosureMenuItem(title: "Delete Code Block") { [weak tv] in tv?.deleteCodeBlock(at: charIndex) })
                 let codeItem = NSMenuItem(title: "Code Block", action: nil, keyEquivalent: "")

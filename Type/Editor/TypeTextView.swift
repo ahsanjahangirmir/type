@@ -33,6 +33,24 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Image runs of the current text; rescanned only after the text is restyled.
     private var imageRuns: [(range: NSRange, spec: ImageSpec)] = []
     private var imageRunsStale = true
+    /// Boards drawn over their marker lines (see TypeTextView+Board).
+    var boardViews: [BoardBlockView] = []
+    var boardSpecs: [BoardSpec] = []
+    var boardRunsStale = true
+    /// The room each board asks for, by its place among the page's boards.
+    var boardHeights: [Int: CGFloat] = [:]
+    var boardHeightAnimations: [Int: Timer] = [:]
+    /// Diagrams drawn over their hidden fences (see TypeTextView+Diagrams).
+    var diagramViews: [DiagramBlockView] = []
+    var diagramRuns: [(range: NSRange, spec: DiagramSpec)] = []
+    /// Diagrams whose room is growing or shrinking to a new drawing, by code.
+    var diagramSizeAnimations: [String: CGSize] = [:]
+    /// The diagram shown as its code (its fence's location), until the caret leaves it.
+    var diagramShowingCode: Int?
+    /// Restyles the page (Show Code turned on or off).
+    var onDiagramRestyle: (() -> Void)?
+    /// Opens the diagram editor on the fence at this range.
+    var onEditDiagram: ((NSRange) -> Void)?
 
     /// The caret (drawn by us so it keeps one height and can glide).
     let caretOverlay = CaretOverlay(frame: .zero)
@@ -61,6 +79,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Programmatic edits (toolbar, slash menu, paste of Markdown) may create structure; typing and deleting may not.
     var programmaticDepth = 0
     var userEditDepth = 0
+    /// Set while paste, cut, Delete, a drop or an input method changes the text: like typing, they
+    /// may not change part of what a fold, the zoom or a drawn block hides (see TypeTextView+Collapse).
+    var hiddenTextGuardDepth = 0
     /// Whether the edited line began with block syntax before the edit.
     var blockBaseline: Bool?
     private var stepDepth = 0
@@ -83,6 +104,16 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Body text attributes (set by the editor). The empty last line is laid
     /// out with them, so typing its first character moves nothing.
     var bodyAttributes: [NSAttributedString.Key: Any] = [:]
+    /// Whole lines that take no room on screen though they stay in the text: folded sections,
+    /// the page outside a zoomed section (see TypeTextView+Collapse). Sorted, never overlapping.
+    var collapsedSpans: [NSRange] = []
+    var collapseObserver: NSObjectProtocol?
+    /// Typing, clicking and hovering page links (see TypeTextView+PageLinks).
+    weak var pageLinks: PageLinkHandling?
+    /// Restyles the whole page (after pages were added or renamed, so links find them).
+    var restyleAll: (() -> Void)?
+    /// Folds, the zoom and their chevron (see TypeTextView+Outline).
+    let outlining = Outlining()
 
     override var typingAttributes: [NSAttributedString.Key: Any] {
         get {
@@ -111,7 +142,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             return
         }
         var attributes = s.attributes(at: source, effectiveRange: nil)
-        for key: NSAttributedString.Key in [.typeHidden, .typeHiddenPrefix, .typeAtomic, .typeGlyph, .typeTaskBox, .typeTableFill,
+        for key: NSAttributedString.Key in [.typeHidden, .typeCollapsed, .typeHiddenPrefix, .typeAtomic, .typeGlyph, .typeTaskBox, .typeTableFill,
                                             .kern, .link, .typeLink, .toolTip, .attachment, .spellingState] {
             attributes[key] = nil
         }
@@ -158,6 +189,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         }
         layoutManager?.delegate = self
         installCaretOverlay()
+        installFoldGutter()
         // Inline predictions show grey suggested text inside the word being
         // typed, which fights the live Markdown styling (headings, emphasis).
         inlinePredictionType = .no
@@ -255,10 +287,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
+        let point = convert(event.locationInWindow, from: nil)
+        // Over a board its own views set the pointer (never the text I-beam).
+        if !isOverBoard(point) { super.mouseMoved(with: event) }
         // The chrome decides on screen coordinates, so forward every move.
         events?.textViewMouseMoved(self)
-        let point = convert(event.locationInWindow, from: nil)
+        if isOverBoard(point) { pageLinks?.hoverPageLink(nil); return }
+        pageLinkMouseMoved(event)
         if (event.modifierFlags.contains(.command) && link(at: point) != nil)
             || taskBox(at: point) != nil {
             NSCursor.pointingHand.set()
@@ -267,9 +302,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        for (range, _) in attributeRuns(.typeTaskBox, in: visibleCharacterRange()) {
+        for (range, _) in attributeRuns(.typeTaskBox, in: visibleCharacterRange()) where !isCollapsed(range.location) {
             addCursorRect(checkboxRect(forCharacterAt: range.location).insetBy(dx: -4, dy: -4), cursor: .pointingHand)
         }
+        addFoldCursorRects()
     }
 
     // MARK: Keyboard
@@ -293,6 +329,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     override func doCommand(by selector: Selector) {
         if events?.textView(self, handleSlashCommand: selector) == true { return }
+        if pageLinks?.handlePageLinkKey(selector) == true { return }
+        if selector == #selector(cancelOperation(_:)), stepOutOfZoom() { return }
+        if selector == #selector(insertNewline(_:)), newlineAfterSelectedDiagram() { return }
         if selector == #selector(insertNewline(_:)), newlineAfterSelectedAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), newlineBeforeAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), insertTableRowOnNewline() { return }
@@ -328,6 +367,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             super.insertText(string, replacementRange: replacementRange)
             return
         }
+        if replacementRange.location == NSNotFound || replacementRange == selectedRange(),
+           typeAfterSelectedDiagram(literalText(typed, replacing: NSRange(location: NSMaxRange(selectedRange()), length: 0))) { return }
         // Typing over a selection that crosses table cells clears their text and keeps the table.
         let target = replacementRange.location != NSNotFound ? replacementRange : selectedRange()
         if target.length > 0, deleteKeepingTables(target) {
@@ -349,6 +390,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let fromKeyboard = NSApp.currentEvent?.type == .keyDown
         let plain = replacementRange.location == NSNotFound || replacementRange == selectedRange()
         if plain, typed == " ", pendingFormats.isEmpty, convertListShortcut() { return }
+        if plain, handlePageLinkTyping(typed) { return }
         if !(plain && (typeBesideAtomicLine(literal) || insertWithPendingFormats(literal, typed: typed))) {
             insertSmart(typed: typed, literal: literal, replacementRange: replacementRange)
         }
@@ -849,6 +891,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     override func mouseDown(with event: NSEvent) {
         events?.textViewWillMouseDown(self)
         let point = convert(event.locationInWindow, from: nil)
+        if followPageLinkOnClick(event) { return }
         if event.modifierFlags.contains(.command), let url = link(at: point) {
             NSWorkspace.shared.open(url)
             return
@@ -857,6 +900,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             toggleTask(at: box)
             return
         }
+        if foldCapsuleClick(at: point) { return }
         super.mouseDown(with: event)
     }
 
@@ -894,7 +938,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         for i in 0..<count {
             let ci = charIndexes[i]
             guard ci < storage.length else { continue }
-            if storage.attribute(.typeHidden, at: ci, effectiveRange: nil) != nil {
+            if storage.attribute(.typeHidden, at: ci, effectiveRange: nil) != nil || isCollapsed(ci) {
                 // Zero-width control glyphs (not .null) so leading hidden syntax stays on its own line.
                 if newProps == nil { newProps = Array(UnsafeBufferPointer(start: props, count: count)) }
                 newProps![i] = .controlCharacter
@@ -918,11 +962,25 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     func layoutManager(_ layoutManager: NSLayoutManager, shouldUse action: NSLayoutManager.ControlCharacterAction,
                        forControlCharacterAt charIndex: Int) -> NSLayoutManager.ControlCharacterAction {
         if let s = layoutManager.textStorage, charIndex < s.length,
-           s.attribute(.typeHidden, at: charIndex, effectiveRange: nil) != nil,
+           s.attribute(.typeHidden, at: charIndex, effectiveRange: nil) != nil || isCollapsed(charIndex),
            (s.string as NSString).character(at: charIndex) != 10 {
             return .zeroAdvancement
         }
         return action
+    }
+
+    /// A collapsed line (see TypeTextView+Collapse) takes no room.
+    func layoutManager(_ layoutManager: NSLayoutManager, shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
+                       lineFragmentUsedRect: UnsafeMutablePointer<NSRect>, baselineOffset: UnsafeMutablePointer<CGFloat>,
+                       in textContainer: NSTextContainer, forGlyphRange glyphRange: NSRange) -> Bool {
+        guard glyphRange.length > 0 else { return false }
+        let chars = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        guard chars.length > 0, isCollapsed(chars.location), isCollapsed(NSMaxRange(chars) - 1) else { return false }
+        lineFragmentRect.pointee.size.height = 0
+        lineFragmentUsedRect.pointee.size.height = 0
+        lineFragmentUsedRect.pointee.size.width = 0
+        baselineOffset.pointee = 0
+        return true
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, didCompleteLayoutFor textContainer: NSTextContainer?, atEnd layoutFinishedFlag: Bool) {
@@ -943,6 +1001,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Keeps the caret out of the middle of hidden syntax, and after hidden line prefixes.
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         var ranges = ranges
+        if let zoom = outlining.zoom {
+            // Zoomed in, nothing outside the section can be selected (and so deleted or overtyped).
+            ranges = ranges.map { NSValue(range: keptInZoom($0.rangeValue, zoom)) }
+        }
         if ranges.count == 1, let r = ranges.first?.rangeValue, r.length > 0 {
             let whole = expandedOverAtomicLines(r)
             if whole != r { ranges = [NSValue(range: whole)] }
@@ -950,7 +1012,20 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if ranges.count == 1, let r = ranges.first?.rangeValue, r.length == 0, r.location <= (string as NSString).length {
             let old = selectedRange().location
             // Staying put at the very start keeps the caret above a top image (Left or Up there).
-            let loc = snapOutOfAtomicLines(r.location, forward: r.location > old || (r.location == old && r.location > 0))
+            let forward = r.location > old || (r.location == old && r.location > 0)
+            // Never on a collapsed line (a fold, a zoom, a drawn block's source): past it, or to the line above.
+            func snapped(forward: Bool) -> Int {
+                var loc = snapOutOfAtomicLines(r.location, forward: forward)
+                for _ in 0..<8 {
+                    let next = snapOutOfAtomicLines(snapOutOfCollapsedLines(loc, forward: forward), forward: forward)
+                    if next == loc { break }
+                    loc = next
+                }
+                return loc
+            }
+            var loc = snapped(forward: forward)
+            // Nothing shows below (a fold or a drawn block ends the page): the line above it.
+            if forward, caretRestsOnCollapsedLine(loc) { loc = snapped(forward: false) }
             if loc != r.location { ranges = [NSValue(range: NSRange(location: loc, length: 0))] }
         }
         if ranges.count == 1, let r = ranges.first?.rangeValue, r.length == 0 {
@@ -1051,7 +1126,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         var start = range.location, end = NSMaxRange(range)
         if let a = atomicLine(at: start), start > a.range.location, start < NSMaxRange(a.range) { start = a.range.location }
         if let a = atomicLine(at: end), end > a.range.location, end < NSMaxRange(a.range) { end = NSMaxRange(a.range) }
-        return NSRange(location: start, length: end - start)
+        return expandedOverBoards(NSRange(location: start, length: end - start))
     }
 
     /// Moves a caret position off atomic lines: to the next line when moving
@@ -1086,6 +1161,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     /// Typing next to (or over) an image or divider puts the text on its own line.
     private func typeBesideAtomicLine(_ typed: String) -> Bool {
+        if typeBesideSelectedBoard(typed) { return true }
         let sel = selectedRange()
         guard let a = atomicLine(at: sel.location) else { return false }
         let typedLength = (typed as NSString).length
@@ -1108,6 +1184,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     /// Return with an image selected opens a new line below it.
     private func newlineAfterSelectedAtomicLine() -> Bool {
+        if newlineAfterSelectedBoard() { return true }
         let sel = selectedRange()
         guard sel.length > 0, let a = atomicLine(at: sel.location), NSMaxRange(sel) <= NSMaxRange(a.range) else { return false }
         let end = NSMaxRange(a.range)
@@ -1145,8 +1222,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             return true
         }
         switch a.kind {
-        case .image, .rule:
+        case .image, .rule, .diagram:
             setSelectedRange(a.range)
+        case .board:
+            selectBoard(at: a.range.location)
         case .fence, .tableDivider:
             if a.range.location > 0 { super.setSelectedRanges([NSValue(range: NSRange(location: a.range.location - 1, length: 0))], affinity: .downstream, stillSelecting: false) }
         }
@@ -1207,8 +1286,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let ns = string as NSString
         guard loc < ns.length, ns.character(at: loc) == 10, let a = atomicLine(at: loc + 1), a.range.location == loc + 1 else { return false }
         switch a.kind {
-        case .image, .rule:
+        case .image, .rule, .diagram:
             setSelectedRange(a.range)
+        case .board:
+            selectBoard(at: a.range.location)
         case .fence, .tableDivider:
             if NSMaxRange(a.range) < ns.length { setSelectedRange(NSRange(location: NSMaxRange(a.range) + 1, length: 0)) }
         }
@@ -1230,10 +1311,15 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         userEditDepth += 1
         defer { userEditDepth -= 1 }
         let sel = selectedRange()
+        if deleteSelectedBoard(sel) { return }
+        if deleteSelectedDiagram() { return }
         if deleteSelectedAtomicLine(sel) { return }
         if deleteKeepingTables(sel) { return }
         if sel.length > 0, needsVisibleDeletion(sel) { deleteVisible(sel); return }
         if sel.length == 0, removeLinePrefix(at: sel.location) { return }
+        if sel.length == 0, backspaceAfterBoard(at: sel.location) { return }
+        if sel.length == 0, backspaceAfterDiagram(at: sel.location) { return }
+        if sel.length == 0, backspaceOnBlankLineBelowHiddenLines(at: sel.location) { return }
         if sel.length == 0, backspaceAfterAtomicLine(at: sel.location) { return }
         if sel.length == 0, backspaceAtTableStart(sel.location) { return }
         if sel.length == 0, isAtTableCellEdge(sel.location, backward: true) { return }
@@ -1280,8 +1366,11 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         userEditDepth += 1
         defer { userEditDepth -= 1 }
         let sel = selectedRange()
+        if deleteSelectedBoard(sel) { return }
+        if deleteSelectedDiagram() { return }
         if deleteSelectedAtomicLine(sel) { return }
         if deleteKeepingTables(sel) { return }
+        if sel.length == 0, deleteForwardBeforeDiagram(at: sel.location) { return }
         if sel.length == 0, deleteForwardBeforeAtomicLine(at: sel.location) { return }
         if sel.length == 0, isAtTableCellEdge(sel.location, backward: false) { return }
         if sel.length == 0, stepOverTablePipe(backward: false, at: sel.location) { return }
@@ -1323,7 +1412,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     /// The runs of `key` in `range`; with `whole`, each run is extended to its full extent.
-    private func attributeRuns(_ key: NSAttributedString.Key, in range: NSRange, whole: Bool = false) -> [(NSRange, Any)] {
+    func attributeRuns(_ key: NSAttributedString.Key, in range: NSRange, whole: Bool = false) -> [(NSRange, Any)] {
         guard let s = textStorage, range.length > 0 else { return [] }
         let all = NSRange(location: 0, length: s.length)
         var runs: [(NSRange, Any)] = []
@@ -1387,7 +1476,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
         // Quote bars
         palette.accent.dynamicAlpha(0.55).setFill()
-        for (range, _) in attributeRuns(.typeQuoteBar, in: visible, whole: true) {
+        for (range, _) in attributeRuns(.typeQuoteBar, in: visible, whole: true) where !isCollapsed(range.location) {
             let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             var union = NSRect.null
             lm.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in union = union.union(used) }
@@ -1398,7 +1487,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
         // Horizontal rules (accent-colored while selected, before Backspace deletes them)
         let selection = selectedRange()
-        for (range, _) in attributeRuns(.typeRule, in: visible) {
+        for (range, _) in attributeRuns(.typeRule, in: visible) where !isCollapsed(range.location) {
             let g = lm.glyphIndexForCharacter(at: range.location)
             let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
             let y = frag.midY + textContainerOrigin.y
@@ -1410,17 +1499,20 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         // Tables
         var drawnTables = Set<Int>()
         for (_, value) in attributeRuns(.typeTable, in: visible) {
-            guard let table = (value as? NSValue)?.rangeValue, drawnTables.insert(table.location).inserted else { continue }
+            guard let table = (value as? NSValue)?.rangeValue, !isCollapsed(table.location), drawnTables.insert(table.location).inserted else { continue }
             drawTableGrid(table)
         }
 
         // Checkboxes
-        for (range, value) in attributeRuns(.typeTaskBox, in: visible) {
+        for (range, value) in attributeRuns(.typeTaskBox, in: visible) where !isCollapsed(range.location) {
             let checked = (value as? Bool) == true
             let r = checkboxRect(forCharacterAt: range.location)
             guard r.intersects(rect) else { continue }
             drawCheckbox(in: r, checked: checked)
         }
+
+        // Folded lines' capsules and rings
+        drawFoldDecorations(in: visible)
     }
 
     // MARK: Images
@@ -1438,6 +1530,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// calls pass false and only reposition the known ones.
     func scheduleImageLayout(textChanged: Bool = true) {
         imageRunsStale = imageRunsStale || textChanged
+        boardRunsStale = boardRunsStale || textChanged
         guard !imageLayoutScheduled else { return }
         imageLayoutScheduled = true
         DispatchQueue.main.async { [weak self] in
@@ -1448,6 +1541,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     func layoutImageViews() {
         guard let storage = textStorage, let lm = layoutManager else { return }
+        layoutDiagramViews(rescan: imageRunsStale)
         if imageRunsStale {
             imageRunsStale = false
             imageRuns = attributeRuns(.typeImage, in: NSRange(location: 0, length: storage.length)).compactMap { range, value in
@@ -1474,8 +1568,11 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 : textContainerOrigin.x + frag.minX
             let frame = NSRect(x: x.rounded(), y: (textContainerOrigin.y + frag.minY + 8).rounded(), width: size.width, height: size.height)
             if view.frame != frame { view.frame = frame }
+            let collapsed = isCollapsed(range.location)
+            if view.isHidden != collapsed { view.isHidden = collapsed }
         }
         updateImageSelection()
+        layoutBoardViews()
     }
 
     private func updateImageSelection() {
@@ -1483,6 +1580,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         for v in imageViews {
             v.isSelected = sel.length > 0 && NSIntersectionRange(sel, v.sourceRange).length > 0
         }
+        updateBoardSelection()
     }
 
     func selectImage(_ view: ImageBlockView) {
@@ -1521,6 +1619,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func paste(_ sender: Any?) {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
         let pb = NSPasteboard.general
         if ImageStore.hasImage(pb), let saved = imagePasteHandler?(pb), !saved.isEmpty {
             insertImages(saved)
@@ -1530,6 +1630,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func cut(_ sender: Any?) {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
         let sel = selectedRange()
         if tableSafeDeletion(of: sel) != nil {
             copy(sender)
@@ -1542,6 +1644,19 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         } else {
             super.cut(sender)
         }
+    }
+
+    /// Edit ▸ Delete.
+    override func delete(_ sender: Any?) {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
+        super.delete(sender)
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
     }
 
     override func pasteAsPlainText(_ sender: Any?) { paste(sender) }
@@ -1561,6 +1676,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     /// Text from other apps is literal; text copied in Type keeps its formatting.
     override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
         let raw = pboard.string(forType: Self.markdownType)
         guard config != nil, let text = raw ?? pboard.string(forType: .string) else {
             return super.readSelection(from: pboard, type: type)
@@ -1584,7 +1701,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 if prefix > 0 { normalized = (normalized as NSString).substring(from: prefix) }
             }
         }
-        let inserted = raw != nil && !inCell && !intoCode ? normalized : literalText(normalized, replacing: range)
+        let inserted = raw != nil && !inCell && !intoCode ? normalized
+            : intoCode || inCell ? literalText(normalized, replacing: range) : literalKeepingDiagrams(normalized, replacing: range)
         replace(range, with: inserted, caret: range.location + (inserted as NSString).length)
         return true
     }
@@ -1598,6 +1716,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
         let pb = sender.draggingPasteboard
         if ImageStore.hasImage(pb), let saved = imagePasteHandler?(pb), !saved.isEmpty {
             let point = convert(sender.draggingLocation, from: nil)
@@ -1755,6 +1875,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        guard userEditKeepsCollapsedTextWhole(affectedCharRange, replacement: replacementString) else { return false }
         let ok = super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {
@@ -1767,6 +1888,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func shouldChangeText(inRanges affectedRanges: [NSValue], replacementStrings: [String]?) -> Bool {
+        guard affectedRanges.enumerated().allSatisfy({ i, range in
+            let replacement = replacementStrings.flatMap { i < $0.count ? $0[i] : nil }
+            return userEditKeepsCollapsedTextWhole(range.rangeValue, replacement: replacement)
+        }) else { return false }
         let ok = super.shouldChangeText(inRanges: affectedRanges, replacementStrings: replacementStrings)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, affectedRanges.count == 1, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {

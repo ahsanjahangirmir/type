@@ -11,6 +11,9 @@ extension NSAttributedString.Key {
     static let typeHeading = NSAttributedString.Key("TypeHeading")
     /// Syntax characters that produce no glyphs ("Hide Markdown syntax").
     static let typeHidden = NSAttributedString.Key("TypeHidden")
+    /// Whole lines that take no room at all: the source of a block drawn by a view of its own
+    /// (a diagram, a board) after its first line. See `TypeTextView.isCollapsed(_:)`.
+    static let typeCollapsed = NSAttributedString.Key("TypeCollapsed")
     /// Hidden line prefixes (`## `, `> `, `- `); Backspace after one removes it whole.
     static let typeHiddenPrefix = NSAttributedString.Key("TypeHiddenPrefix")
     /// Replacement glyph (String) drawn instead of the character, e.g. "•" for "-".
@@ -67,7 +70,7 @@ struct TableCell: Equatable {
 }
 
 enum AtomicKind: String {
-    case image, rule, fence, tableDivider
+    case image, rule, fence, tableDivider, board, diagram
 }
 
 /// A Markdown image that sits alone on its line and is rendered as a block.
@@ -141,6 +144,14 @@ final class MarkdownStyler {
     var columnWidth: CGFloat = 700
     /// Resolves an image path from the Markdown source to a loaded image.
     var imageProvider: ((String) -> NSImage?)?
+    /// Whether a page link finds its page (see MarkdownStyler+PageLinks); nil treats every link as found.
+    var pageLinkExists: ((PageLink) -> Bool)?
+    /// The room a board takes, from its place among the page's boards and its source (see MarkdownStyler+Board).
+    var boardHeightProvider: ((Int, String) -> CGFloat)?
+    /// The size a diagram's code is drawn at on the page (see MarkdownStyler+Diagrams); nil draws no diagrams.
+    var diagramSize: ((String) -> CGSize)?
+    /// Whether the diagram fenced at this location shows its code instead.
+    var diagramShowsCode: ((Int) -> Bool)?
 
     init(config: EditorConfig) { self.config = config }
 
@@ -299,6 +310,8 @@ final class MarkdownStyler {
         let probe = NSRange(location: max(0, range.location - 1), length: min(full.length - max(0, range.location - 1), range.length + 2))
         let tables = blocks.tables.filter { NSIntersectionRange($0, probe).length > 0 || NSLocationInRange(range.location, $0) }
         for t in tables { range = NSUnionRange(range, ns.paragraphRange(for: t)) }
+        let boards = BoardScanner.blocks(in: ns, comments: blocks.comments)
+        range = expandedOverBoards(range, boards: boards, in: ns)
 
         storage.beginEditing()
         storage.setAttributes(baseAttributes, range: range)
@@ -322,12 +335,14 @@ final class MarkdownStyler {
                 hideRange(storage, NSRange(location: end - 3, length: 3))
             }
         }
+        styleBoards(storage, ns: ns, range: range, boards: boards)
         storage.endEditing()
     }
 
     private func styleLine(_ s: NSTextStorage, ns: NSString, line: NSRange, enclosing: NSRange, blocks: BlockRanges) {
         // Fenced code blocks
         if let block = blocks.code.first(where: { NSIntersectionRange($0, enclosing).length > 0 || NSLocationInRange(line.location, $0) }) {
+            if styleDiagramLine(s, ns: ns, line: line, enclosing: enclosing, block: block) { return }
             s.addAttributes([.font: font(mono: true), .backgroundColor: codeBackground, .typeCode: true,
                              .typeCodeBlock: true, .paragraphStyle: tightParagraphStyle], range: enclosing)
             let text = ns.substring(with: line)
@@ -691,7 +706,9 @@ final class MarkdownStyler {
         guard range.length > 0 else { return }
         let source = ns.substring(with: range)
         // Escaped characters are hidden behind placeholders so no pattern can use them as syntax.
-        let str = MarkdownEscapes.masked(source)
+        // Page links too: they are styled on their own (MarkdownStyler+PageLinks).
+        let pageLinks = PageLinks.links(inLine: source)
+        let str = Self.masking(pageLinks, in: MarkdownEscapes.masked(source))
         let base = range.location
         let all = NSRange(location: 0, length: (str as NSString).length)
         func at(_ r: NSRange) -> NSRange { NSRange(location: r.location + base, length: r.length) }
@@ -785,6 +802,7 @@ final class MarkdownStyler {
         for m in MDPattern.bareURL.matches(in: str, range: all) where outsideCode(at(m.range)) && !linkRanges.contains(where: { NSIntersectionRange($0, at(m.range)).length > 0 }) {
             s.addAttributes([.foregroundColor: accentColor, .typeLink: MarkdownEscapes.unescaped(ns.substring(with: at(m.range)))], range: at(m.range))
         }
+        stylePageLinks(s, pageLinks, base: base)
     }
 
     /// A syntax marker: dimmed and hidden.
@@ -793,13 +811,13 @@ final class MarkdownStyler {
         hideRange(s, r, prefix: prefix)
     }
 
-    private func hideRange(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
+    func hideRange(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
         guard r.length > 0 else { return }
         s.addAttribute(.typeHidden, value: true, range: r)
         if prefix { s.addAttribute(.typeHiddenPrefix, value: true, range: r) }
     }
 
-    private func dim(_ s: NSTextStorage, _ r: NSRange) {
+    func dim(_ s: NSTextStorage, _ r: NSRange) {
         s.addAttribute(.foregroundColor, value: syntaxColor, range: r)
     }
 

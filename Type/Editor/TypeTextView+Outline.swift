@@ -1,0 +1,412 @@
+import AppKit
+
+/// Outlining: folding a section or a list item's children, zooming into one section, and moving
+/// blocks up and down. Folds and the zoom are view state (collapsed spans, see TypeTextView+Collapse):
+/// the text itself never changes unless a block is moved.
+extension TypeTextView {
+    /// The page's blocks, worked out once per version of the text.
+    var blockMap: BlockMap {
+        let o = outlining
+        if o.observer != nil, let cached = o.cachedMap, cached.version == o.version { return cached.map }
+        let map = BlockMap(string as NSString)
+        if o.observer != nil { o.cachedMap = (o.version, map) }
+        return map
+    }
+
+    // MARK: Folding
+
+    /// The heading or list item that folds on the line holding `location` (where its line starts), if any.
+    func foldAnchor(onLineAt location: Int, map: BlockMap? = nil) -> Int? {
+        let ns = string as NSString
+        guard ns.length > 0, location <= ns.length else { return nil }
+        let line = ns.lineRange(for: NSRange(location: min(location, ns.length), length: 0))
+        guard line.location < ns.length else { return nil }
+        return (map ?? blockMap).foldRange(at: line.location) != nil ? line.location : nil
+    }
+
+    func isFolded(_ anchor: Int) -> Bool { outlining.folds.contains(anchor) }
+
+    /// The lines the fold at `anchor` hides now.
+    func foldedRange(at anchor: Int) -> NSRange? { outlining.hidden[anchor] }
+
+    func toggleFold(_ anchor: Int, animated: Bool = true) {
+        var folds = outlining.folds
+        if folds.contains(anchor) { folds.remove(anchor) } else { folds.insert(anchor) }
+        setFolds(folds, focus: anchor, animated: animated)
+    }
+
+    func fold(_ anchor: Int, animated: Bool = true) {
+        guard !isFolded(anchor), blockMap.foldRange(at: anchor) != nil else { return }
+        setFolds(outlining.folds.union([anchor]), focus: anchor, animated: animated)
+    }
+
+    func unfold(_ anchor: Int, animated: Bool = true) {
+        guard isFolded(anchor) else { return }
+        setFolds(outlining.folds.subtracting([anchor]), focus: anchor, animated: animated)
+    }
+
+    /// The headings and list items that hold `location` and fold, innermost first: list items, then sections.
+    private func foldCandidates(at location: Int, map: BlockMap) -> [Int] {
+        var anchors: [Int] = []
+        var item = map.itemIndex(containing: location)
+        while let i = item {
+            if map.items[i].children.length > 0 { anchors.append(map.items[i].line.location) }
+            item = map.items[i].parent
+        }
+        let sections = map.sections.filter { NSLocationInRange(location, $0.range) && $0.body.length > 0 }
+        anchors += sections.sorted { $0.range.location > $1.range.location }.map(\.heading.location)
+        if let zoom = outlining.zoom { anchors.removeAll { $0 == zoom.location } }
+        return anchors
+    }
+
+    /// ⌥⌘←: folds the innermost block at the caret that isn't folded yet. False when there is none.
+    @discardableResult
+    func foldAtCaret() -> Bool {
+        let map = blockMap
+        guard let anchor = foldCandidates(at: selectedRange().location, map: map).first(where: { !isFolded($0) }) else { return false }
+        fold(anchor)
+        return true
+    }
+
+    /// ⌥⌘→: unfolds the fold on the caret's line, or the innermost one holding the caret.
+    @discardableResult
+    func unfoldAtCaret() -> Bool {
+        guard let anchor = foldCandidates(at: selectedRange().location, map: blockMap).first(where: isFolded) else { return false }
+        unfold(anchor)
+        return true
+    }
+
+    /// ⌥⇧⌘←: folds every heading's section.
+    func foldAll() {
+        let map = blockMap
+        let all = Set(map.sections.filter { $0.body.length > 0 && $0.heading.location != outlining.zoom?.location }.map(\.heading.location))
+        setFolds(outlining.folds.union(all), focus: nil, animated: true)
+    }
+
+    /// ⌥⇧⌘→: unfolds everything.
+    func unfoldAll() {
+        setFolds([], focus: nil, animated: true)
+    }
+
+    /// Changes what is folded, with the drawer animation around `focus` (or a crossfade).
+    func setFolds(_ folds: Set<Int>, focus: Int?, animated: Bool) {
+        guard folds != outlining.folds else { return }
+        let change = { [self] in
+            outlining.folds = folds
+            startOutlineTracking()
+            refreshOutline()
+            keepSelectionOutOfFolds()
+            hideFoldChevronIfStale()
+        }
+        guard animated, window != nil else { return change() }
+        if let focus { animateFold(at: focus, closing: folds.contains(focus), change: change) } else { crossfade(change) }
+    }
+
+    /// A caret left inside text that was just folded goes to the end of the folded line.
+    private func keepSelectionOutOfFolds() {
+        let sel = selectedRange()
+        guard sel.length == 0, let (anchor, _) = outlining.hidden.first(where: { NSLocationInRange(sel.location, $0.value) }) else { return }
+        let ns = string as NSString
+        let line = ns.lineRange(for: NSRange(location: anchor, length: 0))
+        var end = NSMaxRange(line)
+        if end > line.location, ns.character(at: end - 1) == 10 { end -= 1 }
+        setSelectedRange(NSRange(location: end, length: 0))
+    }
+
+    /// An edit that put the caret's line under a fold (Tab on the item below a folded one) opens
+    /// that fold: the caret never rests in hidden text, where typing would change what doesn't show.
+    private func openFoldsHoldingTheCaret() {
+        let at = selectedRange().location
+        let holding = outlining.hidden.filter { NSLocationInRange(at, $0.value) }.map(\.key)
+        guard !holding.isEmpty else { return }
+        setFolds(outlining.folds.subtracting(holding), focus: holding.min(), animated: true)
+    }
+
+    /// Works the folded and zoomed-away lines out again from the text and lays them out.
+    func refreshOutline() {
+        outlining.refreshScheduled = false
+        let ns = string as NSString
+        let map = blockMap
+        var hidden: [Int: NSRange] = [:]
+        for anchor in outlining.folds {
+            if let r = map.foldRange(at: anchor) { hidden[anchor] = r }
+        }
+        outlining.folds = Set(hidden.keys)
+        outlining.hidden = hidden
+        // The zoom goes when its heading does (or the text no longer reaches its end).
+        if let zoom = outlining.zoom, NSMaxRange(zoom) > ns.length || map.section(at: zoom.location) == nil {
+            outlining.zoom = nil
+            outlining.zoomScrollY = nil
+            outlining.onZoomChange?()
+        }
+        var spans = Array(hidden.values)
+        if let zoom = outlining.zoom {
+            spans.append(NSRange(location: 0, length: zoom.location))
+            spans.append(NSRange(location: NSMaxRange(zoom), length: ns.length - NSMaxRange(zoom)))
+        }
+        setCollapsedSpans(spans)
+        outlining.onLayoutChange?()
+        needsDisplay = true
+    }
+
+    // MARK: Zoom
+
+    /// The section zoomed into (its heading line through its last line), or nil when the whole page shows.
+    /// A hook for anything else that zooms the page (boards, later).
+    var zoomedRange: NSRange? { outlining.zoom }
+
+    /// The heading the page is zoomed into.
+    var zoomedSection: BlockMap.Section? {
+        guard let zoom = outlining.zoom else { return nil }
+        return blockMap.section(at: zoom.location)
+    }
+
+    /// Shows only the section whose heading starts at `anchor`. False when no section starts there.
+    @discardableResult
+    func zoom(into anchor: Int, animated: Bool = true) -> Bool {
+        let map = blockMap
+        guard let section = map.section(at: anchor), section.range != outlining.zoom else { return false }
+        let old = outlining.zoom
+        let change = { [self] in
+            if old == nil, let clip = enclosingScrollView?.contentView { outlining.zoomScrollY = clip.bounds.origin.y }
+            outlining.zoom = section.range
+            outlining.folds.remove(anchor)
+            startOutlineTracking()
+            refreshOutline()
+            if !NSLocationInRange(selectedRange().location, section.range) {
+                var end = NSMaxRange(section.heading)
+                if end > section.heading.location, (string as NSString).character(at: end - 1) == 10 { end -= 1 }
+                setSelectedRange(NSRange(location: end, length: 0))
+            }
+            scrollToTop()
+            outlining.onZoomChange?()
+        }
+        guard animated, window != nil else { change(); return true }
+        // Zooming in, the new section carries over; zooming out to a parent, the old one does.
+        var carried = anchor
+        if let old, NSLocationInRange(old.location, section.range) { carried = old.location }
+        animateZoom(carrying: carried, change: change)
+        return true
+    }
+
+    /// ⌥⌘↩: zooms into the innermost section at the caret.
+    @discardableResult
+    func zoomIntoSectionAtCaret() -> Bool {
+        guard let section = blockMap.section(containing: selectedRange().location) else { return false }
+        return zoom(into: section.heading.location)
+    }
+
+    /// Shows the whole page again.
+    func zoomOut(animated: Bool = true) {
+        guard let old = outlining.zoom else { return }
+        let change = { [self] in
+            outlining.zoom = nil
+            refreshOutline()
+            if let y = outlining.zoomScrollY, let scroll = enclosingScrollView {
+                let clip = scroll.contentView
+                layoutManager?.ensureLayout(for: textContainer!)
+                let top = -scroll.contentInsets.top
+                clip.setBoundsOrigin(NSPoint(x: 0, y: max(top, min(y, frame.height - clip.bounds.height))))
+                scroll.reflectScrolledClipView(clip)
+            }
+            outlining.zoomScrollY = nil
+            outlining.onZoomChange?()
+        }
+        guard animated, window != nil else { return change() }
+        animateZoom(carrying: old.location, change: change)
+    }
+
+    /// Esc while zoomed: out to the section around this one, or the whole page. False when not zoomed.
+    @discardableResult
+    func stepOutOfZoom() -> Bool {
+        guard outlining.zoom != nil else { return false }
+        let map = blockMap
+        if let section = zoomedSection, let parent = map.ancestors(of: section).last {
+            zoom(into: parent.heading.location)
+        } else {
+            zoomOut()
+        }
+        return true
+    }
+
+    private func scrollToTop() {
+        guard let scroll = enclosingScrollView else { return }
+        let clip = scroll.contentView
+        clip.setBoundsOrigin(NSPoint(x: 0, y: -scroll.contentInsets.top))
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    /// While zoomed, Select All selects the section shown.
+    override func selectAll(_ sender: Any?) {
+        guard let zoom = outlining.zoom else { return super.selectAll(sender) }
+        setSelectedRange(zoom)
+    }
+
+    /// `range` kept inside the zoomed section. It stops before the section's last newline when a
+    /// hidden heading follows: removing that newline would join the heading onto a shown line.
+    func keptInZoom(_ range: NSRange, _ zoom: NSRange) -> NSRange {
+        let ns = string as NSString
+        guard NSMaxRange(zoom) <= ns.length else { return range }
+        var end = NSMaxRange(zoom)
+        if end < ns.length, end > zoom.location, ns.character(at: end - 1) == 10 { end -= 1 }
+        let lower = min(max(range.location, zoom.location), end)
+        let upper = max(min(NSMaxRange(range), end), lower)
+        return NSRange(location: lower, length: upper - lower)
+    }
+
+    // MARK: Revealing
+
+    /// Unfolds whatever hides `range`, and zooms out if it is outside the zoomed section, so it can be shown.
+    func revealOutline(_ range: NSRange) {
+        let o = outlining
+        guard !o.folds.isEmpty || o.zoom != nil else { return }
+        var changed = false
+        if let zoom = o.zoom, range.location < zoom.location || NSMaxRange(range) > NSMaxRange(zoom) {
+            o.zoom = nil
+            o.zoomScrollY = nil
+            changed = true
+            o.onZoomChange?()
+        }
+        let hiding = o.hidden.filter { NSLocationInRange(range.location, $0.value) || NSIntersectionRange(range, $0.value).length > 0 }.keys
+        if !hiding.isEmpty {
+            o.folds.subtract(hiding)
+            changed = true
+        }
+        if changed { refreshOutline() }
+    }
+
+    /// Forgets the folds and zoom (another page is about to be shown).
+    func resetOutline() {
+        finishOutlineMotion()
+        let o = outlining
+        let zoomed = o.zoom != nil
+        o.folds = []
+        o.hidden = [:]
+        o.zoom = nil
+        o.zoomScrollY = nil
+        o.refreshScheduled = false
+        setFoldHover(nil)
+        setCollapsedSpans([])
+        if zoomed { o.onZoomChange?() }
+    }
+
+    /// Puts back a page's folds and zoom (see `OutlineViewState`).
+    func restoreOutline(_ state: OutlineViewState) {
+        let length = (string as NSString).length
+        outlining.folds = Set(state.folds.filter { $0 < length })
+        outlining.zoom = state.zoom.flatMap { NSMaxRange($0) <= length ? $0 : nil }
+        outlining.zoomScrollY = outlining.zoom == nil ? nil : state.zoomScrollY
+        if !outlining.folds.isEmpty || outlining.zoom != nil { startOutlineTracking() }
+        refreshOutline()
+        outlining.onZoomChange?()
+    }
+
+    // MARK: Following edits
+
+    func startOutlineTracking() {
+        guard outlining.observer == nil, let storage = textStorage else { return }
+        outlining.observer = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification,
+                                                                    object: storage, queue: nil) { [weak self] note in
+            guard let storage = note.object as? NSTextStorage, storage.editedMask.contains(.editedCharacters) else { return }
+            let edited = storage.editedRange, delta = storage.changeInLength
+            MainActor.assumeIsolated {
+                self?.outlining.version += 1
+                self?.outlineTextChanged(edited: edited, delta: delta)
+            }
+        }
+    }
+
+    /// Folds and the zoom follow an edit. A fold is dropped when the edit reaches into what it hides,
+    /// replaces its line's start, or breaks its line in two; the zoom is dropped when the edit crosses its edges.
+    /// `edited` is in the new text; it covered `edited.length - delta` characters before.
+    func outlineTextChanged(edited: NSRange, delta: Int) {
+        let o = outlining
+        guard o.suspended == 0, !o.folds.isEmpty || o.zoom != nil else { return }
+        let oldEnd = NSMaxRange(edited) - delta
+        let ns = string as NSString
+        let inserted = ns.substring(with: edited)
+        var folds = Set<Int>()
+        var hidden: [Int: NSRange] = [:]
+        for anchor in o.folds {
+            let h = o.hidden[anchor]
+            if let h, NSMaxRange(h) > edited.location, !(h.location >= oldEnd && !(edited.location == h.location && edited.length > 0)) { continue }
+            if anchor >= edited.location && anchor < oldEnd { continue }
+            // A line broken in two (Return on the folded line) unfolds: what follows would be hidden.
+            if let h, edited.location > anchor, edited.location < h.location, inserted.contains("\n"),
+               NSMaxRange(ns.lineRange(for: NSRange(location: anchor, length: 0))) != h.location + delta { continue }
+            let moved = anchor >= oldEnd ? anchor + delta : anchor
+            folds.insert(moved)
+            if let h { hidden[moved] = h.location >= oldEnd ? NSRange(location: h.location + delta, length: h.length) : h }
+        }
+        o.folds = folds
+        o.hidden = hidden
+        if let zoom = o.zoom {
+            if edited.location >= zoom.location && oldEnd <= NSMaxRange(zoom) {
+                o.zoom = NSRange(location: zoom.location, length: zoom.length + delta)
+            } else if oldEnd <= zoom.location && edited.location < zoom.location {
+                o.zoom = NSRange(location: zoom.location + delta, length: zoom.length)
+            } else if edited.location < NSMaxRange(zoom) {
+                o.zoom = nil
+                o.zoomScrollY = nil
+                DispatchQueue.main.async { [weak self] in self?.outlining.onZoomChange?() }
+            }
+        }
+        guard !o.refreshScheduled else { return }
+        o.refreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.outlining.refreshScheduled else { return }
+            self.refreshOutline()
+            self.openFoldsHoldingTheCaret()
+        }
+    }
+
+    // MARK: Moving blocks
+
+    /// ⌥⌘↑ / ⌥⌘↓: moves the block at the caret, or every block the selection touches, past its
+    /// neighbour. At the top or bottom (of the page, its list, or the zoomed section) the block only nudges.
+    @discardableResult
+    func moveBlocks(_ direction: BlockMover.Direction) -> Bool {
+        let limit = outlining.zoom.map { zoom -> NSRange in
+            let heading = (string as NSString).lineRange(for: NSRange(location: zoom.location, length: 0))
+            return NSRange(location: NSMaxRange(heading), length: NSMaxRange(zoom) - NSMaxRange(heading))
+        }
+        guard let move = BlockMover.move(in: string, selection: selectedRange(), direction: direction, folded: outlining.folds, limit: limit) else {
+            bumpBlock(at: selectedRange(), direction: direction)
+            return false
+        }
+        let folds = Set(outlining.folds.map(move.map))
+        animateMove(move) { [self] in
+            applyOutlineEdit(move.range, with: move.text, selection: move.selection, folds: folds, actionName: "Move")
+        }
+        return true
+    }
+
+    /// Replaces `range` with `text` as one undo step that also puts the folds back as they were.
+    func applyOutlineEdit(_ range: NSRange, with text: String, selection: NSRange, folds: Set<Int>, actionName: String) {
+        let ns = string as NSString
+        guard NSMaxRange(range) <= ns.length else { return }
+        let old = ns.substring(with: range)
+        let oldSelection = selectedRange()
+        let oldFolds = outlining.folds
+        let um = undoManager
+        breakUndoCoalescing()
+        um?.disableUndoRegistration()
+        outlining.suspended += 1
+        replace(range, with: text, caret: nil, select: selection)
+        outlining.suspended -= 1
+        um?.enableUndoRegistration()
+        outlining.folds = folds
+        if !folds.isEmpty { startOutlineTracking() }
+        refreshOutline()
+        setSelectedRange(selection)
+        let changed = NSRange(location: range.location, length: (text as NSString).length)
+        um?.registerUndo(withTarget: self) { [weak um] tv in
+            // Only while this view still edits the page the move was made on, and holds what it wrote
+            // (the window may show another page by now, with this page's undo reached from elsewhere).
+            let ns = tv.string as NSString
+            guard tv.undoManager === um, NSMaxRange(changed) <= ns.length, ns.substring(with: changed) == text else { return }
+            tv.applyOutlineEdit(changed, with: old, selection: oldSelection, folds: oldFolds, actionName: actionName)
+        }
+        um?.setActionName(actionName)
+    }
+}

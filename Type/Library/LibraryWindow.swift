@@ -7,7 +7,12 @@ import UniformTypeIdentifiers
 final class LibraryWindowState: ObservableObject {
     @Published var notebook: URL?
     @Published var page: URL? {
-        didSet { if page != oldValue { model = page.map { library.page(for: $0) } } }
+        didSet {
+            guard page != oldValue else { return }
+            // The open page's model already has the new URL when the page was only renamed or moved.
+            navigation.pageChanged(from: oldValue, to: page, relocated: model != nil && model?.url == page)
+            model = page.map { library.page(for: $0) }
+        }
     }
     @Published var renaming: URL?
     /// The open page. Held here so the editor can be reused (not rebuilt) when switching pages.
@@ -27,16 +32,22 @@ final class LibraryWindowState: ObservableObject {
     @Published var searchFocusRequest = 0
     /// Searching every notebook from the sidebar.
     let search = LibrarySearchModel(library: .shared)
+    /// Back and Forward, Open Quickly and page links (see WindowNavigation).
+    let navigation = WindowNavigation()
 
     /// This window's editor, so renaming the open page can edit its text as an undoable change.
     weak var editor: EditorController? {
-        didSet { editor?.setSearchHighlight(search.isActive ? search.query : "") }
+        didSet {
+            editor?.setSearchHighlight(search.isActive ? search.query : "")
+            editor?.navigation.window = navigation
+        }
     }
 
     private var library: LibraryStore { .shared }
     private var searchHighlight: AnyCancellable?
 
     init() {
+        navigation.state = self
         // The open page highlights what the search is looking for, a moment after typing stops.
         searchHighlight = search.$query
             .removeDuplicates()
@@ -123,6 +134,7 @@ final class LibraryWindowState: ObservableObject {
             } else {
                 // A page's name is its first heading; the file follows it.
                 let model = library.page(for: url)
+                let oldTitle = model.title
                 guard let edit = model.headingEdit(for: name) else { return }
                 if model === self.model, let tv = editor?.textView, tv.replaceUndoably(edit.range, with: edit.replacement) {
                     // The open page: edited through its text view, so ⌘Z undoes the rename.
@@ -131,6 +143,7 @@ final class LibraryWindowState: ObservableObject {
                 }
                 model.saveNow()
                 syncFileName(url)
+                navigation.offerLinkUpdate(for: model, from: oldTitle)
             }
         } catch { present(error) }
     }
@@ -206,6 +219,8 @@ struct LibraryWindow: View {
         .navigationSubtitle(state.model != nil ? (state.notebook?.lastPathComponent ?? "") : "")
         .focusedSceneObject(state)
         .focusedSceneObject(controller)
+        .focusedSceneObject(state.navigation)
+        .overlay(alignment: .top) { OpenQuicklyPanel(navigation: state.navigation, quick: state.navigation.quick) }
         .focusedSceneValue(\.showOutline, $showOutline)
         .preferredColorScheme(settings.appearance.colorScheme)
         .onAppear(perform: restoreSelection)
@@ -258,6 +273,7 @@ struct LibraryWindow: View {
         if !storedPage.isEmpty, FileManager.default.fileExists(atPath: storedPage) {
             state.page = URL(fileURLWithPath: storedPage).standardizedFileURL
         }
+        state.navigation.windowAppeared()
     }
 }
 

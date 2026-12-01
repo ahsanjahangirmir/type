@@ -15,6 +15,8 @@ struct HeadingRail: View {
     let onSelect: (RailMark) -> Void
     /// While dragging: bring a heading into view without moving the caret.
     let onScrub: (RailMark) -> Void
+    /// ⌥-click: zoom into the heading's section.
+    var onZoom: ((RailMark) -> Void)? = nil
 
     @State private var hoverY: CGFloat?
     @State private var press: Press?
@@ -75,8 +77,9 @@ struct HeadingRail: View {
                     }
                     .onEnded { value in
                         let i = Self.index(at: value.location.y, count: marks.count, pitch: pitch)
+                        let dragged = press?.dragged == true
                         press = nil
-                        onSelect(marks[i])
+                        if !dragged, NSEvent.modifierFlags.contains(.option), let onZoom { onZoom(marks[i]) } else { onSelect(marks[i]) }
                     }
             )
             .pointerStyle(.default)
@@ -94,7 +97,7 @@ struct HeadingRail: View {
             }
             #if DEBUG
             .onAppear {
-                if let i = UserDefaults.standard.string(forKey: "TypeRailHover").flatMap(Int.init), i < marks.count {
+                if let i = LaunchArguments().string(forKey: "TypeRailHover").flatMap(Int.init), i < marks.count {
                     hoverY = Self.padding + pitch * (CGFloat(i) + 0.5)
                 }
             }

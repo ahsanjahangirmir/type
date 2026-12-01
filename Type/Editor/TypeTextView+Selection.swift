@@ -194,4 +194,12 @@ final class TypeLayoutManager: NSLayoutManager {
         }
         tv.drawDecorations(glyphs: glyphsToShow)
     }
+
+    /// Nothing is underlined on a collapsed line (a misspelling there would show as a stray mark).
+    override func drawUnderline(forGlyphRange glyphRange: NSRange, underlineType: NSUnderlineStyle, baselineOffset: CGFloat,
+                                lineFragmentRect: NSRect, lineFragmentGlyphRange: NSRange, containerOrigin: NSPoint) {
+        if let tv = firstTextView as? TypeTextView, tv.isCollapsed(characterIndexForGlyph(at: glyphRange.location)) { return }
+        super.drawUnderline(forGlyphRange: glyphRange, underlineType: underlineType, baselineOffset: baselineOffset,
+                            lineFragmentRect: lineFragmentRect, lineFragmentGlyphRange: lineFragmentGlyphRange, containerOrigin: containerOrigin)
+    }
 }

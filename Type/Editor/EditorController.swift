@@ -32,6 +32,12 @@ struct SlashCommand: Identifiable {
 struct EditorViewState {
     var selection: NSRange
     var scrollY: CGFloat
+    /// Folds and zoom (see TypeTextView+Outline).
+    var outline = OutlineViewState()
+    /// Each board's collapsed columns and folded cards, in page order.
+    var boards: [BoardMemory] = []
+    /// The diagram editor left open on this page, with its code as typed.
+    var diagramEditor: DiagramEditorState?
 }
 
 @MainActor
@@ -47,9 +53,17 @@ final class EditorController: ObservableObject {
     @Published var searchQuery = ""
     /// The floating format bar over the selection, when it shows.
     @Published var formatBar: FormatBarState?
+    /// The headings down to the section the page is zoomed into, outermost first; empty when the whole page shows.
+    @Published var zoomTrail: [OutlineItem] = []
+    /// The diagram editor, while it is open (see EditorController+Diagrams).
+    @Published var diagramEditor: DiagramEditorState?
+    /// The code in the open diagram editor as typed so far (kept with the page when the window leaves it).
+    var diagramDraft: String?
 
     /// The hairline scroll rail beside the page.
     let rail = EditorScrollRail()
+    /// Page links, backlinks and Back/Forward for this editor (see EditorNavigation).
+    lazy var navigation = EditorNavigation(controller: self)
     var formatBarTask: Task<Void, Never>?
     var formatBarActing = false
     var findQuery = ""
@@ -95,7 +109,8 @@ final class EditorController: ObservableObject {
         analysisTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
-            let result = await Task.detached(priority: .utility) { DocumentAnalysis.analyze(text) }.value
+            let zoom = self?.textView?.zoomedRange
+            let result = await Task.detached(priority: .utility) { EditorController.analyze(text, zoom: zoom) }.value
             guard !Task.isCancelled, let self else { return }
             if self.stats != result.0 { self.stats = result.0 }
             if self.outline != result.1 { self.outline = result.1 }
@@ -223,6 +238,8 @@ final class EditorController: ObservableObject {
         // The outline can lag behind the text, so its offsets may be past the end.
         let length = (tv.string as NSString).length
         let location = min(max(0, location), length)
+        navigation.willReveal(location)
+        tv.revealOutline(NSRange(location: location, length: min(max(0, highlight), length - location)))
         tv.setSelectedRange(NSRange(location: location, length: 0))
         tv.window?.makeFirstResponder(tv)
         if let clip = tv.enclosingScrollView?.contentView {
@@ -264,7 +281,13 @@ final class EditorController: ObservableObject {
         SlashCommand(id: "table", title: "Table", subtitle: "3 × 3 grid", symbol: "tablecells", keywords: ["grid", "table"]) { c, r in
             c.applySlash(r, EditorController.tableSnippet, caret: 2)
         },
+        SlashCommand(id: "board", title: "Board", subtitle: "Columns of cards", symbol: "rectangle.split.3x1", keywords: ["board", "kanban", "columns", "cards"]) { c, r in c.insertBoard(r) },
         SlashCommand(id: "image", title: "Image…", subtitle: "Insert a picture", symbol: "photo", keywords: ["picture", "img", "photo"]) { c, r in c.applySlash(r, ""); c.insertImage() },
+        SlashCommand(id: "diagram", title: "Diagram", subtitle: "Flowcharts, sequences, mind maps", symbol: "point.3.connected.trianglepath.dotted",
+                     keywords: ["mermaid", "flowchart", "chart", "graph", "sequence", "diagram"]) { c, r in
+            c.applySlash(r, "")
+            c.newDiagram(at: r.location)
+        },
         SlashCommand(id: "hr", title: "Divider", subtitle: "Separate sections", symbol: "minus", keywords: ["rule", "hr", "line", "separator"]) { c, r in c.applySlash(r, "---\n") },
         SlashCommand(id: "comment", title: "Comment", subtitle: "Private note, not counted", symbol: "text.bubble", keywords: ["note", "comment"]) { c, r in c.applySlash(r, "<!--  -->", caret: 5) },
         SlashCommand(id: "date", title: "Today’s Date", subtitle: "Insert the current date", symbol: "calendar", keywords: ["date", "today", "time"]) { c, r in

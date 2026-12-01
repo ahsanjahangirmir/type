@@ -436,3 +436,20 @@ private extension Double {
         return (self * m).rounded() / m
     }
 }
+
+/// Debug launch options (`-TypeFold "Heading"`), read from this launch's command line only. Unlike
+/// `UserDefaults.standard`, saved preferences never answer, so a stray saved key can't set up a
+/// state (or change a page) on a later launch.
+struct LaunchArguments {
+    private let values = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+    func object(forKey key: String) -> Any? { values[key] }
+    func string(forKey key: String) -> String? {
+        switch values[key] {
+        case let s as String: s
+        case let n as NSNumber: n.stringValue
+        default: nil
+        }
+    }
+    func bool(forKey key: String) -> Bool { (values[key] as? NSString)?.boolValue ?? (values[key] as? NSNumber)?.boolValue ?? false }
+    func double(forKey key: String) -> Double { (values[key] as? NSString)?.doubleValue ?? (values[key] as? NSNumber)?.doubleValue ?? 0 }
+}

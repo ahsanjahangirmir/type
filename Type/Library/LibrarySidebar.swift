@@ -76,12 +76,12 @@ struct LibrarySidebar: View {
         #if DEBUG
         // Debug builds: `-TypePage /path/page.md` opens a page and `-TypeSearch "words"` starts a search, for screenshots.
         .onAppear {
-            if let path = UserDefaults.standard.string(forKey: "TypePage") {
+            if let path = LaunchArguments().string(forKey: "TypePage") {
                 let url = URL(fileURLWithPath: path).standardizedFileURL
                 state.page = url
                 state.notebook = url.deletingLastPathComponent()
             }
-            if let query = UserDefaults.standard.string(forKey: "TypeSearch") { search.query = query }
+            if let query = LaunchArguments().string(forKey: "TypeSearch") { search.query = query }
         }
         #endif
         .onChange(of: urls) { _, new in order = new }
