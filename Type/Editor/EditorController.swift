@@ -34,6 +34,8 @@ struct EditorViewState {
     var scrollY: CGFloat
     /// Folds and zoom (see TypeTextView+Outline).
     var outline = OutlineViewState()
+    /// Each board's collapsed columns and folded cards, in page order.
+    var boards: [BoardMemory] = []
 }
 
 @MainActor

@@ -47,6 +47,28 @@ extension TypeTextView {
         updateBoardSelection()
     }
 
+    /// Each board's collapsed columns and folded cards, in page order.
+    var boardMemory: [BoardMemory] { boardViews.map(\.controller.memory) }
+
+    /// Shows the page's boards with the columns and cards collapsed that were when it was last open.
+    func restoreBoards(_ memory: [BoardMemory]) {
+        guard memory.contains(where: { !$0.isEmpty }) else { return }
+        layoutBoardViews()
+        for (view, m) in zip(boardViews, memory) { view.controller.restore(m) }
+    }
+
+    /// Another page is coming: its boards start fresh, so nothing collapsed or measured on this
+    /// page carries over to a board that happens to look alike.
+    func resetBoards() {
+        boardHeightAnimations.values.forEach { $0.invalidate() }
+        boardHeightAnimations = [:]
+        boardHeights = [:]
+        boardViews.forEach { $0.removeFromSuperview() }
+        boardViews = []
+        boardSpecs = []
+        boardRunsStale = true
+    }
+
     /// The room the marker line at `location` keeps for its board right now.
     private func reservedBoardHeight(at location: Int) -> CGFloat? {
         guard let p = textStorage?.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle,

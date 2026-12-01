@@ -250,9 +250,15 @@ final class BoardTests: XCTestCase {
         defer { e.close() }
         let c = boardView(e).controller
         c.moveCard(text: "Chapter 2", line: 6, dx: -1, dy: 0)
-        // It keeps its place in the column (first stays first).
+        // It lands at the top of the next column.
         XCTAssertTrue(e.text.contains("* To do\n    * Chapter 2\n    * [ ] Pick a **title**  \n"), e.text)
         XCTAssertTrue(e.text.contains("* Doing\n* Done"))
+        e.tv.undoManager!.undo()
+        XCTAssertEqual(e.text, text)
+        e.spin()
+        // The second card of a column goes to the top of the next one too, its details with it.
+        c.moveCard(text: "Draft intro", line: 3, dx: 1, dy: 0)
+        XCTAssertTrue(e.text.contains("* Doing\n    * Draft intro\n        + check the opening quote\n    * Chapter 2\n"), e.text)
         e.tv.undoManager!.undo()
         XCTAssertEqual(e.text, text)
         e.spin()
@@ -292,6 +298,41 @@ final class BoardTests: XCTestCase {
         e.spin()
         XCTAssertEqual(c.collapsedColumns.count, 1)
         XCTAssertEqual(e.text, text)
+    }
+
+    func testEachPageRemembersItsCollapsedColumnsAndFoldedCards() {
+        let controller = EditorController()
+        let config = AppSettings.shared.editorConfig
+        func view(_ text: String, _ id: Int) -> some View {
+            EditorTextView(text: .constant(text), config: config, controller: controller, documentID: id).frame(width: 900, height: 700)
+        }
+        // Two pages holding the same board: what one page collapses must not show on the other.
+        let a = page("# A\n\n"), b = page("# B\n\n")
+        let host = NSHostingView(rootView: AnyView(view(a, 1)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        func spin() { RunLoop.main.run(until: Date().addingTimeInterval(0.3)) }
+        func show(_ root: some View) { host.rootView = AnyView(root); host.layoutSubtreeIfNeeded(); spin() }
+        host.layoutSubtreeIfNeeded(); spin()
+        guard let tv = controller.textView, let first = tv.boardViews.first?.controller, let board = first.board else {
+            return XCTFail("no board")
+        }
+        first.toggleCollapsed(board.columns[1])
+        first.toggleFolded(board.columns[0].cards[1])
+        spin()
+        XCTAssertEqual(tv.boardMemory, [BoardMemory(collapsedColumns: ["Doing"], foldedCards: ["Draft intro"])])
+
+        show(view(b, 2))
+        XCTAssertEqual(tv.string, b)
+        XCTAssertEqual(tv.boardMemory, [BoardMemory()], "another page's board starts with nothing collapsed")
+
+        show(view(a, 1))
+        XCTAssertEqual(tv.string, a)
+        XCTAssertEqual(tv.boardMemory, [BoardMemory(collapsedColumns: ["Doing"], foldedCards: ["Draft intro"])])
+        XCTAssertEqual(tv.boardViews.first?.controller.collapsedColumns.count, 1)
+        XCTAssertEqual(tv.boardViews.first?.controller.foldedCards.count, 1)
     }
 
     func testTurnIntoListRemovesOnlyTheMarker() {

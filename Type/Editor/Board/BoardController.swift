@@ -4,6 +4,14 @@ import SwiftUI
 /// Where the caret goes when a card starts editing.
 enum BoardCaret: Equatable { case start, end }
 
+/// A board's collapsed columns and folded cards, by their text. Kept for each page while Type is
+/// open (with the caret and scroll position) and never written to the file.
+struct BoardMemory: Equatable {
+    var collapsedColumns: Set<String> = []
+    var foldedCards: Set<String> = []
+    var isEmpty: Bool { collapsedColumns.isEmpty && foldedCards.isEmpty }
+}
+
 /// What the board shows and what the person is doing with it: the parsed board, which card is
 /// being edited, hover-free view state (collapsed columns, folded details) and a drag in flight.
 /// Every change to the board goes through the page as one undoable edit (see `BoardBlockView`).
@@ -82,6 +90,28 @@ final class BoardController: ObservableObject {
     }
 
     func id(ofLine line: Int) -> Int { lineIDs.indices.contains(line) ? lineIDs[line] : -line - 1 }
+
+    // MARK: Memory
+
+    /// The columns collapsed and the cards folded, by their text, so a page shows them that way again.
+    var memory: BoardMemory {
+        guard let board else { return BoardMemory() }
+        var m = BoardMemory()
+        for column in board.columns {
+            if collapsedColumns.contains(id(ofLine: column.title.line)) { m.collapsedColumns.insert(column.title.text) }
+            for card in column.cards where foldedCards.contains(id(ofLine: card.item.line)) { m.foldedCards.insert(card.item.text) }
+        }
+        return m
+    }
+
+    /// Collapses the columns and folds the cards `memory` names (by their text).
+    func restore(_ memory: BoardMemory) {
+        guard let board, !memory.isEmpty else { return }
+        for column in board.columns {
+            if memory.collapsedColumns.contains(column.title.text) { collapsedColumns.insert(id(ofLine: column.title.line)) }
+            for card in column.cards where memory.foldedCards.contains(card.item.text) { foldedCards.insert(id(ofLine: card.item.line)) }
+        }
+    }
     func line(ofID id: Int) -> Int? { lineIDs.firstIndex(of: id) }
 
     // MARK: Committing
@@ -211,7 +241,8 @@ final class BoardController: ObservableObject {
             let to = card.column + dx
             guard board.columns.indices.contains(to) else { NSSound.beep(); return }
             collapsedColumns.remove(id(ofLine: board.columns[to].title.line))
-            change = board.movingCard(line: cardLine, toColumn: to, index: min(card.index, board.columns[to].cards.count))
+            // It lands at the top of the next column, where the eye goes.
+            change = board.movingCard(line: cardLine, toColumn: to, index: 0)
         }
         guard change != nil else { NSSound.beep(); return }
         apply(change, action: "Move Card", focus: true)

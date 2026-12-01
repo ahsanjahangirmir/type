@@ -168,7 +168,9 @@ struct EditorTextView: NSViewRepresentable {
 
         func saveViewState(of tv: TypeTextView) {
             guard let id = documentID, let clip = tv.enclosingScrollView?.contentView else { return }
-            viewStates[id] = EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: MainActor.assumeIsolated { tv.outlining.state })
+            viewStates[id] = MainActor.assumeIsolated {
+                EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: tv.outlining.state, boards: tv.boardMemory)
+            }
         }
 
         /// Restores the caret and scroll position saved for `id`; false if none was saved.
@@ -180,6 +182,7 @@ struct EditorTextView: NSViewRepresentable {
             let loc = min(saved.selection.location, len)
             MainActor.assumeIsolated {
                 tv.restoreOutline(saved.outline)
+                tv.restoreBoards(saved.boards)
                 // Back and Forward can bring the caret back to a spot folded away since.
                 tv.revealOutline(NSRange(location: loc, length: 0))
             }
@@ -201,6 +204,7 @@ struct EditorTextView: NSViewRepresentable {
             MainActor.assumeIsolated { parent.controller.cancelSlash() }
             tv.documentBaseURL = baseURL
             tv.setSelectedRange(NSRange(location: 0, length: 0))
+            MainActor.assumeIsolated { tv.resetBoards() }
             load(text, into: tv)
             if id == nil || !restoreViewState(for: id!, in: tv) {
                 placeCaretForNewDocument(tv)
