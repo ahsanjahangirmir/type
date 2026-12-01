@@ -33,6 +33,17 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Image runs of the current text; rescanned only after the text is restyled.
     private var imageRuns: [(range: NSRange, spec: ImageSpec)] = []
     private var imageRunsStale = true
+    /// Diagrams drawn over their hidden fences (see TypeTextView+Diagrams).
+    var diagramViews: [DiagramBlockView] = []
+    var diagramRuns: [(range: NSRange, spec: DiagramSpec)] = []
+    /// Diagrams whose room is growing or shrinking to a new drawing, by code.
+    var diagramSizeAnimations: [String: CGSize] = [:]
+    /// The diagram shown as its code (its fence's location), until the caret leaves it.
+    var diagramShowingCode: Int?
+    /// Restyles the page (Show Code turned on or off).
+    var onDiagramRestyle: (() -> Void)?
+    /// Opens the diagram editor on the fence at this range.
+    var onEditDiagram: ((NSRange) -> Void)?
 
     /// The caret (drawn by us so it keeps one height and can glide).
     let caretOverlay = CaretOverlay(frame: .zero)
@@ -297,6 +308,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     override func doCommand(by selector: Selector) {
         if events?.textView(self, handleSlashCommand: selector) == true { return }
+        if selector == #selector(insertNewline(_:)), newlineAfterSelectedDiagram() { return }
         if selector == #selector(insertNewline(_:)), newlineAfterSelectedAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), newlineBeforeAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), insertTableRowOnNewline() { return }
@@ -332,6 +344,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             super.insertText(string, replacementRange: replacementRange)
             return
         }
+        if replacementRange.location == NSNotFound || replacementRange == selectedRange(),
+           typeAfterSelectedDiagram(literalText(typed, replacing: NSRange(location: NSMaxRange(selectedRange()), length: 0))) { return }
         // Typing over a selection that crosses table cells clears their text and keeps the table.
         let target = replacementRange.location != NSNotFound ? replacementRange : selectedRange()
         if target.length > 0, deleteKeepingTables(target) {
@@ -1170,7 +1184,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             return true
         }
         switch a.kind {
-        case .image, .rule:
+        case .image, .rule, .diagram:
             setSelectedRange(a.range)
         case .fence, .tableDivider:
             if a.range.location > 0 { super.setSelectedRanges([NSValue(range: NSRange(location: a.range.location - 1, length: 0))], affinity: .downstream, stillSelecting: false) }
@@ -1232,7 +1246,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let ns = string as NSString
         guard loc < ns.length, ns.character(at: loc) == 10, let a = atomicLine(at: loc + 1), a.range.location == loc + 1 else { return false }
         switch a.kind {
-        case .image, .rule:
+        case .image, .rule, .diagram:
             setSelectedRange(a.range)
         case .fence, .tableDivider:
             if NSMaxRange(a.range) < ns.length { setSelectedRange(NSRange(location: NSMaxRange(a.range) + 1, length: 0)) }
@@ -1255,10 +1269,12 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         userEditDepth += 1
         defer { userEditDepth -= 1 }
         let sel = selectedRange()
+        if deleteSelectedDiagram() { return }
         if deleteSelectedAtomicLine(sel) { return }
         if deleteKeepingTables(sel) { return }
         if sel.length > 0, needsVisibleDeletion(sel) { deleteVisible(sel); return }
         if sel.length == 0, removeLinePrefix(at: sel.location) { return }
+        if sel.length == 0, backspaceAfterDiagram(at: sel.location) { return }
         if sel.length == 0, backspaceAfterAtomicLine(at: sel.location) { return }
         if sel.length == 0, backspaceAtTableStart(sel.location) { return }
         if sel.length == 0, isAtTableCellEdge(sel.location, backward: true) { return }
@@ -1305,8 +1321,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         userEditDepth += 1
         defer { userEditDepth -= 1 }
         let sel = selectedRange()
+        if deleteSelectedDiagram() { return }
         if deleteSelectedAtomicLine(sel) { return }
         if deleteKeepingTables(sel) { return }
+        if sel.length == 0, deleteForwardBeforeDiagram(at: sel.location) { return }
         if sel.length == 0, deleteForwardBeforeAtomicLine(at: sel.location) { return }
         if sel.length == 0, isAtTableCellEdge(sel.location, backward: false) { return }
         if sel.length == 0, stepOverTablePipe(backward: false, at: sel.location) { return }
@@ -1348,7 +1366,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     /// The runs of `key` in `range`; with `whole`, each run is extended to its full extent.
-    private func attributeRuns(_ key: NSAttributedString.Key, in range: NSRange, whole: Bool = false) -> [(NSRange, Any)] {
+    func attributeRuns(_ key: NSAttributedString.Key, in range: NSRange, whole: Bool = false) -> [(NSRange, Any)] {
         guard let s = textStorage, range.length > 0 else { return [] }
         let all = NSRange(location: 0, length: s.length)
         var runs: [(NSRange, Any)] = []
@@ -1473,6 +1491,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     func layoutImageViews() {
         guard let storage = textStorage, let lm = layoutManager else { return }
+        layoutDiagramViews(rescan: imageRunsStale)
         if imageRunsStale {
             imageRunsStale = false
             imageRuns = attributeRuns(.typeImage, in: NSRange(location: 0, length: storage.length)).compactMap { range, value in
@@ -1611,7 +1630,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 if prefix > 0 { normalized = (normalized as NSString).substring(from: prefix) }
             }
         }
-        let inserted = raw != nil && !inCell && !intoCode ? normalized : literalText(normalized, replacing: range)
+        let inserted = raw != nil && !inCell && !intoCode ? normalized
+            : intoCode || inCell ? literalText(normalized, replacing: range) : literalKeepingDiagrams(normalized, replacing: range)
         replace(range, with: inserted, caret: range.location + (inserted as NSString).length)
         return true
     }

@@ -56,10 +56,19 @@ struct EditorTextView: NSViewRepresentable {
         tv.documentBaseURL = baseURL
         let coordinator = context.coordinator
         coordinator.styler.imageProvider = { [weak tv] path in tv?.image(for: path) }
+        coordinator.styler.diagramSize = { [weak tv] code in tv?.diagramDisplaySize(for: code) ?? .zero }
+        coordinator.styler.diagramShowsCode = { [weak tv] location in tv?.diagramShowingCode == location }
+        tv.onDiagramRestyle = { [weak tv, weak coordinator] in
+            guard let tv, let coordinator else { return }
+            coordinator.restyle(tv, range: nil)
+        }
+        tv.onEditDiagram = { [weak c = self.controller] block in MainActor.assumeIsolated { c?.editDiagram(block: block) } }
         tv.onColumnWidthChange = { [weak tv, weak coordinator] width in
             guard let tv, let coordinator else { return }
             coordinator.styler.columnWidth = width
-            if coordinator.hasImages { coordinator.restyle(tv, range: nil) }
+            if coordinator.hasImages || (tv.string as NSString).range(of: "mermaid", options: .caseInsensitive).location != NSNotFound {
+                coordinator.restyle(tv, range: nil)
+            }
         }
         let controller = self.controller
         tv.imagePasteHandler = { pb in MainActor.assumeIsolated { controller.saveImages(from: pb) } }
@@ -290,6 +299,7 @@ struct EditorTextView: NSViewRepresentable {
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let tv = notification.object as? TypeTextView else { return }
             tv.refreshFocusDimming()
+            tv.diagramSelectionChanged()
             Task { @MainActor in
                 let c = self.parent.controller
                 if let slash = c.slash {
@@ -338,6 +348,9 @@ struct EditorTextView: NSViewRepresentable {
             if let tv = textView as? TypeTextView, tv.codeBlock(containing: charIndex) != nil {
                 let code = NSMenu(title: "Code Block")
                 code.addItem(ClosureMenuItem(title: "Copy Code") { [weak tv] in tv?.copyCodeBlock(at: charIndex) })
+                if let block = tv.codeBlock(containing: charIndex), tv.diagramShowingCode == block.location {
+                    code.addItem(ClosureMenuItem(title: "Show Diagram") { [weak tv] in tv?.toggleDiagramCode(block: block) })
+                }
                 code.addItem(.separator())
                 code.addItem(ClosureMenuItem(title: "Delete Code Block") { [weak tv] in tv?.deleteCodeBlock(at: charIndex) })
                 let codeItem = NSMenuItem(title: "Code Block", action: nil, keyEquivalent: "")

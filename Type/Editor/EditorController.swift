@@ -47,6 +47,8 @@ final class EditorController: ObservableObject {
     @Published var searchQuery = ""
     /// The floating format bar over the selection, when it shows.
     @Published var formatBar: FormatBarState?
+    /// The diagram editor, while it is open (see EditorController+Diagrams).
+    @Published var diagramEditor: DiagramEditorState?
 
     /// The hairline scroll rail beside the page.
     let rail = EditorScrollRail()
@@ -265,6 +267,11 @@ final class EditorController: ObservableObject {
             c.applySlash(r, EditorController.tableSnippet, caret: 2)
         },
         SlashCommand(id: "image", title: "Image…", subtitle: "Insert a picture", symbol: "photo", keywords: ["picture", "img", "photo"]) { c, r in c.applySlash(r, ""); c.insertImage() },
+        SlashCommand(id: "diagram", title: "Diagram", subtitle: "Flowcharts, sequences, mind maps", symbol: "point.3.connected.trianglepath.dotted",
+                     keywords: ["mermaid", "flowchart", "chart", "graph", "sequence", "diagram"]) { c, r in
+            c.applySlash(r, "")
+            c.newDiagram(at: r.location)
+        },
         SlashCommand(id: "hr", title: "Divider", subtitle: "Separate sections", symbol: "minus", keywords: ["rule", "hr", "line", "separator"]) { c, r in c.applySlash(r, "---\n") },
         SlashCommand(id: "comment", title: "Comment", subtitle: "Private note, not counted", symbol: "text.bubble", keywords: ["note", "comment"]) { c, r in c.applySlash(r, "<!--  -->", caret: 5) },
         SlashCommand(id: "date", title: "Today’s Date", subtitle: "Insert the current date", symbol: "calendar", keywords: ["date", "today", "time"]) { c, r in
