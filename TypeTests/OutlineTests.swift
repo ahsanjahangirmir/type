@@ -187,3 +187,352 @@ final class BlockMoverTests: XCTestCase {
         XCTAssertNotNil(BlockMover.move(in: md, selection: NSRange(location: ns.range(of: "second").location, length: 0), direction: .up, limit: limit))
     }
 }
+
+/// Folding, zooming and moving blocks in a live editor.
+@MainActor
+final class OutlineEditorTests: XCTestCase {
+    private let page = """
+    # Title
+
+    intro
+
+    ## Alpha
+
+    one
+    two
+
+    ### Deep
+
+    deeper
+
+    ## Beta
+
+    - item
+        - child a
+        - child b
+    - other
+
+    last line
+    """
+
+    private func at(_ substring: String, in e: LiveEditor) -> Int {
+        let r = (e.text as NSString).range(of: substring)
+        precondition(r.location != NSNotFound, substring)
+        return r.location
+    }
+
+    private func shown(_ substring: String, in e: LiveEditor) -> Bool { !e.tv.isCollapsed(at(substring, in: e)) }
+
+    /// Runs `body` as its own undo step, as one key press would be.
+    @discardableResult
+    private func step<T>(_ e: LiveEditor, _ body: () -> T) -> T {
+        let um = e.tv.undoManager!
+        um.groupsByEvent = false
+        um.beginUndoGrouping()
+        let result = body()
+        um.endUndoGrouping()
+        e.spin(0.45)
+        return result
+    }
+
+    // MARK: Folding
+
+    func testFoldingHidesTheSectionAndLeavesTheTextAlone() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.caret(at: at("one", in: e))
+        XCTAssertTrue(e.tv.foldAtCaret())
+        e.spin(0.5)
+        XCTAssertEqual(e.text, page, "folding never changes the text")
+        XCTAssertTrue(shown("## Alpha", in: e))
+        XCTAssertFalse(shown("one", in: e))
+        XCTAssertFalse(shown("deeper", in: e), "the subsection is part of the fold")
+        XCTAssertTrue(shown("## Beta", in: e))
+        XCTAssertFalse(e.tv.isCollapsed(e.tv.selectedRange().location), "the caret leaves the fold")
+        XCTAssertEqual(e.tv.foldCapsuleLabel(for: e.tv.foldedRange(at: self.at("## Alpha", in: e))!), "⋯  4 lines")
+
+        XCTAssertTrue(e.tv.unfoldAtCaret())
+        e.spin(0.5)
+        XCTAssertEqual(e.text, page)
+        XCTAssertTrue(shown("one", in: e))
+        XCTAssertTrue(e.tv.collapsedSpans.isEmpty)
+    }
+
+    func testTheInnermostFoldFirstAListItemBeforeItsSection() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.caret(at: at("item", in: e) + 2)
+        e.tv.foldAtCaret()
+        e.spin(0.5)
+        XCTAssertFalse(shown("child a", in: e))
+        XCTAssertTrue(shown("- other", in: e))
+        XCTAssertTrue(e.tv.isFolded(at("- item", in: e)))
+        // Again: now the section around it.
+        e.tv.foldAtCaret()
+        e.spin(0.5)
+        XCTAssertFalse(shown("- other", in: e))
+        XCTAssertEqual(e.text, page)
+    }
+
+    func testFoldAllAndUnfoldAll() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.tv.foldAll()
+        e.spin(0.5)
+        XCTAssertTrue(shown("# Title", in: e))
+        XCTAssertFalse(shown("## Alpha", in: e), "inside the folded title")
+        e.tv.unfoldAll()
+        e.spin(0.5)
+        XCTAssertTrue(e.tv.collapsedSpans.isEmpty)
+        XCTAssertEqual(e.text, page)
+    }
+
+    func testFoldsFollowEditsElsewhereAndDropWhenAnEditReachesIn() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.tv.fold(at("## Alpha", in: e), animated: false)
+        e.spin()
+        // Typing above the fold moves it along.
+        e.caret(at: at("intro", in: e) + 5)
+        e.type(" more")
+        e.spin()
+        XCTAssertTrue(e.tv.isFolded(at("## Alpha", in: e)))
+        XCTAssertFalse(shown("one", in: e))
+        // Typing on the folded line keeps it folded.
+        e.caret(at: at("## Alpha", in: e) + 8)
+        e.type("!")
+        e.spin()
+        XCTAssertTrue(e.tv.isFolded(at("## Alpha!", in: e)), "\(e.tv.outlining.folds) \(at("## Alpha!", in: e)) \(e.text.debugDescription)")
+        // An edit reaching into the hidden lines drops the fold.
+        e.tv.replace(NSRange(location: at("two", in: e), length: 3), with: "TWO", caret: nil)
+        e.spin()
+        XCTAssertFalse(e.tv.isFolded(at("## Alpha!", in: e)))
+        XCTAssertTrue(shown("TWO", in: e))
+    }
+
+    func testCopyAcrossAFoldTakesTheHiddenTextAndUndoBringsItBack() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.tv.fold(at("## Alpha", in: e), animated: false)
+        e.spin()
+        let from = at("intro", in: e), to = at("## Beta", in: e)
+        e.tv.setSelectedRange(NSRange(location: from, length: to - from))
+        e.tv.delete(nil)
+        e.spin()
+        XCTAssertFalse(e.text.contains("deeper"))
+        e.tv.undoManager?.undo()
+        e.spin()
+        XCTAssertEqual(e.text, page)
+    }
+
+    func testFindAndRevealUnfold() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.tv.fold(at("## Alpha", in: e), animated: false)
+        e.spin()
+        // Find selects a match through its client.
+        _ = e.tv.drawnFinder
+        let client = e.tv.drawnFinderClient!
+        let deep = at("deeper", in: e)
+        client.selectedRanges = [NSValue(range: client.drawnRange(for: NSRange(location: deep, length: 6)))]
+        e.spin()
+        XCTAssertTrue(shown("deeper", in: e))
+        XCTAssertEqual(e.tv.selectedRange(), NSRange(location: deep, length: 6))
+
+        // The outline card, the rail and search results reveal through the controller.
+        e.tv.fold(at("## Alpha", in: e), animated: false)
+        e.spin()
+        e.controller.reveal(location: at("two", in: e), length: 3)
+        e.spin()
+        XCTAssertTrue(shown("two", in: e))
+        XCTAssertEqual(e.tv.selectedRange().location, at("two", in: e))
+    }
+
+    func testFoldsAreKeptPerPage() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.tv.fold(at("## Beta", in: e), animated: false)
+        let state = e.tv.outlining.state
+        e.tv.resetOutline()
+        XCTAssertTrue(e.tv.collapsedSpans.isEmpty)
+        e.tv.restoreOutline(state)
+        e.spin()
+        XCTAssertFalse(shown("- other", in: e))
+        XCTAssertEqual(e.text, page)
+    }
+
+    // MARK: Zoom
+
+    func testZoomShowsOnlyTheSectionAndEscStepsOut() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.caret(at: at("deeper", in: e))
+        XCTAssertTrue(e.tv.zoomIntoSectionAtCaret())
+        e.spin(0.8)
+        XCTAssertEqual(e.text, page)
+        XCTAssertTrue(shown("### Deep", in: e))
+        XCTAssertTrue(shown("deeper", in: e))
+        XCTAssertFalse(shown("one", in: e))
+        XCTAssertFalse(shown("## Beta", in: e))
+        XCTAssertEqual(e.controller.zoomTrail.map(\.title), ["Title", "Alpha", "Deep"])
+        XCTAssertEqual(e.tv.zoomedRange, (e.text as NSString).range(of: "### Deep\n\ndeeper\n\n"))
+
+        // Esc: out to Alpha, then Title, then the whole page.
+        e.tv.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        e.spin(0.8)
+        XCTAssertEqual(e.controller.zoomTrail.map(\.title), ["Title", "Alpha"])
+        XCTAssertTrue(shown("one", in: e))
+        XCTAssertFalse(shown("## Beta", in: e))
+        e.tv.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        e.tv.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        e.spin(0.8)
+        XCTAssertNil(e.tv.zoomedRange)
+        XCTAssertTrue(e.controller.zoomTrail.isEmpty)
+        XCTAssertTrue(e.tv.collapsedSpans.isEmpty)
+        XCTAssertEqual(e.text, page)
+    }
+
+    func testCrumbsZoomOutAndTheOutlineFollowsTheZoom() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.tv.zoom(into: at("### Deep", in: e), animated: false)
+        e.spin(0.6)
+        XCTAssertEqual(e.controller.outline.map(\.title), ["Deep"], "the outline shows only the section's headings")
+        XCTAssertEqual(e.controller.stats.words, 2, "the counts cover only the section")
+        e.controller.zoom(to: e.controller.zoomTrail[1])
+        e.spin(0.8)
+        XCTAssertEqual(e.controller.zoomTrail.map(\.title), ["Title", "Alpha"])
+        XCTAssertEqual(e.controller.outline.map(\.title), ["Alpha", "Deep"])
+        e.controller.zoom(to: nil)
+        e.spin(0.8)
+        XCTAssertNil(e.tv.zoomedRange)
+        XCTAssertEqual(e.controller.outline.count, 4)
+    }
+
+    func testRevealOutsideTheZoomZoomsOut() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.tv.zoom(into: at("## Alpha", in: e), animated: false)
+        e.spin()
+        e.controller.reveal(location: at("last line", in: e), length: 4)
+        e.spin(0.4)
+        XCTAssertNil(e.tv.zoomedRange)
+        XCTAssertTrue(shown("last line", in: e))
+    }
+
+    // MARK: Moving blocks
+
+    func testMovingAParagraphIsOneUndoStep() {
+        let md = "first para\n\nsecond para\n\nthird para\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        let um = e.tv.undoManager!
+        e.caret(at: at("second", in: e) + 3)
+        XCTAssertTrue(step(e) { e.tv.moveBlocks(.up) })
+        XCTAssertEqual(e.text, "second para\n\nfirst para\n\nthird para\n")
+        XCTAssertEqual(e.tv.selectedRange().location, 3, "the caret moves with its block")
+        step(e) { e.tv.moveBlocks(.down) }
+        step(e) { e.tv.moveBlocks(.down) }
+        XCTAssertEqual(e.text, "first para\n\nthird para\n\nsecond para\n")
+        XCTAssertEqual(e.tv.selectedRange().location, at("second", in: e) + 3)
+        XCTAssertFalse(e.tv.moveBlocks(.down), "the bottom: nothing moves")
+        e.spin(0.4)
+        XCTAssertEqual(um.undoActionName, "Move", "a bump leaves nothing to undo")
+        XCTAssertEqual(e.text, "first para\n\nthird para\n\nsecond para\n")
+        um.undo()
+        e.spin()
+        XCTAssertEqual(e.text, "first para\n\nsecond para\n\nthird para\n", "one undo, one move")
+        um.undo()
+        e.spin()
+        um.undo()
+        e.spin()
+        XCTAssertEqual(e.text, md, "undo restores the text exactly")
+        um.redo()
+        e.spin()
+        XCTAssertEqual(e.text, "second para\n\nfirst para\n\nthird para\n")
+    }
+
+    func testAFoldedSectionMovesWholeAndStaysFolded() {
+        let md = "# A\n\na text\n\n# B\n\nb text\nmore b\n\n# C\n\nc text\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.tv.fold(at("# A", in: e), animated: false)
+        e.tv.fold(at("# B", in: e), animated: false)
+        e.spin()
+        e.caret(at: at("# B", in: e) + 3)
+        XCTAssertTrue(step(e) { e.tv.moveBlocks(.up) })
+        XCTAssertEqual(e.text, "# B\n\nb text\nmore b\n\n# A\n\na text\n\n# C\n\nc text\n", "two folded sections swap")
+        XCTAssertTrue(e.tv.isFolded(at("# B", in: e)), "still folded after the move")
+        XCTAssertTrue(e.tv.isFolded(at("# A", in: e)))
+        XCTAssertFalse(shown("b text", in: e))
+        XCTAssertFalse(shown("a text", in: e))
+        XCTAssertEqual(e.tv.selectedRange().location, 3, "the caret stays on the moved heading")
+        e.tv.undoManager?.undo()
+        e.spin(0.5)
+        XCTAssertEqual(e.text, md)
+        XCTAssertTrue(e.tv.isFolded(at("# B", in: e)), "undo puts the folds back where they were")
+        XCTAssertTrue(e.tv.isFolded(at("# A", in: e)))
+    }
+
+    func testNumberedItemsRenumberAndUndoExactly() {
+        let md = "1. one\n2. two\n    - sub\n3. three\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.caret(at: at("three", in: e))
+        step(e) { e.tv.moveBlocks(.up) }
+        XCTAssertEqual(e.text, "1. one\n2. three\n3. two\n    - sub\n")
+        e.tv.undoManager?.undo()
+        e.spin()
+        XCTAssertEqual(e.text, md)
+    }
+
+    func testMovesStayInsideTheZoomedSection() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.tv.zoom(into: at("## Beta", in: e), animated: false)
+        e.spin()
+        e.caret(at: at("- item", in: e))
+        XCTAssertFalse(e.tv.moveBlocks(.up), "nothing above the list inside the section")
+        XCTAssertEqual(e.text, page)
+    }
+
+    func testABoardAndADiagramMoveWhole() {
+        let md = "intro\n\n<!-- board -->\n- Todo\n    - card\n- Done\n\n```mermaid\ngraph TD\n```\n"
+        let ns = md as NSString
+        let up = BlockMover.move(in: md, selection: NSRange(location: ns.range(of: "card").location, length: 0), direction: .down)
+        XCTAssertNil(up, "inside the board's list a card moves within its column, not the board")
+        let board = BlockMover.move(in: md, selection: NSRange(location: ns.range(of: "<!--").location, length: 0), direction: .up)!
+        XCTAssertEqual(ns.replacingCharacters(in: board.range, with: board.text),
+                       "<!-- board -->\n- Todo\n    - card\n- Done\n\nintro\n\n```mermaid\ngraph TD\n```\n")
+        let diagram = BlockMover.move(in: md, selection: NSRange(location: ns.range(of: "graph").location, length: 0), direction: .up)!
+        XCTAssertEqual(ns.replacingCharacters(in: diagram.range, with: diagram.text),
+                       "intro\n\n```mermaid\ngraph TD\n```\n\n<!-- board -->\n- Todo\n    - card\n- Done\n")
+    }
+
+    func testUnderReduceMotionEverythingStillWorks() {
+        Motion.overrideReduced = true
+        defer { Motion.overrideReduced = nil }
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.caret(at: at("one", in: e))
+        e.tv.foldAtCaret()
+        e.spin(0.3)
+        XCTAssertFalse(shown("two", in: e))
+        e.caret(at: at("## Beta", in: e))
+        e.tv.zoomIntoSectionAtCaret()
+        e.spin(0.3)
+        XCTAssertFalse(shown("intro", in: e))
+        e.caret(at: at("- other", in: e))
+        e.tv.moveBlocks(.up)
+        e.spin(0.3)
+        XCTAssertTrue(e.text.contains("## Beta\n\n- other\n- item\n    - child a\n    - child b\n\nlast line"), e.text)
+        e.tv.stepOutOfZoom()
+        e.spin(0.3)
+        XCTAssertEqual(e.controller.zoomTrail.map(\.title), ["Title"], "out to the parent first")
+        e.tv.stepOutOfZoom()
+        e.spin(0.3)
+        XCTAssertNil(e.tv.zoomedRange)
+        XCTAssertFalse(e.tv.stepOutOfZoom(), "Esc does its usual thing once out")
+        XCTAssertTrue(e.tv.isFolded(at("## Alpha", in: e)), "the fold outlives the zoom")
+    }
+}

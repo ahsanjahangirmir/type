@@ -67,6 +67,7 @@ struct EditorTextView: NSViewRepresentable {
         scroll.documentView = tv
         controller.textView = tv
         controller.rail.attach(scroll)
+        controller.attachOutline(tv)
         tv.onSearchMatchesChange = { [weak controller] ranges in
             MainActor.assumeIsolated { controller?.searchMatchesChanged(ranges) }
         }
@@ -150,7 +151,7 @@ struct EditorTextView: NSViewRepresentable {
 
         func saveViewState(of tv: TypeTextView) {
             guard let id = documentID, let clip = tv.enclosingScrollView?.contentView else { return }
-            viewStates[id] = EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y)
+            viewStates[id] = EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: MainActor.assumeIsolated { tv.outlining.state })
         }
 
         /// Restores the caret and scroll position saved for `id`; false if none was saved.
@@ -159,6 +160,7 @@ struct EditorTextView: NSViewRepresentable {
             guard let saved = viewStates[id], let scroll = tv.enclosingScrollView else { return false }
             let clip = scroll.contentView
             let len = (tv.string as NSString).length
+            MainActor.assumeIsolated { tv.restoreOutline(saved.outline) }
             let loc = min(saved.selection.location, len)
             tv.setSelectedRange(NSRange(location: loc, length: min(saved.selection.length, len - loc)))
             tv.layoutManager?.ensureLayout(forCharacterRange: NSRange(location: 0, length: min(len, loc + 1)))
@@ -201,6 +203,7 @@ struct EditorTextView: NSViewRepresentable {
         func load(_ text: String, into tv: TypeTextView) {
             let selection = tv.selectedRange()
             tv.resetTypingEffects()
+            MainActor.assumeIsolated { tv.resetOutline() }
             tv.string = text
             tv.bodyAttributes = styler.baseAttributes
             restyle(tv, range: nil)

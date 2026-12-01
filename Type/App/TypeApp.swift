@@ -26,6 +26,7 @@ struct TypeApp: App {
             SidebarCommands()
             ToolbarCommands()
             TypeCommands(settings: settings)
+            OutlineCommands()
         }
 
         // Standalone Markdown / text files opened from Finder.
