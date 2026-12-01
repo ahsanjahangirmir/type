@@ -72,6 +72,7 @@
 		71EFF965413AE6498C2E93FA /* TypeTextView+Edits.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DDE9B2B7BEEFE57C8433AF1 /* TypeTextView+Edits.swift */; };
 		74BE0B7E4F018D977243A68D /* FuzzyMatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92C5BD8D51FFACE2BEA9B812 /* FuzzyMatch.swift */; };
 		765716C6CD7E7BC699C97F30 /* FormatBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99E375691E1E311CA4E6AFA4 /* FormatBar.swift */; };
+		7AA5724B572FF2F1185A9382 /* GlyphTreeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B26CF50AF662F2E5E4E9ED /* GlyphTreeTests.swift */; };
 		7B5753A4086095C77984C53D /* TypeTextView+FormatMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB15BB5B62985B2D4F91CE01 /* TypeTextView+FormatMenu.swift */; };
 		7D014A2C84EA193D9EDF5F85 /* Motion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10C0D216A5A42EDA26B04CA4 /* Motion.swift */; };
 		8066AC1DA11F106C34A57BDB /* EditorController+Diagrams.swift in Sources */ = {isa = PBXBuildFile; fileRef = AEC923A164B57BCA5E662F8D /* EditorController+Diagrams.swift */; };
@@ -244,6 +245,7 @@
 		A297A67AA526D677E15F8E60 /* BlockMover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlockMover.swift; sourceTree = "<group>"; };
 		A6D0D66A0D9F38280982972E /* TypeTextView+Collapse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TypeTextView+Collapse.swift"; sourceTree = "<group>"; };
 		A8CF3ED0867D45BDA51EC3CA /* TypeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TypeApp.swift; sourceTree = "<group>"; };
+		A9B26CF50AF662F2E5E4E9ED /* GlyphTreeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlyphTreeTests.swift; sourceTree = "<group>"; };
 		AD3BF12BA31EBFD89872A9D3 /* FontTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FontTests.swift; sourceTree = "<group>"; };
 		ADC0DBC44807C5896D82AB3E /* TypeTextView+Shortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TypeTextView+Shortcuts.swift"; sourceTree = "<group>"; };
 		AEC923A164B57BCA5E662F8D /* EditorController+Diagrams.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EditorController+Diagrams.swift"; sourceTree = "<group>"; };
@@ -526,6 +528,7 @@
 				0FFDDDF27E61063F10A235A0 /* FeedbackRoundTests.swift */,
 				AD3BF12BA31EBFD89872A9D3 /* FontTests.swift */,
 				EAC513B2C918B02132D61000 /* FormatMenuTests.swift */,
+				A9B26CF50AF662F2E5E4E9ED /* GlyphTreeTests.swift */,
 				45940E66172AEC4402CBEAA5 /* HiddenTextTests.swift */,
 				D599C71EC18F136D0D8CEFCD /* LibraryFixTests.swift */,
 				8332712C8F90A610F716E18B /* NavigationTests.swift */,
@@ -764,6 +767,7 @@
 				2BC843586AEB6E5519B2E9E4 /* FeedbackRoundTests.swift in Sources */,
 				CB7AAA053C3C5B1FAD484580 /* FontTests.swift in Sources */,
 				8159BC603C62A3778D1D5EB3 /* FormatMenuTests.swift in Sources */,
+				7AA5724B572FF2F1185A9382 /* GlyphTreeTests.swift in Sources */,
 				3776132C3D5596DFD0043E34 /* HiddenTextTests.swift in Sources */,
 				55FB65A101F64FAE3DED9D5F /* LibraryFixTests.swift in Sources */,
 				8D67432F404A53F4DDAE0907 /* NavigationTests.swift in Sources */,
