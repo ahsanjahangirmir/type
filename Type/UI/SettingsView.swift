@@ -212,7 +212,7 @@ private struct SoundSettings: View {
                         } label: {
                             Label("Preview", systemImage: "play.fill").labelStyle(.iconOnly)
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
                         .help("Preview \(profile.label)")
                     }
                     .contentShape(.rect)

@@ -61,6 +61,10 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension: [md, markdown, mdown, mkd]
               public.mime-type: [text/markdown]
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.ajm.type.library-item
+            UTTypeDescription: Type Library Item
+            UTTypeConformsTo: [public.data]
   TypeTests:
     type: bundle.unit-test
     platform: macOS
