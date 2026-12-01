@@ -20,6 +20,7 @@ final class LiveEditor {
         config.smartEllipses = false; config.autoCapitalize = false
         config.typingSounds = false
         config.hideCaret = false
+        config.bodyWeight = .regular
         configure(&config)
         let view = EditorTextView(text: .constant(markdown), config: config, controller: controller, baseURL: baseURL)
             .frame(width: 800, height: 900)

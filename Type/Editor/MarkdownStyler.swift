@@ -187,13 +187,7 @@ final class MarkdownStyler {
         } else {
             base = Self.baseFont(choice: config.fontChoice, family: config.customFontFamily, weight: config.bodyWeight, size: size)
         }
-        var traits = base.fontDescriptor.symbolicTraits
-        if bold { traits.insert(.bold) }
-        if italic { traits.insert(.italic) }
-        if traits != base.fontDescriptor.symbolicTraits {
-            let desc = base.fontDescriptor.withSymbolicTraits(traits)
-            base = NSFont(descriptor: desc, size: base.pointSize) ?? base
-        }
+        base = FontResolver.adding(bold: bold, italic: italic, to: base)
         fontCache[key] = base
         return base
     }
@@ -314,13 +308,13 @@ final class MarkdownStyler {
         range = expandedOverBoards(range, boards: boards, in: ns)
 
         storage.beginEditing()
-        spaceAfterCodeBlocks(storage, ns: ns, range: range, blocks: blocks)
         storage.setAttributes(baseAttributes, range: range)
 
         ns.enumerateSubstrings(in: range, options: [.byParagraphs, .substringNotRequired]) { _, line, enclosing, _ in
             self.styleLine(storage, ns: ns, line: line, enclosing: enclosing, blocks: blocks)
         }
         for t in tables { alignTable(storage, ns: ns, table: t) }
+        spaceAfterCodeBlocks(storage, ns: ns, range: range, blocks: blocks)
 
         for comment in blocks.comments where NSIntersectionRange(comment, range).length > 0 {
             let r = NSIntersectionRange(comment, range)
@@ -334,6 +328,12 @@ final class MarkdownStyler {
             let end = NSMaxRange(comment)
             if comment.length >= 7, ns.substring(with: NSRange(location: end - 3, length: 3)) == "-->", NSLocationInRange(end - 1, range) {
                 hideRange(storage, NSRange(location: end - 3, length: 3))
+            }
+        }
+        styleBoards(storage, ns: ns, range: range, boards: boards)
+        storage.endEditing()
+    }
+
     /// The line after a code block keeps the gap a paragraph leaves after itself: the block's
     /// hidden closing fence has none, so without this the next line sits right under the block.
     private func spaceAfterCodeBlocks(_ s: NSTextStorage, ns: NSString, range: NSRange, blocks: BlockRanges) {
@@ -348,12 +348,6 @@ final class MarkdownStyler {
             p.paragraphSpacingBefore = gap
             s.addAttribute(.paragraphStyle, value: p, range: NSIntersectionRange(ns.paragraphRange(for: NSRange(location: next, length: 0)), range))
         }
-    }
-
-            }
-        }
-        styleBoards(storage, ns: ns, range: range, boards: boards)
-        storage.endEditing()
     }
 
     private func styleLine(_ s: NSTextStorage, ns: NSString, line: NSRange, enclosing: NSRange, blocks: BlockRanges) {
@@ -842,11 +836,7 @@ final class MarkdownStyler {
     func addTraits(_ s: NSTextStorage, _ range: NSRange, bold: Bool = false, italic: Bool = false) {
         s.enumerateAttribute(.font, in: range) { value, sub, _ in
             guard let f = value as? NSFont else { return }
-            var traits = f.fontDescriptor.symbolicTraits
-            if bold { traits.insert(.bold) }
-            if italic { traits.insert(.italic) }
-            let desc = f.fontDescriptor.withSymbolicTraits(traits)
-            if let nf = NSFont(descriptor: desc, size: f.pointSize) { s.addAttribute(.font, value: nf, range: sub) }
+            s.addAttribute(.font, value: FontResolver.adding(bold: bold, italic: italic, to: f), range: sub)
         }
     }
 }
