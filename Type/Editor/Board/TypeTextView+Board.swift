@@ -12,8 +12,15 @@ extension TypeTextView {
         if boardRunsStale {
             boardRunsStale = false
             var specs: [BoardSpec] = []
-            storage.enumerateAttribute(.typeBoard, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
-                if let spec = value as? BoardSpec { specs.append(spec) }
+            let ns = storage.string as NSString
+            storage.enumerateAttribute(.typeBoard, in: NSRange(location: 0, length: storage.length)) { value, run, _ in
+                guard let spec = value as? BoardSpec else { return }
+                // The spec holds where the board was when it was styled; an edit above it since (one
+                // that didn't restyle it) moved it along with its marker line, which starts the run.
+                let range = NSRange(location: run.location, length: spec.range.length)
+                guard NSMaxRange(range) <= ns.length,
+                      BoardScanner.isMarker(ns.substring(with: ns.lineRange(for: NSRange(location: range.location, length: 0))).trimmingCharacters(in: .newlines)) else { return }
+                specs.append(range == spec.range ? spec : BoardSpec(range: range, height: spec.height))
             }
             let old = boardSpecs.map(\.range)
             boardSpecs = specs
@@ -187,7 +194,16 @@ extension TypeTextView {
 
     /// The board whose block holds `location` (its marker line through its last list line).
     func boardBlock(containing location: Int) -> NSRange? {
-        BoardScanner.blocks(in: string).first { location >= $0.location && location <= NSMaxRange($0) }
+        boardBlocks.first { location >= $0.location && location <= NSMaxRange($0) }
+    }
+
+    /// Every board's block: the ones drawn now, unless the text changed since they were found
+    /// (then the page is scanned again). Selection changes ask often; scanning each time is slow.
+    private var boardBlocks: [NSRange] {
+        guard !boardSpecs.isEmpty else { return [] }
+        let length = (string as NSString).length
+        if !boardRunsStale, boardSpecs.allSatisfy({ NSMaxRange($0.range) <= length }) { return boardSpecs.map(\.range) }
+        return BoardScanner.blocks(in: string)
     }
 
     /// Selects the whole board (after a first Backspace, or a Delete just before it).
@@ -200,7 +216,7 @@ extension TypeTextView {
     func expandedOverBoards(_ range: NSRange) -> NSRange {
         guard !boardSpecs.isEmpty else { return range }
         var start = range.location, end = NSMaxRange(range)
-        for block in BoardScanner.blocks(in: string) {
+        for block in boardBlocks {
             if start > block.location, start < NSMaxRange(block) { start = block.location }
             if end > block.location, end < NSMaxRange(block) { end = NSMaxRange(block) }
         }

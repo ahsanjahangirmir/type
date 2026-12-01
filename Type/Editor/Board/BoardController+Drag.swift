@@ -91,13 +91,14 @@ extension BoardController {
             let from = board.columns.firstIndex { id(ofLine: $0.title.line) == d.id } ?? 0
             change = board.movingColumn(from: from, to: d.index)
         }
+        let base = source
         d.settling = true
         d.settleFrame = gapFrame.map { $0.offsetBy(dx: -scrollX, dy: 0) }
         withAnimation(Self.partSpring) { drag = d }
         finishSettling(after: Motion.reduced ? 0.12 : 0.26) { [weak self] in
             guard let self else { return }
             self.justDropped = d.id
-            self.apply(change, action: d.kind == .card ? "Move Card" : "Move Column")
+            self.apply(change, action: d.kind == .card ? "Move Card" : "Move Column", from: base)
         }
     }
 

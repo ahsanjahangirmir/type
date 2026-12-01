@@ -214,7 +214,9 @@ final class DiagramRenderer: NSObject, WKNavigationDelegate {
         config.suppressesIncrementalRendering = true
         let content = WKUserContentController()
         content.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        if let rules = await Self.blockNetworkRules() { content.add(rules) }
+        // The page's content policy already blocks the network; without these rules too, nothing renders.
+        guard let rules = await Self.blockNetworkRules() else { return false }
+        content.add(rules)
         config.userContentController = content
         let frame = NSRect(x: 0, y: 0, width: 800, height: 600)
         let view = WKWebView(frame: frame, configuration: config)
@@ -239,7 +241,7 @@ final class DiagramRenderer: NSObject, WKNavigationDelegate {
     }
 
     /// A content rule that blocks every web address, so a diagram can never reach the network.
-    private static func blockNetworkRules() async -> WKContentRuleList? {
+    static func blockNetworkRules() async -> WKContentRuleList? {
         let json = "[" + ["^https?://", "^wss?://", "^ftp://"].map { #"{"trigger":{"url-filter":"\#($0)"},"action":{"type":"block"}}"# }.joined(separator: ",") + "]"
         return try? await WKContentRuleListStore.default()?.compileContentRuleList(forIdentifier: "TypeDiagramsOffline", encodedContentRuleList: json)
     }

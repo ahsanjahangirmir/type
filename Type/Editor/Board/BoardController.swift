@@ -117,11 +117,13 @@ final class BoardController: ObservableObject {
     // MARK: Committing
 
     /// Applies `change` to the page as one undoable edit, then focuses its line when asked.
+    /// `base` is the board text the change was worked out from, when that was a moment ago (a drop
+    /// that settles first, a question asked first): if the page moved on since, nothing changes.
     @discardableResult
-    func apply(_ change: BoardChange?, action: String, focus: Bool = false, caret: BoardCaret = .end) -> Bool {
+    func apply(_ change: BoardChange?, action: String, focus: Bool = false, caret: BoardCaret = .end, from base: String? = nil) -> Bool {
         guard let change, let host else { return false }
         let new = change.source
-        guard host.commit(old: source, new: new, action: action) else {
+        guard host.commit(old: base ?? source, new: new, action: action) else {
             // The page changed under the board (an undo, say): show what it holds now.
             host.textView?.boardRunsStale = true
             host.textView?.layoutBoardViews()
@@ -317,6 +319,7 @@ final class BoardController: ObservableObject {
     func deleteColumn(_ column: Int) {
         guard let board, board.columns.indices.contains(column) else { return }
         let c = board.columns[column]
+        let base = source
         if !c.cards.isEmpty {
             let alert = NSAlert()
             let name = c.title.text.isEmpty ? "this column" : "“\(c.title.text)”"
@@ -328,10 +331,11 @@ final class BoardController: ObservableObject {
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         if board.columns.count == 1 {
-            host?.deleteWholeBoard()
+            // Only the board that was asked about (the page may have changed during the question).
+            if source == base { host?.deleteWholeBoard() } else { NSSound.beep() }
             return
         }
-        apply(board.deleting(line: c.title.line), action: "Delete Column")
+        apply(board.deleting(line: c.title.line), action: "Delete Column", from: base)
     }
 
     // MARK: Measuring

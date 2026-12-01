@@ -289,6 +289,58 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(e.text, before)
     }
 
+    func testADropNeverUndoesAnEditMadeWhileItSettles() {
+        let text = page()
+        let e = LiveEditor(text)
+        defer { e.close() }
+        let c = boardView(e).controller
+        c.drag = BoardDrag(kind: .card, id: c.id(ofLine: 2), origin: CGRect(x: 0, y: 0, width: 256, height: 40), grab: .zero,
+                           pointer: .zero, column: 2, index: 0)
+        c.endDrag()
+        // While the card settles, the board changes (the same page in another window, say).
+        let r = (e.text as NSString).range(of: "Chapter 2")
+        e.tv.replace(r, with: "Chapter Two", caret: nil)
+        let changed = e.text
+        e.spin(0.6)
+        XCTAssertEqual(e.text, changed, "the drop worked out from the old board doesn't overwrite the new one")
+        XCTAssertNil(c.drag)
+    }
+
+    func testTheBoardFollowsTextAddedFarAboveIt() {
+        let board = "<!-- board -->\n* To do\n    * a\n* Done"
+        let e = LiveEditor("# Title\n\nFirst paragraph.\n\nSecond paragraph.\n\n" + board + "\n\nAfter\n")
+        defer { e.close() }
+        let view = boardView(e)
+        func check(_ why: String) {
+            e.spin(0.3)
+            XCTAssertEqual(view.sourceRange, (e.text as NSString).range(of: board), why)
+            XCTAssertEqual(view.controller.source, board, why)
+            XCTAssertNotNil(view.controller.board, why)
+        }
+        e.caret(at: 2)
+        e.type("My ")
+        check("typing in the title")
+        e.tv.replace(NSRange(location: 0, length: 0), with: "A line added by an edit that isn't typing\n\n", caret: nil)
+        check("an edit made some other way (Update Links, Move, Undo)")
+        e.tv.undoManager?.undo()
+        check("undone")
+    }
+
+    func testDeleteBoardOnlyDeletesTheBoardItShows() {
+        let text = page()
+        let e = LiveEditor(text)
+        defer { e.close() }
+        let view = boardView(e)
+        // The page changes before the board is laid out again: its old range now holds other lines.
+        e.tv.replace(NSRange(location: 0, length: 0), with: "A new first line\n", caret: nil)
+        let changed = e.text
+        view.deleteWholeBoard()
+        XCTAssertEqual(e.text, changed, "nothing else is deleted")
+        e.spin(0.3)
+        e.tv.boardViews.first?.deleteWholeBoard()
+        XCTAssertEqual(e.text, "A new first line\nIntro\n\n\nAfter\n")
+    }
+
     func testCollapsingAColumnIsViewStateOnly() {
         let text = page()
         let e = LiveEditor(text)

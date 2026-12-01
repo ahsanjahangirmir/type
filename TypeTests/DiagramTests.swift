@@ -110,6 +110,27 @@ final class DiagramTests: XCTestCase {
         XCTAssertLessThan(e.tv.selectedRange().location, block.location)
     }
 
+    func testTheRulesThatKeepDiagramsOfflineCompile() async {
+        // Diagrams render only with these rules in place.
+        let rules = await DiagramRenderer.blockNetworkRules()
+        XCTAssertNotNil(rules)
+    }
+
+    func testTheDiagramFollowsTextAddedFarAboveIt() {
+        let fenceText = "```mermaid\ngraph TD\n  a --> b\n```"
+        let e = LiveEditor("# Title\n\nFirst paragraph.\n\nSecond paragraph.\n\n" + fenceText + "\n\nAfter\n")
+        defer { e.close() }
+        e.spin(0.3)
+        e.tv.replace(NSRange(location: 0, length: 0), with: "A line added by an edit that isn't typing\n\n", caret: nil)
+        e.spin(0.3)
+        let block = (e.text as NSString).range(of: fenceText)
+        XCTAssertEqual(e.tv.diagramRuns.first?.spec.block, block)
+        // So selecting and deleting it takes the fence and nothing else.
+        e.tv.setSelectedRange(block)
+        e.tv.deleteBackward(nil)
+        XCTAssertEqual(e.text, "A line added by an edit that isn't typing\n\n# Title\n\nFirst paragraph.\n\nSecond paragraph.\n\n\nAfter\n")
+    }
+
     func testBackspaceSelectsThenDeletesTheWholeFence() {
         let markdown = "Intro\n```mermaid\ngraph TD\n  a --> b\n```\nAfter\n"
         let e = LiveEditor(markdown)

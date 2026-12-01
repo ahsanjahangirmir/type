@@ -42,7 +42,13 @@ extension TypeTextView {
         guard let storage = textStorage, let lm = layoutManager else { return }
         if rescan {
             diagramRuns = attributeRuns(.typeDiagram, in: NSRange(location: 0, length: storage.length)).compactMap { range, value in
-                (value as? DiagramSpec).map { (range, $0) }
+                guard let spec = value as? DiagramSpec else { return nil }
+                // The spec holds where the fence was when it was styled; an edit above it since (one
+                // that didn't restyle it) moved it along with its opening line, which starts the run.
+                guard range.location != spec.block.location else { return (range, spec) }
+                let block = NSRange(location: range.location, length: spec.block.length)
+                guard NSMaxRange(block) <= storage.length else { return nil }
+                return (range, DiagramSpec(code: spec.code, block: block, displaySize: spec.displaySize))
             }
             // The code under a diagram keeps no spelling marks (they would draw as stray dots).
             for (_, spec) in diagramRuns { refreshSpellingMarks(in: spec.block, recheckShown: false) }

@@ -179,9 +179,17 @@ final class BoardBlockView: NSView {
 
     func returnToText() { textView?.returnFromBoard(self) }
 
-    /// Removes the board whole: marker line, list and the newline after it.
+    /// Removes the board whole: marker line, list and the newline after it. Only while the page
+    /// still holds this board where it was last drawn; otherwise it is drawn again from the page.
     func deleteWholeBoard() {
         guard let tv = textView else { return }
+        let ns = tv.string as NSString
+        guard NSMaxRange(sourceRange) <= ns.length, ns.substring(with: sourceRange) == controller.source else {
+            NSSound.beep()
+            tv.boardRunsStale = true
+            tv.layoutBoardViews()
+            return
+        }
         tv.window?.makeFirstResponder(tv)
         tv.deleteLine(containing: sourceRange)
         tv.undoManager?.setActionName("Delete Board")
