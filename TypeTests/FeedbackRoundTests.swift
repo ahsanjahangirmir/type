@@ -573,4 +573,21 @@ extension FeedbackRoundTests {
         e.tv.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertEqual(e.text, md)
     }
+
+    /// Typing over a selection whose deletion a fold refuses (it would cut into the folded lines)
+    /// opens the fold rather than trying again for ever.
+    func testTypingOverASelectionAFoldRefusesEnds() {
+        let md = "## Tasks\n- [ ] milk\n- [ ] eggs\n\nAfter\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.tv.fold(0, animated: false)
+        e.spin(0.2)
+        XCTAssertTrue(e.tv.isCollapsed(9), "the list is folded")
+        let cut = NSRange(location: 5, length: 4)  // "ks" and the line break, up to the folded list
+        e.tv.setSelectedRange(cut)
+        XCTAssertTrue(e.tv.needsVisibleDeletion(cut))
+        e.tv.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+        e.spin(0.4)
+        XCTAssertTrue(e.text.contains("- [ ] milk\n- [ ] eggs\n\nAfter\n"), "the folded lines are whole: \(e.text)")
+    }
 }

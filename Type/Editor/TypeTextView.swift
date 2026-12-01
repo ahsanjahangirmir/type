@@ -390,16 +390,20 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
            typeAfterSelectedDiagram(literalText(typed, replacing: NSRange(location: NSMaxRange(selectedRange()), length: 0))) { return }
         // Typing over a selection that crosses table cells clears their text and keeps the table.
         let target = replacementRange.location != NSNotFound ? replacementRange : selectedRange()
+        // Each types again only once the selection has gone: a deletion that was refused (it would
+        // break a fold's hidden lines; the fold opens instead) leaves it, and trying again would never end.
         if target.length > 0, deleteKeepingTables(target) {
-            insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            if selectedRange().length == 0 { insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0)) }
             return
         }
         // Typing over a selection that cuts through formatting or a line prefix keeps the Markdown whole.
         if target.length > 0, needsVisibleDeletion(target) {
-            // Over only hidden syntax (a code block's closing fence, say) nothing can go: typing
-            // there would break it, and trying again would never end.
+            // Over only hidden syntax (a code block's closing fence, say) nothing can go: typing there would break it.
+            let length = (self.string as NSString).length
             guard deleteVisible(target) else { return NSSound.beep() }
-            insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            if (self.string as NSString).length < length, selectedRange().length == 0 {
+                insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
             return
         }
         // Typed characters are literal: Markdown punctuation is stored escaped.
