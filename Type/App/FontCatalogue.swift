@@ -427,7 +427,7 @@ enum FontResolver {
             heavier = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
         }
         guard weight(of: heavier) > weight(of: font) + 0.01 else { return result }
-        if italic, let slanted = NSFont(descriptor: heavier.fontDescriptor.withSymbolicTraits(heavier.fontDescriptor.symbolicTraits.union(.italic)), size: heavier.pointSize) {
+        if italic || current.contains(.italic), let slanted = NSFont(descriptor: heavier.fontDescriptor.withSymbolicTraits(heavier.fontDescriptor.symbolicTraits.union(.italic)), size: heavier.pointSize) {
             heavier = slanted
         }
         return heavier
