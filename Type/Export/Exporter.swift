@@ -170,7 +170,7 @@ enum Exporter {
         if target != .richText {
             fontCSS = embeddedFontCSS([fontChoice == .custom ? customFamily : "", headingFamily, codeFamily]) + fontCSS
         }
-        var body = MarkdownHTML.render(markdown)
+        var body = MarkdownHTML.render(markdown, boards: target != .richText)
         if target == .paged {
             // Disabled form controls print faintly; draw the boxes with CSS instead.
             body = body.replacingOccurrences(of: "<input type=\"checkbox\" disabled checked>", with: "<span class=\"box on\"></span>")
@@ -258,6 +258,7 @@ enum Exporter {
         pre { background: #f2f2f4; padding: 0.8em 1em; border-radius: 8px; overflow-x: auto; line-height: 1.4; white-space: pre-wrap; }
         pre code { background: none; padding: 0; font-size: 0.86em; }
         img { max-width: 100%; height: auto; border-radius: 6px; }
+        \(MarkdownHTML.boardCSS)
         table { border-collapse: collapse; width: auto; max-width: 100%; }
         th, td { border: 1px solid #d1d1d6; padding: 0.4em 0.75em; text-align: left; vertical-align: top; }
         th { background: #f5f5f7; font-weight: 600; }

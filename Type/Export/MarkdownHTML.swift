@@ -4,7 +4,12 @@ import Foundation
 /// headings, paragraphs, emphasis, strike, highlight, code, links, images,
 /// block quotes, nested lists, checklists, tables and rules. Comments are dropped.
 enum MarkdownHTML {
-    static func render(_ markdown: String) -> String {
+    /// `boards` draws boards as columns (see MarkdownHTML+Board); otherwise they stay lists.
+    static func render(_ markdown: String, boards: Bool = false) -> String {
+        if boards {
+            let (rest, html) = extractBoards(markdown.replacingOccurrences(of: "\r\n", with: "\n"))
+            if !html.isEmpty { return insertBoards(render(rest), html) }
+        }
         let cleaned = stripComments(markdown.replacingOccurrences(of: "\r\n", with: "\n"))
         let lines = cleaned.components(separatedBy: "\n")
         var html = ""
