@@ -1,0 +1,293 @@
+import AppKit
+
+/// Mermaid diagrams on the page: a ```mermaid fence is drawn by a `DiagramBlockView` over its first
+/// line (which keeps the diagram's room) while the rest of the fence takes no room (collapsed lines).
+/// The text itself is never changed by drawing; only edits the writer makes change it.
+///
+/// A diagram behaves like an image: a click selects it (the whole fence), Backspace after it
+/// selects it and a second Backspace deletes it, Return with it selected opens a line below.
+extension TypeTextView {
+    /// The room kept for a diagram not drawn yet, and for one that can't be drawn.
+    static let diagramPlaceholderHeight: CGFloat = 168
+    static let diagramErrorHeight: CGFloat = 132
+
+    /// The style diagrams are drawn in on this page now (theme, Light or Dark, body font).
+    var diagramStyle: DiagramStyle {
+        DiagramStyle.page(config ?? AppSettings.shared.editorConfig, appearance: effectiveAppearance)
+    }
+
+    /// The size `code` takes on the page: its drawing fitted to the column, or the room kept for
+    /// it until it is drawn (its last drawn size, so a theme change moves nothing).
+    func diagramDisplaySize(for code: String) -> CGSize {
+        if let animating = diagramSizeAnimations[DiagramRenderer.normalized(code)] { return animating }
+        return diagramTargetSize(for: code)
+    }
+
+    private func diagramTargetSize(for code: String) -> CGSize {
+        let renderer = DiagramRenderer.shared
+        let column = max(80, columnWidth)
+        switch renderer.cached(code, style: diagramStyle) {
+        case .diagram(let d)?: return DiagramStyle.fitted(d.size, width: column)
+        case .failure?: return CGSize(width: column, height: Self.diagramErrorHeight)
+        case nil: break
+        }
+        if let last = renderer.lastSize(of: code) { return DiagramStyle.fitted(last, width: column) }
+        return CGSize(width: column, height: Self.diagramPlaceholderHeight)
+    }
+
+    // MARK: Views
+
+    /// Places a view over every diagram (called with the image layout).
+    func layoutDiagramViews(rescan: Bool) {
+        guard let storage = textStorage, let lm = layoutManager else { return }
+        if rescan {
+            diagramRuns = attributeRuns(.typeDiagram, in: NSRange(location: 0, length: storage.length)).compactMap { range, value in
+                (value as? DiagramSpec).map { (range, $0) }
+            }
+            // The code under a diagram keeps no spelling marks (they would draw as stray dots).
+            for (_, spec) in diagramRuns { refreshSpellingMarks(in: spec.block, recheckShown: false) }
+        }
+        let runs = diagramRuns
+        while diagramViews.count < runs.count {
+            let v = DiagramBlockView(frame: .zero)
+            v.textView = self
+            addSubview(v, positioned: .below, relativeTo: caretOverlay)
+            diagramViews.append(v)
+        }
+        while diagramViews.count > runs.count { diagramViews.removeLast().removeFromSuperview() }
+        guard !runs.isEmpty else { return }
+        let style = diagramStyle
+        let sel = selectedRange()
+        for (i, (range, spec)) in runs.enumerated() {
+            let view = diagramViews[i]
+            guard NSMaxRange(range) <= storage.length else { continue }
+            view.configure(spec: spec, style: style)
+            let g = lm.glyphIndexForCharacter(at: range.location)
+            let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+            let size = diagramDisplaySize(for: spec.code)
+            let x = textContainerOrigin.x + frag.minX + (columnWidth - size.width) / 2
+            let frame = NSRect(x: x.rounded(), y: (textContainerOrigin.y + frag.minY + DiagramSpec.padding).rounded(),
+                               width: size.width, height: size.height)
+            if view.frame != frame { view.frame = frame }
+            let collapsed = isCollapsed(range.location)
+            if view.isHidden != collapsed { view.isHidden = collapsed }
+            view.isSelected = sel.length > 0 && NSIntersectionRange(sel, spec.block).length > 0
+        }
+    }
+
+    /// A diagram finished drawing: if it needs a different room than was kept, the room grows
+    /// or shrinks to it smoothly.
+    func diagramDidRender(_ code: String) {
+        let key = DiagramRenderer.normalized(code)
+        guard let run = diagramRuns.first(where: { DiagramRenderer.normalized($0.1.code) == key }) else { return }
+        let from = diagramSizeAnimations[key] ?? run.1.displaySize
+        let to = diagramTargetSize(for: code)
+        guard abs(from.height - to.height) >= 1 || abs(from.width - to.width) >= 1 else { return }
+        animateDiagramSize(key, from: from, to: to)
+    }
+
+    /// Steps the kept room from `from` to `to` (changing only the first line's paragraph style),
+    /// so the text below glides instead of jumping. With Reduce Motion it moves at once.
+    private func animateDiagramSize(_ key: String, from: CGSize, to: CGSize) {
+        let duration: CFTimeInterval = Motion.reduced || window == nil ? 0 : 0.24
+        let start = CACurrentMediaTime()
+        diagramSizeAnimations[key] = from
+        func step() {
+            let t = duration == 0 ? 1 : min(1, (CACurrentMediaTime() - start) / duration)
+            let e = 1 - pow(1 - t, 3)
+            let size = CGSize(width: from.width + (to.width - from.width) * e, height: (from.height + (to.height - from.height) * e).rounded())
+            if t >= 1 { diagramSizeAnimations[key] = nil } else { diagramSizeAnimations[key] = size }
+            applyDiagramHeight(key, height: t >= 1 ? to.height : size.height)
+            if t < 1 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60) { [weak self] in
+                    guard self != nil else { return }
+                    step()
+                }
+            }
+        }
+        step()
+    }
+
+    /// Sets the room kept on the first line of every diagram with this code.
+    private func applyDiagramHeight(_ key: String, height: CGFloat) {
+        guard let storage = textStorage else { return }
+        let ns = storage.string as NSString
+        storage.beginEditing()
+        for (range, spec) in diagramRuns where DiagramRenderer.normalized(spec.code) == key && NSMaxRange(range) <= ns.length {
+            let line = ns.lineRange(for: NSRange(location: range.location, length: 0))
+            let current = storage.attribute(.paragraphStyle, at: line.location, effectiveRange: nil) as? NSParagraphStyle
+            let p = (current?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+            p.minimumLineHeight = (height + 2 * DiagramSpec.padding).rounded()
+            p.maximumLineHeight = p.minimumLineHeight
+            storage.addAttribute(.paragraphStyle, value: p, range: line)
+        }
+        storage.endEditing()
+        scheduleImageLayout(textChanged: false)
+    }
+
+    // MARK: Selection & editing
+
+    /// The diagram whose fence holds `location`, if one is drawn there.
+    func diagram(at location: Int) -> DiagramSpec? {
+        diagramRuns.first { location >= $0.1.block.location && location <= NSMaxRange($0.1.block) }?.1
+    }
+
+    func selectDiagram(_ view: DiagramBlockView) {
+        guard let spec = view.spec else { return }
+        window?.makeFirstResponder(self)
+        setSelectedRange(spec.block)
+    }
+
+    /// The selected diagram, when the selection is exactly one (or inside one).
+    private var selectedDiagram: DiagramSpec? {
+        let sel = selectedRange()
+        guard sel.length > 0, let d = diagram(at: sel.location), NSMaxRange(sel) <= NSMaxRange(d.block) else { return nil }
+        return d
+    }
+
+    /// Backspace or Delete with a diagram selected removes its fence, lines and all.
+    func deleteSelectedDiagram() -> Bool {
+        guard let d = selectedDiagram else { return false }
+        deleteDiagram(block: d.block)
+        return true
+    }
+
+    /// Backspace at the start of the line after a diagram selects it.
+    func backspaceAfterDiagram(at loc: Int) -> Bool {
+        let ns = string as NSString
+        guard loc > 0, loc <= ns.length, ns.character(at: loc - 1) == 10, let d = diagram(at: loc - 1), NSMaxRange(d.block) == loc - 1 else { return false }
+        let current = contentLineRange(at: loc)
+        if current.length == 0, NSMaxRange(current) < ns.length {
+            // An empty line below a diagram: remove the empty line, keep the diagram.
+            replace(NSRange(location: loc, length: 1), with: "", caret: loc)
+            return true
+        }
+        setSelectedRange(d.block)
+        return true
+    }
+
+    /// Forward Delete at the end of the line before a diagram selects it.
+    func deleteForwardBeforeDiagram(at loc: Int) -> Bool {
+        let ns = string as NSString
+        guard loc < ns.length, ns.character(at: loc) == 10, let d = diagram(at: loc + 1), d.block.location == loc + 1 else { return false }
+        setSelectedRange(d.block)
+        return true
+    }
+
+    /// Return with a diagram selected opens a new line below it.
+    func newlineAfterSelectedDiagram() -> Bool {
+        guard let d = selectedDiagram else { return false }
+        let end = NSMaxRange(d.block)
+        replace(NSRange(location: end, length: 0), with: "\n", caret: end + 1)
+        return true
+    }
+
+    /// Typing with a diagram selected puts the text on its own line below it.
+    func typeAfterSelectedDiagram(_ typed: String) -> Bool {
+        guard let d = selectedDiagram else { return false }
+        let end = NSMaxRange(d.block)
+        replace(NSRange(location: end, length: 0), with: "\n" + typed, caret: end + 1 + (typed as NSString).length)
+        return true
+    }
+
+    func deleteDiagram(block: NSRange) {
+        guard NSMaxRange(block) <= (string as NSString).length else { return }
+        if diagramShowingCode == block.location { diagramShowingCode = nil }
+        deleteLine(containing: block)
+    }
+
+    func editDiagram(block: NSRange) {
+        onEditDiagram?(block)
+    }
+
+    /// Replaces the code inside the fence at `block` (fences untouched), as one undo step.
+    /// False when the fence is no longer there.
+    @discardableResult
+    func replaceDiagramCode(block: NSRange, with code: String) -> Bool {
+        let ns = string as NSString
+        guard NSMaxRange(block) <= ns.length, let current = codeBlock(containing: block.location), current.location == block.location else { return false }
+        let open = contentLineRange(at: current.location)
+        let lastLine = contentLineRange(at: max(current.location, NSMaxRange(current) - 1))
+        guard lastLine.location > open.location else { return false }
+        let body = NSRange(location: NSMaxRange(open) + 1, length: max(0, lastLine.location - NSMaxRange(open) - 1))
+        let text = code.isEmpty ? "" : code + "\n"
+        let newBlock = NSRange(location: current.location, length: current.length - body.length + (text as NSString).length)
+        replace(body, with: text, caret: nil, select: newBlock)
+        return true
+    }
+
+    /// Inserts a new diagram fence on its own lines at `location`, with the caret on the line below.
+    func insertDiagram(_ code: String, at location: Int) {
+        let ns = string as NSString
+        let loc = min(max(0, location), ns.length)
+        var text = "```mermaid\n" + code + "\n```"
+        if loc > 0, ns.character(at: loc - 1) != 10 { text = "\n" + text }
+        let hasBreak = loc < ns.length && ns.character(at: loc) == 10
+        if !hasBreak { text += "\n" }
+        replace(NSRange(location: loc, length: 0), with: text, caret: loc + (text as NSString).length + (hasBreak ? 1 : 0))
+    }
+
+    /// Show Code: draws this one diagram as its code block (or back), until the caret leaves it.
+    func toggleDiagramCode(block: NSRange) {
+        if diagramShowingCode == block.location {
+            diagramShowingCode = nil
+            onDiagramRestyle?()
+            return
+        }
+        diagramShowingCode = block.location
+        onDiagramRestyle?()
+        window?.makeFirstResponder(self)
+        // Into the code (past the hidden opening fence), so leaving it is a caret move away.
+        let open = contentLineRange(at: block.location)
+        let start = min(NSMaxRange(open) + 1, (string as NSString).length)
+        setSelectedRange(NSRange(location: start, length: 0))
+        scrollRangeToVisible(block)
+    }
+
+    /// Once the caret leaves a diagram shown as code, it is drawn again.
+    func diagramSelectionChanged() {
+        let sel = selectedRange()
+        for v in diagramViews {
+            guard let block = v.spec?.block else { continue }
+            v.isSelected = sel.length > 0 && NSIntersectionRange(sel, block).length > 0
+        }
+        guard let shown = diagramShowingCode else { return }
+        let block = codeBlock(containing: shown)
+        if let block, block.location == shown, sel.location >= block.location, NSMaxRange(sel) <= NSMaxRange(block) { return }
+        diagramShowingCode = nil
+        DispatchQueue.main.async { [weak self] in self?.onDiagramRestyle?() }
+    }
+
+    /// Plain text pasted as literal text, except whole ```mermaid fences, which stay Markdown so a
+    /// pasted diagram is drawn (the code is the point of pasting it).
+    func literalKeepingDiagrams(_ text: String, replacing range: NSRange) -> String {
+        let ns = text as NSString
+        let fences = MarkdownStyler.scanBlocks(ns).code.filter { MarkdownStyler.mermaidCode(in: $0, of: ns) != nil }
+        guard !fences.isEmpty else { return literalText(text, replacing: range) }
+        let doc = string as NSString
+        let next: unichar? = NSMaxRange(range) < doc.length ? doc.character(at: NSMaxRange(range)) : nil
+        var out = "", last = 0
+        for (n, fence) in fences.enumerated() {
+            let before = ns.substring(with: NSRange(location: last, length: fence.location - last))
+            out += n == 0 ? literalText(before, replacing: range) : MarkdownEscapes.escape(before, linePrefix: "")
+            // The fence starts its own line.
+            let atLineStart = out.isEmpty ? range.location == 0 || doc.character(at: range.location - 1) == 10 : out.hasSuffix("\n")
+            if !atLineStart { out += "\n" }
+            out += ns.substring(with: fence)
+            last = NSMaxRange(fence)
+        }
+        let rest = ns.substring(from: last)
+        out += rest.isEmpty ? "" : MarkdownEscapes.escape(rest, linePrefix: "", next: next)
+        return out
+    }
+
+    /// Theme or font changed: every diagram draws again in the new style (crossfading).
+    func refreshDiagrams() {
+        scheduleImageLayout(textChanged: false)
+    }
+
+    #if DEBUG
+    /// Shows the first diagram's hover chrome (screenshots; no pointer involved).
+    func previewDiagramHover() { diagramViews.first?.showHoverForPreview() }
+    #endif
+}

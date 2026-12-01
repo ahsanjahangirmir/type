@@ -70,7 +70,7 @@ struct TableCell: Equatable {
 }
 
 enum AtomicKind: String {
-    case image, rule, fence, tableDivider, board
+    case image, rule, fence, tableDivider, board, diagram
 }
 
 /// A Markdown image that sits alone on its line and is rendered as a block.
@@ -148,6 +148,10 @@ final class MarkdownStyler {
     var pageLinkExists: ((PageLink) -> Bool)?
     /// The room a board takes, from its place among the page's boards and its source (see MarkdownStyler+Board).
     var boardHeightProvider: ((Int, String) -> CGFloat)?
+    /// The size a diagram's code is drawn at on the page (see MarkdownStyler+Diagrams); nil draws no diagrams.
+    var diagramSize: ((String) -> CGSize)?
+    /// Whether the diagram fenced at this location shows its code instead.
+    var diagramShowsCode: ((Int) -> Bool)?
 
     init(config: EditorConfig) { self.config = config }
 
@@ -338,6 +342,7 @@ final class MarkdownStyler {
     private func styleLine(_ s: NSTextStorage, ns: NSString, line: NSRange, enclosing: NSRange, blocks: BlockRanges) {
         // Fenced code blocks
         if let block = blocks.code.first(where: { NSIntersectionRange($0, enclosing).length > 0 || NSLocationInRange(line.location, $0) }) {
+            if styleDiagramLine(s, ns: ns, line: line, enclosing: enclosing, block: block) { return }
             s.addAttributes([.font: font(mono: true), .backgroundColor: codeBackground, .typeCode: true,
                              .typeCodeBlock: true, .paragraphStyle: tightParagraphStyle], range: enclosing)
             let text = ns.substring(with: line)

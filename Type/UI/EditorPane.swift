@@ -127,6 +127,7 @@ struct EditorPane: View {
                 PageLinkOverlays(navigation: controller.navigation, size: editorSize,
                                  bottomInset: settings.showStats ? 64 : 16, chromeShown: chromeShown)
             }
+            .overlay { diagramEditorOverlay }
             .overlay(alignment: .bottom) {
                 VStack(spacing: 10) {
                     if let notice = settings.fontNotice, showFontNotice {
@@ -218,6 +219,25 @@ struct EditorPane: View {
         }
     }
 
+    /// The diagram editor floats over the page, which recedes behind a soft veil of its own color.
+    @ViewBuilder
+    private var diagramEditorOverlay: some View {
+        if let state = controller.diagramEditor, let tv = controller.textView {
+            ZStack {
+                Color(nsColor: settings.theme.palette.page).opacity(0.72)
+                    .contentShape(.rect)
+                    .onTapGesture {}
+                    .transition(.opacity)
+                DiagramEditorPanel(controller: controller, state: state, style: tv.diagramStyle)
+                    .id(state.id)
+                    .frame(width: min(920, max(560, editorSize.width - 64)),
+                           height: min(560, max(360, editorSize.height - 140)))
+                    .padding(.top, chromeShown ? 30 : 0)
+                    .transition(Motion.transition(.scale(scale: 0.96).combined(with: .opacity)))
+            }
+        }
+    }
+
     /// Debug builds only: launch arguments that set up a state to look at, with no clicks or keys
     /// (`-TypeOutline YES`, `-TypeScroll 0.4`, `-TypeSelect "some text"`).
     private func applyDebugPreview() {
@@ -238,6 +258,19 @@ struct EditorPane: View {
             }
             controller.navigation.applyDebugPreview()
             controller.applyOutlineDebugPreview()
+            // `-TypeDiagramEditor flowchart` (a sample's name, or "empty", or "edit" for the page's first diagram)
+            // opens the diagram editor; `-TypeDiagramHover YES` shows the first diagram's Edit button.
+            if let sample = defaults.string(forKey: "TypeDiagramEditor") {
+                if sample == "edit", let block = controller.textView?.diagramRuns.first?.spec.block {
+                    controller.editDiagram(block: block)
+                } else {
+                    controller.newDiagram(at: (controller.textView?.string as NSString?)?.length ?? 0,
+                                          code: DiagramSamples.all.first(where: { $0.0 == sample })?.1 ?? "")
+                }
+            }
+            if defaults.bool(forKey: "TypeDiagramHover") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { controller.textView?.previewDiagramHover() }
+            }
         }
         #endif
     }
