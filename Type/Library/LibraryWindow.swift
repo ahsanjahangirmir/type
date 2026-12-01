@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -22,10 +23,59 @@ final class LibraryWindowState: ObservableObject {
     /// A notebook or page waiting for the user to confirm moving it to the Trash.
     @Published var pendingTrash: URL?
 
+    /// Bumped to put the cursor in the sidebar's search field (⌥⌘F).
+    @Published var searchFocusRequest = 0
+    /// Searching every notebook from the sidebar.
+    let search = LibrarySearchModel(library: .shared)
+
     /// This window's editor, so renaming the open page can edit its text as an undoable change.
-    weak var editor: EditorController?
+    weak var editor: EditorController? {
+        didSet { editor?.setSearchHighlight(search.isActive ? search.query : "") }
+    }
 
     private var library: LibraryStore { .shared }
+    private var searchHighlight: AnyCancellable?
+
+    init() {
+        // The open page highlights what the search is looking for, a moment after typing stops.
+        searchHighlight = search.$query
+            .removeDuplicates()
+            .debounce(for: .milliseconds(120), scheduler: RunLoop.main)
+            .sink { [weak self] query in
+                MainActor.assumeIsolated {
+                    self?.editor?.setSearchHighlight(LibrarySearch.terms(query).isEmpty ? "" : query)
+                }
+            }
+    }
+
+    /// Shows the sidebar and puts the cursor in its search field.
+    func focusSearch() {
+        if columns == .detailOnly {
+            columns = .all
+            // The field appears with the sidebar.
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(250))
+                self.searchFocusRequest += 1
+            }
+        } else {
+            searchFocusRequest += 1
+        }
+    }
+
+    /// Opens a search result and goes to the first place it matches.
+    func open(_ hit: SearchHit, focusEditor: Bool = true) {
+        search.selection = hit.url
+        editor?.setSearchHighlight(search.query)
+        if page == hit.url {
+            editor?.revealSearchMatch()
+        } else {
+            editor?.revealSearchPending = true
+            // The page first, so switching notebooks keeps it open.
+            page = hit.url
+            notebook = hit.notebook
+        }
+        if focusEditor { focusEditorRequest += 1 }
+    }
 
     /// Starts a new notebook: opens the switcher with an empty name field.
     func newNotebook() {

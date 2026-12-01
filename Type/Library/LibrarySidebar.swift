@@ -24,6 +24,7 @@ struct LibraryItem: Codable, Transferable {
 /// notebook's pages below it, and New Page pinned to the bottom.
 struct LibrarySidebar: View {
     @ObservedObject var state: LibraryWindowState
+    @ObservedObject private var search: LibrarySearchModel
     @ObservedObject private var library = LibraryStore.shared
     @EnvironmentObject private var settings: AppSettings
     @Namespace private var selectionSpace
@@ -33,6 +34,11 @@ struct LibrarySidebar: View {
     @FocusState private var listFocused: Bool
 
     static let spring = Animation.spring(response: 0.32, dampingFraction: 0.88)
+
+    init(state: LibraryWindowState) {
+        self.state = state
+        self.search = state.search
+    }
 
     private var notebooks: [Notebook] { settings.ordered(library.notebooks) }
     private var current: Notebook? { library.notebooks.first { $0.url == state.notebook } }
@@ -47,6 +53,50 @@ struct LibrarySidebar: View {
     var body: some View {
         let pages = self.pages
         let urls = pages.map(\.url)
+        VStack(spacing: 0) {
+            SidebarSearchField(state: state, search: search)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
+            if search.isActive {
+                SearchResultsList(state: state, search: search)
+                    .transition(.opacity)
+            } else {
+                browser(pages, urls: urls)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: search.isActive)
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+        .background {
+            // A faint wash of the theme inside the sidebar's glass, so the window reads as one surface.
+            if let chrome = settings.theme.palette.chrome {
+                Color(nsColor: chrome).opacity(0.5).ignoresSafeArea()
+            }
+        }
+        #if DEBUG
+        // Debug builds: `-TypePage /path/page.md` opens a page and `-TypeSearch "words"` starts a search, for screenshots.
+        .onAppear {
+            if let path = UserDefaults.standard.string(forKey: "TypePage") {
+                let url = URL(fileURLWithPath: path).standardizedFileURL
+                state.page = url
+                state.notebook = url.deletingLastPathComponent()
+            }
+            if let query = UserDefaults.standard.string(forKey: "TypeSearch") { search.query = query }
+        }
+        #endif
+        .onChange(of: urls) { _, new in order = new }
+        .onChange(of: state.notebook) { order = [] }
+        .onChange(of: settings.pageSort) { order = [] }
+        .confirmationDialog(trashTitle, isPresented: trashPrompt, titleVisibility: .visible, presenting: state.pendingTrash) { url in
+            Button("Move to Trash", role: .destructive) { state.confirmTrash(url) }
+            Button("Cancel", role: .cancel) { state.pendingTrash = nil }
+        } message: { url in
+            Text(trashMessage(url))
+        }
+    }
+
+    /// The notebook switcher and the current notebook's pages (shown when not searching).
+    private func browser(_ pages: [PageInfo], urls: [URL]) -> some View {
         VStack(spacing: 0) {
             header
                 .padding(.horizontal, 8)
@@ -64,7 +114,7 @@ struct LibrarySidebar: View {
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
             }
-            .scrollIndicators(.automatic)
+            .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted))
             .focusable()
             .focusEffectDisabled()
             .focused($listFocused)
@@ -80,22 +130,6 @@ struct LibrarySidebar: View {
                 state.pendingTrash = page
                 return .handled
             }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
-        .background {
-            // A faint wash of the theme inside the sidebar's glass, so the window reads as one surface.
-            if let chrome = settings.theme.palette.chrome {
-                Color(nsColor: chrome).opacity(0.5).ignoresSafeArea()
-            }
-        }
-        .onChange(of: urls) { _, new in order = new }
-        .onChange(of: state.notebook) { order = [] }
-        .onChange(of: settings.pageSort) { order = [] }
-        .confirmationDialog(trashTitle, isPresented: trashPrompt, titleVisibility: .visible, presenting: state.pendingTrash) { url in
-            Button("Move to Trash", role: .destructive) { state.confirmTrash(url) }
-            Button("Cancel", role: .cancel) { state.pendingTrash = nil }
-        } message: { url in
-            Text(trashMessage(url))
         }
     }
 

@@ -43,6 +43,20 @@ final class EditorController: ObservableObject {
     @Published var slash: SlashState?
     @Published var chromeVisible = true
     @Published var currentHeading: OutlineItem?
+    /// The library search shown on the page (see EditorController+Tooling).
+    @Published var searchQuery = ""
+    /// The floating format bar over the selection, when it shows.
+    @Published var formatBar: FormatBarState?
+
+    /// The hairline scroll rail beside the page.
+    let rail = EditorScrollRail()
+    var formatBarTask: Task<Void, Never>?
+    var formatBarActing = false
+    var findQuery = ""
+    var findFieldObserver: NSObjectProtocol?
+    var findMarksTask: Task<Void, Never>?
+    /// A search result was opened: go to its first match once its page has loaded.
+    var revealSearchPending = false
 
     var fileURL: URL?
     var title: String { fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled" }
@@ -52,10 +66,15 @@ final class EditorController: ObservableObject {
     var formatScrollObserver: NSObjectProtocol?
     private var chrome = ChromeVisibility()
 
+    init() {
+        rail.onScroll = { [weak self] in self?.editorScrolled() }
+    }
+
     // MARK: Activity
 
     /// Hides the chrome on a keystroke (once; repeated keys don't re-run the animation).
     func userTyped() {
+        hideFormatBar()
         guard AppSettings.shared.autoHideChrome else { return }
         guard chrome.hide(at: ProcessInfo.processInfo.systemUptime) else { return }
         withAnimation(.smooth(duration: 0.35)) { chromeVisible = false }
@@ -80,6 +99,7 @@ final class EditorController: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             if self.stats != result.0 { self.stats = result.0 }
             if self.outline != result.1 { self.outline = result.1 }
+            self.rail.setHeadings(self.outline)
             self.updateCurrentHeading()
         }
     }
@@ -107,11 +127,12 @@ final class EditorController: ObservableObject {
     func taskList() { textView?.setLinePrefix("- [ ] ", kind: .task) }
     func quote() { textView?.setLinePrefix("> ", kind: .quote) }
 
-    private var linkPopover: NSPopover?
+    var linkPopover: NSPopover?
 
     /// ⌘K: a small popover to add, edit or remove the link at the selection.
     func link() {
         guard let tv = textView, tv.window != nil else { return }
+        hideFormatBar()
         linkPopover?.close()
         let target = tv.linkTarget()
         let clipboard = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -193,10 +214,15 @@ final class EditorController: ObservableObject {
     // MARK: Navigation
 
     func reveal(_ item: OutlineItem) {
+        reveal(location: item.location, length: item.title.utf16.count + item.level + 1)
+    }
+
+    /// Puts the caret at `location`, scrolls it a quarter of the way down the window, and flashes `length` characters there.
+    func reveal(location: Int, length highlight: Int) {
         guard let tv = textView else { return }
         // The outline can lag behind the text, so its offsets may be past the end.
         let length = (tv.string as NSString).length
-        let location = min(max(0, item.location), length)
+        let location = min(max(0, location), length)
         tv.setSelectedRange(NSRange(location: location, length: 0))
         tv.window?.makeFirstResponder(tv)
         if let clip = tv.enclosingScrollView?.contentView {
@@ -213,7 +239,7 @@ final class EditorController: ObservableObject {
             }
             tv.enclosingScrollView?.reflectScrolledClipView(clip)
         }
-        tv.showFindIndicator(for: NSRange(location: location, length: min(item.title.utf16.count + item.level + 1, length - location)))
+        tv.showFindIndicator(for: NSRange(location: location, length: min(max(0, highlight), length - location)))
     }
 
     func showFind(replace: Bool = false) {
@@ -259,6 +285,7 @@ final class EditorController: ObservableObject {
 
     func beginSlash(at location: Int) {
         guard let tv = textView, let scroll = tv.enclosingScrollView else { return }
+        hideFormatBar()
         var state = SlashState(anchor: location)
         state.rect = rectInEditor(tv.caretRect(at: location), tv: tv, scroll: scroll)
         withAnimation(.snappy(duration: 0.2)) { slash = state }

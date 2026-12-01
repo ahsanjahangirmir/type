@@ -71,6 +71,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Find (see TypeTextView+Find), made on first use.
     var drawnFinderStorage: NSTextFinder?
     var drawnFinderClient: DrawnTextFinderClient?
+    /// Words of the library search, highlighted wherever they appear on the page (see TypeTextView+SearchHighlights).
+    var searchTerms: [String] = [] {
+        didSet { if searchTerms != oldValue { refreshSearchHighlights() } }
+    }
+    /// Where `searchTerms` appear (source ranges), in order.
+    var searchMatches: [NSRange] = []
+    var onSearchMatchesChange: (([NSRange]) -> Void)?
     /// The area being drawn (decorations are drawn after the selection, from the layout manager).
     private var decorationRect: NSRect?
     /// Body text attributes (set by the editor). The empty last line is laid
@@ -220,8 +227,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     func updateLayoutInsets() {
         guard let config else { return }
         let width = bounds.width
-        let column = config.textWidth.points.map { min($0, width - 64) } ?? (width - 96)
-        let side = max(32, ((width - column) / 2).rounded())
+        let side = Self.columnLayout(width: width, textWidth: config.textWidth.points).side
         let visibleHeight = enclosingScrollView?.contentView.bounds.height ?? 600
         let vertical: CGFloat = config.typewriterScrolling ? max(80, (visibleHeight / 2 - config.fontSize).rounded()) : 72
         let inset = NSSize(width: side, height: vertical)
@@ -231,6 +237,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             columnWidth = newColumn
             onColumnWidthChange?(newColumn)
         }
+    }
+
+    /// The margin each side of the text column, and the column's width, for a page `width` wide.
+    static func columnLayout(width: CGFloat, textWidth: CGFloat?) -> (side: CGFloat, column: CGFloat) {
+        let column = textWidth.map { min($0, width - 64) } ?? (width - 96)
+        let side = max(32, ((width - column) / 2).rounded())
+        return (side, max(80, width - 2 * side))
     }
 
     override func updateTrackingAreas() {

@@ -58,9 +58,12 @@ struct TypeCommands: Commands {
         CommandGroup(after: .textEditing) {
             Section {
                 Button("Find…") { editor?.showFind() }.keyboardShortcut("f")
-                Button("Find and Replace…") { editor?.showFind(replace: true) }.keyboardShortcut("f", modifiers: [.command, .option])
+                Button("Find and Replace…") { editor?.showFind(replace: true) }.keyboardShortcut("f", modifiers: [.command, .option, .shift])
             }
             .disabled(editor == nil)
+            Button("Search All Pages…") { library?.focusSearch() }
+                .keyboardShortcut("f", modifiers: [.command, .option])
+                .disabled(library == nil)
         }
 
         CommandMenu("Format") {
@@ -94,6 +97,7 @@ struct TypeCommands: Commands {
                 Button("Insert Code Block") { editor?.codeBlock() }.keyboardShortcut("c", modifiers: [.command, .option])
                 Button("Insert Comment") { editor?.comment() }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Insert Divider") { editor?.divider() }
+                Button("Insert Today’s Date") { editor?.insertDate() }
             }
             }
             .disabled(editor == nil)

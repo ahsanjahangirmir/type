@@ -17,8 +17,8 @@ enum GoalStore {
     }
 }
 
-/// The complete writing surface: editor, slash menu, stats pill, goal toast,
-/// glass toolbar and outline inspector. Shared by library pages and standalone documents.
+/// The complete writing surface: editor, slash menu, format bar, scroll rail, stats pill, goal toast,
+/// glass toolbar and the floating outline card. Shared by library pages and standalone documents.
 struct EditorPane: View {
     @Binding var text: String
     @ObservedObject var controller: EditorController
@@ -34,17 +34,93 @@ struct EditorPane: View {
     @State private var celebration = GoalCelebration()
     @State private var showGoalToast = false
     @State private var toastHide: Task<Void, Never>?
-    @State private var editorSize: CGSize = .zero
+    @State private var paneSize: CGSize = .zero
+    @State private var formatBarSize: CGSize = .zero
     @State private var showFontNotice = false
     @State private var fontNoticeHide: Task<Void, Never>?
 
     private var chromeShown: Bool { controller.chromeVisible || !settings.autoHideChrome }
 
+    /// How much narrower the page gets so its text stays clear of the outline card.
+    private var reserve: CGFloat {
+        showOutline ? OutlineLayout.trailingReserve(width: paneSize.width, textWidth: settings.textWidth.points) : 0
+    }
+
+    /// The editor's size (the pane less the room kept for the outline).
+    private var editorSize: CGSize { CGSize(width: max(0, paneSize.width - reserve), height: paneSize.height) }
+
     var body: some View {
+        ZStack(alignment: .topTrailing) {
+            editor
+                .padding(.trailing, reserve)
+            if showOutline {
+                OutlineCard(controller: controller, maxHeight: max(120, paneSize.height - OutlineLayout.top - (settings.showStats ? 72 : 24)))
+                    .padding(.top, OutlineLayout.top)
+                    .padding(.trailing, OutlineLayout.edge)
+                    .transition(Motion.transition(.scale(scale: 0.96, anchor: .topTrailing).combined(with: .opacity)))
+            }
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { paneSize = $0 }
+        .animation(Motion.animation(.snappy(duration: 0.26)), value: showOutline)
+        .background(settings.theme.color.ignoresSafeArea())
+        .toolbar { EditorToolbar(controller: controller, showOutline: $showOutline) }
+        .toolbarVisibility(chromeShown ? .visible : .hidden, for: .windowToolbar)
+        // The toolbar floats over the page with no band or divider behind it, even when text scrolls under it.
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .onContinuousHover { phase in
+            if case .active = phase { controller.mouseMoved() }
+        }
+        .animation(Motion.animation(.smooth(duration: 0.3)), value: chromeShown)
+        .onAppear {
+            controller.fileURL = fileURL
+            controller.inLibrary = inLibrary
+            goal = GoalStore.goal(for: fileURL)
+            applyDebugPreview()
+        }
+        .onChange(of: fileURL) { _, url in
+            controller.fileURL = url
+            goal = GoalStore.goal(for: url)
+            // `controller.stats` still describes the previous page here, so count this page's text.
+            celebration.reset(goal: goal, words: goal > 0 ? DocumentAnalysis.analyze(text).0.words : 0)
+            toastHide?.cancel()
+            showGoalToast = false
+        }
+        .onChange(of: controller.stats.words) { _, words in checkGoal(words) }
+        .onChange(of: settings.fontNotice?.id) { _, id in
+            guard id != nil else { return }
+            withAnimation(Motion.animation(.snappy)) { showFontNotice = true }
+            fontNoticeHide?.cancel()
+            fontNoticeHide = Task {
+                try? await Task.sleep(for: .seconds(1.4))
+                guard !Task.isCancelled else { return }
+                withAnimation(Motion.animation(.smooth)) { showFontNotice = false }
+            }
+        }
+        .onChange(of: goal) { _, newGoal in
+            GoalStore.set(newGoal, for: fileURL)
+            celebration.reset(goal: newGoal, words: newGoal > 0 ? DocumentAnalysis.analyze(text).0.words : 0)
+        }
+    }
+
+    /// The text view and everything that floats over it, in its (top-left origin) coordinates.
+    private var editor: some View {
         EditorTextView(text: $text, config: settings.editorConfig, controller: controller,
                        baseURL: fileURL?.deletingLastPathComponent(), undoManager: undoManager, documentID: documentID)
+            // The page runs under the toolbar, as before: the toolbar floats over the text.
             .ignoresSafeArea(.container, edges: .top)
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { editorSize = $0 }
+            .overlay(alignment: .top) {
+                ToolbarFade(rail: controller.rail, color: settings.theme.color, shown: chromeShown)
+            }
+            .overlay(alignment: .topTrailing) {
+                EditorRailView(rail: controller.rail, ink: Color(nsColor: settings.theme.palette.muted),
+                               accent: Color(nsColor: settings.theme.palette.accent))
+                    .padding(.top, chromeShown ? 56 : 12)
+                    .padding(.bottom, 10)
+                    .padding(.trailing, railInset)
+            }
+            .overlay(alignment: .trailing) { headingRail }
+            .overlay(alignment: .topLeading) { formatBarOverlay }
             .overlay(alignment: .topLeading) { slashOverlay }
             .overlay(alignment: .bottom) {
                 VStack(spacing: 10) {
@@ -60,45 +136,50 @@ struct EditorPane: View {
                 }
                 .padding(.bottom, 18)
             }
-            .background(settings.theme.color.ignoresSafeArea())
-            .toolbar { EditorToolbar(controller: controller, showOutline: $showOutline) }
-            .toolbarVisibility(chromeShown ? .visible : .hidden, for: .windowToolbar)
-            .onContinuousHover { phase in
-                if case .active = phase { controller.mouseMoved() }
+    }
+
+    /// The headings as dashes in the right margin: only when the outline card is closed and the margin has room.
+    @ViewBuilder
+    private var headingRail: some View {
+        let margin = TypeTextView.columnLayout(width: editorSize.width, textWidth: settings.textWidth.points).side
+        let bottom: CGFloat = settings.showStats ? 64 : 16
+        if !showOutline, margin >= 48, editorSize.height > 0 {
+            HeadingRail(rail: controller.rail, ink: Color(nsColor: settings.theme.palette.ink),
+                        availableHeight: min(420, editorSize.height - 52 - bottom - 32)) { mark in
+                controller.reveal(location: mark.location, length: (mark.title as NSString).length + mark.level + 1)
+            } onScrub: { mark in
+                controller.rail.scroll(to: mark.y - controller.rail.metrics.visible * 0.3, animated: false)
             }
-            .animation(Motion.animation(.smooth(duration: 0.3)), value: chromeShown)
-            .inspector(isPresented: $showOutline) {
-                OutlineSidebar(controller: controller)
-                    .inspectorColumnWidth(min: 200, ideal: 240, max: 360)
-            }
-            .onAppear {
-                controller.fileURL = fileURL
-                controller.inLibrary = inLibrary
-                goal = GoalStore.goal(for: fileURL)
-            }
-            .onChange(of: fileURL) { _, url in
-                controller.fileURL = url
-                goal = GoalStore.goal(for: url)
-                // `controller.stats` still describes the previous page here, so count this page's text.
-                celebration.reset(goal: goal, words: goal > 0 ? DocumentAnalysis.analyze(text).0.words : 0)
-                toastHide?.cancel()
-                showGoalToast = false
-            }
-            .onChange(of: controller.stats.words) { _, words in checkGoal(words) }
-            .onChange(of: settings.fontNotice?.id) { _, id in
-                guard id != nil else { return }
-                withAnimation(Motion.animation(.snappy)) { showFontNotice = true }
-                fontNoticeHide?.cancel()
-                fontNoticeHide = Task {
-                    try? await Task.sleep(for: .seconds(1.4))
-                    guard !Task.isCancelled else { return }
-                    withAnimation(Motion.animation(.smooth)) { showFontNotice = false }
-                }
-            }
-            .onChange(of: goal) { _, newGoal in
-                GoalStore.set(newGoal, for: fileURL)
-                celebration.reset(goal: newGoal, words: newGoal > 0 ? DocumentAnalysis.analyze(text).0.words : 0)
-            }
+            .padding(.trailing, 14)
+            .padding(.top, 52)
+            .padding(.bottom, bottom)
+            .opacity(chromeShown ? 1 : 0)
+            .allowsHitTesting(chromeShown)
+            .transition(.opacity)
+        }
+    }
+
+    /// Keeps the rail out from under the outline card when the card sits in the page's margin.
+    private var railInset: CGFloat {
+        guard showOutline else { return 0 }
+        return max(0, OutlineLayout.cardWidth + OutlineLayout.edge + 4 - reserve)
+    }
+
+    /// The format bar floats just above the selection, or below it when there's no room above (under the toolbar).
+    @ViewBuilder
+    private var formatBarOverlay: some View {
+        if let bar = controller.formatBar, controller.slash == nil {
+            let size = formatBarSize == .zero ? CGSize(width: 380, height: 36) : formatBarSize
+            let topLimit: CGFloat = chromeShown ? 60 : 10
+            let above = bar.top.minY - 8 - size.height >= topLimit
+            let y = above ? bar.top.minY - 8 - size.height : min(bar.bottom.maxY + 8, editorSize.height - size.height - 10)
+            let x = min(max(12, bar.top.midX - size.width / 2), max(12, editorSize.width - size.width - 12))
+            FormatBar(controller: controller, state: bar)
+                .fixedSize()
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { formatBarSize = $0 }
+                .offset(x: x, y: max(topLimit, y))
+                .transition(Motion.transition(.scale(scale: 0.94, anchor: above ? .bottom : .top).combined(with: .opacity)))
+        }
     }
 
     /// The slash and Format menus open below the caret (or the selection's last line), or above it when there isn't room
@@ -117,6 +198,28 @@ struct EditorPane: View {
         }
     }
 
+    /// Debug builds only: launch arguments that set up a state to look at, with no clicks or keys
+    /// (`-TypeOutline YES`, `-TypeScroll 0.4`, `-TypeSelect "some text"`).
+    private func applyDebugPreview() {
+        #if DEBUG
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: "TypeOutline") { showOutline = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            if defaults.object(forKey: "TypeScroll") != nil {
+                controller.rail.scroll(to: controller.rail.metrics.maxOffset * defaults.double(forKey: "TypeScroll"), animated: false)
+            }
+            if let text = defaults.string(forKey: "TypeSelect"), let tv = controller.textView {
+                let range = (tv.string as NSString).range(of: text)
+                guard range.location != NSNotFound else { return }
+                tv.window?.makeFirstResponder(tv)
+                tv.setSelectedRange(range)
+                tv.scrollRangeToVisible(range)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { controller.showFormatBar() }
+            }
+        }
+        #endif
+    }
+
     private func checkGoal(_ words: Int) {
         guard celebration.update(goal: goal, words: words) else { return }
         withAnimation(.bouncy) { showGoalToast = true }
@@ -131,6 +234,8 @@ struct EditorPane: View {
 
 // MARK: - Toolbar
 
+/// Only what you reach for while writing: fonts and the writing modes, export, and the outline.
+/// Formatting lives in the bar over selected text, the slash menu and the Format menu.
 struct EditorToolbar: ToolbarContent {
     @ObservedObject var controller: EditorController
     @Binding var showOutline: Bool
@@ -138,56 +243,12 @@ struct EditorToolbar: ToolbarContent {
     @State private var showFonts = false
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            Button { showFonts.toggle() } label: { Label("Fonts", systemImage: "f.cursive") }
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button { showFonts.toggle() } label: { Label("Fonts", systemImage: "textformat") }
                 .help("Fonts and Text Size")
                 .popover(isPresented: $showFonts, arrowEdge: .bottom) {
                     FontPicker().environmentObject(settings)
                 }
-        }
-
-        ToolbarSpacer(.fixed, placement: .principal)
-
-        ToolbarItemGroup(placement: .principal) {
-            Menu {
-                Button("Heading 1") { controller.heading(1) }
-                Button("Heading 2") { controller.heading(2) }
-                Button("Heading 3") { controller.heading(3) }
-                Divider()
-                Button("Body Text") { controller.heading(0) }
-            } label: {
-                Label("Heading", systemImage: "textformat.size")
-            }
-            .help("Heading")
-
-            Button { controller.bold() } label: { Label("Bold", systemImage: "bold") }.help("Bold (⌘B)")
-            Button { controller.italic() } label: { Label("Italic", systemImage: "italic") }.help("Italic (⌘I)")
-            Button { controller.strikethrough() } label: { Label("Strikethrough", systemImage: "strikethrough") }.help("Strikethrough")
-            Button { controller.highlight() } label: { Label("Highlight", systemImage: "highlighter") }.help("Highlight")
-            Button { controller.link() } label: { Label("Link", systemImage: "link") }.help("Link (⌘K)")
-        }
-
-        ToolbarSpacer(.fixed, placement: .principal)
-
-        ToolbarItemGroup(placement: .principal) {
-            Button { controller.bulletList() } label: { Label("Bulleted List", systemImage: "list.bullet") }.help("Bulleted List")
-            Button { controller.numberedList() } label: { Label("Numbered List", systemImage: "list.number") }.help("Numbered List")
-            Button { controller.taskList() } label: { Label("Checklist", systemImage: "checklist") }.help("Checklist")
-            Button { controller.quote() } label: { Label("Quote", systemImage: "text.quote") }.help("Quote")
-            Menu {
-                Button("Image…", systemImage: "photo") { controller.insertImage() }
-                Button("Table", systemImage: "tablecells") { controller.table() }
-                Button("Code Block", systemImage: "chevron.left.forwardslash.chevron.right") { controller.codeBlock() }
-                Button("Comment", systemImage: "text.bubble") { controller.comment() }
-                Button("Divider", systemImage: "minus") { controller.divider() }
-                Button("Today’s Date", systemImage: "calendar") { controller.insertDate() }
-            } label: {
-                Label("Insert", systemImage: "plus")
-            }
-            .help("Insert")
-        }
-
-        ToolbarItemGroup(placement: .primaryAction) {
             Toggle(isOn: $settings.focusMode) { Label("Focus", systemImage: "scope") }
                 .help("Focus Mode (⇧⌘F)")
             Toggle(isOn: $settings.typewriterScrolling) { Label("Typewriter", systemImage: "character.cursor.ibeam") }
@@ -200,7 +261,7 @@ struct EditorToolbar: ToolbarContent {
                 }
                 .pickerStyle(.inline)
             } label: {
-                Label("Sounds", systemImage: settings.typingSounds ? "speaker.wave.2.fill" : "speaker.slash")
+                Label("Sounds", systemImage: settings.typingSounds ? "speaker.wave.2" : "speaker.slash")
             } primaryAction: {
                 settings.typingSounds.toggle()
             }
@@ -226,10 +287,41 @@ struct EditorToolbar: ToolbarContent {
             .help("Export")
         }
 
+        ToolbarSpacer(.fixed, placement: .primaryAction)
+
         ToolbarItem(placement: .primaryAction) {
-            Toggle(isOn: $showOutline) { Label("Outline", systemImage: "sidebar.right") }
-                .help("Show Outline (⌥⌘O)")
+            Toggle(isOn: $showOutline) { Label("Outline", systemImage: "list.bullet.indent") }
+                .help(showOutline ? "Hide Outline (⌥⌘O)" : "Show Outline (⌥⌘O)")
         }
+    }
+}
+
+/// Text scrolled under the toolbar fades into the page's own colour (no line, no tint), so the
+/// window title and the toolbar's buttons stay clear of it. Only there while the page is scrolled
+/// and the toolbar shows.
+private struct ToolbarFade: View {
+    @ObservedObject var rail: EditorScrollRail
+    let color: Color
+    let shown: Bool
+
+    static let height: CGFloat = 92
+
+    var body: some View {
+        let scrolled = rail.metrics.offset > 1
+        // Solid behind the title and buttons, then an eased fade over the next 40 points.
+        LinearGradient(stops: [
+            .init(color: color, location: 0),
+            .init(color: color, location: 0.52),
+            .init(color: color.opacity(0.82), location: 0.66),
+            .init(color: color.opacity(0.42), location: 0.8),
+            .init(color: color.opacity(0.12), location: 0.92),
+            .init(color: color.opacity(0), location: 1),
+        ], startPoint: .top, endPoint: .bottom)
+        .frame(height: Self.height)
+        .opacity(shown && scrolled ? 1 : 0)
+        .animation(Motion.animation(.easeOut(duration: 0.2)), value: shown && scrolled)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

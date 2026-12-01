@@ -38,6 +38,7 @@ extension EditorController {
         let selection = tv.selectedRange()
         guard selection.length > 0 else { return false }
         guard tv.canFormatSelection else { NSSound.beep(); return true }
+        hideFormatBar()
         var state = SlashState(anchor: selection.location)
         state.format = selection
         state.active = Set(InlineFormat.allCases.filter { tv.formatCoverage($0).all })
