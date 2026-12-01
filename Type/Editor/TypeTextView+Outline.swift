@@ -55,7 +55,9 @@ extension TypeTextView {
         }
         let sections = map.sections.filter { NSLocationInRange(location, $0.range) && $0.body.length > 0 }
         anchors += sections.sorted { $0.range.location > $1.range.location }.map(\.heading.location)
-        if let zoom = outlining.zoom { anchors.removeAll { $0 == zoom.location } }
+        // While zoomed, only what is inside the zoom folds: folding its own line, or a heading or
+        // item around it, would hide everything that shows.
+        if let zoom = outlining.zoom { anchors.removeAll { $0 <= zoom.location || $0 >= NSMaxRange(zoom) } }
         return anchors
     }
 
@@ -79,7 +81,10 @@ extension TypeTextView {
     /// ⌥⇧⌘←: folds every heading's section.
     func foldAll() {
         let map = blockMap
-        let all = Set(map.sections.filter { $0.body.length > 0 && $0.heading.location != outlining.zoom?.location }.map(\.heading.location))
+        let zoom = outlining.zoom
+        let all = Set(map.sections.filter { s in
+            s.body.length > 0 && zoom.map { s.heading.location > $0.location && s.heading.location < NSMaxRange($0) } ?? true
+        }.map(\.heading.location))
         setFolds(outlining.folds.union(all), focus: nil, animated: true)
     }
 
@@ -273,9 +278,28 @@ extension TypeTextView {
     /// The item a mouse-down zooms into: a plain single click on a bullet (a modified or double
     /// click selects as usual).
     func bulletZoomAnchor(for event: NSEvent) -> Int? {
-        guard event.type == .leftMouseDown, event.clickCount == 1,
-              event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty else { return nil }
-        return bulletAnchor(at: convert(event.locationInWindow, from: nil))
+        guard event.type == .leftMouseDown, event.clickCount == 1, !hasMarkedText(),
+              event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+              let anchor = bulletAnchor(at: convert(event.locationInWindow, from: nil)),
+              let target = zoomTarget(at: anchor, map: blockMap), target.range != outlining.zoom else { return nil }
+        return anchor
+    }
+
+    /// Follows the mouse after `down` until it's let go (true) or dragged a few points away (false,
+    /// a selection starting on the bullet).
+    func mouseStaysPut(after down: NSEvent) -> Bool {
+        guard let window else { return true }
+        let start = down.locationInWindow
+        while true {
+            guard let e = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged], until: Date(timeIntervalSinceNow: 0.05),
+                                           inMode: .eventTracking, dequeue: true) else {
+                // Nothing queued and the button is up: the release was never posted here.
+                if NSEvent.pressedMouseButtons & 1 == 0 { return true }
+                continue
+            }
+            if e.type == .leftMouseUp { return true }
+            if hypot(e.locationInWindow.x - start.x, e.locationInWindow.y - start.y) > 3 { return false }
+        }
     }
 
     /// Whether `line` is a bulleted list item drawn with its "•" (not a checklist item; the styler

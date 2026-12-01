@@ -295,7 +295,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if isOverBoard(point) { pageLinks?.hoverPageLink(nil); return }
         pageLinkMouseMoved(event)
         if (event.modifierFlags.contains(.command) && link(at: point) != nil)
-            || taskBox(at: point) != nil {
+            || taskBox(at: point) != nil || bulletAnchor(at: point) != nil {
             NSCursor.pointingHand.set()
         }
     }
@@ -903,9 +903,12 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             return
         }
         if foldCapsuleClick(at: point) { return }
-        // A click on a bullet zooms into its item, the way a section is zoomed into.
-        if let anchor = bulletZoomAnchor(for: event), zoom(into: anchor) {
+        // A click on a bullet zooms into its item, the way a section is zoomed into; a drag from it
+        // selects as usual.
+        if let anchor = bulletZoomAnchor(for: event) {
+            guard mouseStaysPut(after: event) else { return super.mouseDown(with: event) }
             window?.makeFirstResponder(self)
+            if !zoom(into: anchor) { setSelectedRange(NSRange(location: characterIndexForInsertion(at: point), length: 0)) }
             return
         }
         super.mouseDown(with: event)

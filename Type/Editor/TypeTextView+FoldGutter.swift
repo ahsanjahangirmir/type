@@ -43,6 +43,8 @@ extension TypeTextView {
         guard inContainer.y >= frag.minY - 1, inContainer.y <= frag.maxY + 1 else { return setFoldHover(nil) }
         let char = lm.characterIndexForGlyph(at: glyph)
         guard !isCollapsed(char), let anchor = foldAnchor(onLineAt: char) else { return setFoldHover(nil) }
+        // The line a zoom opens on doesn't fold: that would hide everything the zoom shows.
+        guard anchor != o.zoom?.location else { return setFoldHover(nil) }
         setFoldHover(anchor)
     }
 
