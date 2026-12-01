@@ -17,10 +17,10 @@ struct EditorTextView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = EditorScrollView()
         scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
+        // The hairline rail (EditorRailView) stands in for the system scroller.
+        scroll.hasVerticalScroller = false
         scroll.borderType = .noBorder
         scroll.scrollerStyle = .overlay
         scroll.findBarPosition = .aboveContent
@@ -66,6 +66,14 @@ struct EditorTextView: NSViewRepresentable {
 
         scroll.documentView = tv
         controller.textView = tv
+        controller.rail.attach(scroll)
+        tv.onSearchMatchesChange = { [weak controller] ranges in
+            MainActor.assumeIsolated { controller?.searchMatchesChanged(ranges) }
+        }
+        tv.searchTerms = LibrarySearch.terms(controller.searchQuery)
+        scroll.onFindBarChange = { [weak controller] visible in
+            MainActor.assumeIsolated { controller?.findBarChanged(visible: visible) }
+        }
         context.coordinator.documentID = documentID
         context.coordinator.load(text, into: tv)
         context.coordinator.placeCaretForNewDocument(tv)
@@ -74,6 +82,7 @@ struct EditorTextView: NSViewRepresentable {
             DispatchQueue.main.async { [weak tv] in
                 guard let tv else { return }
                 context.coordinator.restoreViewState(for: documentID, in: tv)
+                controller.documentLoaded()
             }
         }
 
@@ -176,6 +185,7 @@ struct EditorTextView: NSViewRepresentable {
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
             tv.window?.invalidateCursorRects(for: tv)
+            MainActor.assumeIsolated { parent.controller.documentLoaded() }
         }
 
         /// A fresh page starts with an empty "# " title line: put the caret on it.
@@ -222,6 +232,8 @@ struct EditorTextView: NSViewRepresentable {
             styler.style(storage, range: target, blocks: newBlocks)
             // What Find searches follows the restyled (hidden or drawn) text.
             tv.drawnFinderClient?.invalidate()
+            if !tv.searchTerms.isEmpty || !tv.searchMatches.isEmpty { tv.refreshSearchHighlights() }
+            MainActor.assumeIsolated { parent.controller.textRestyled() }
             tv.refreshTypingAttributes()
             if tv.hasMarkedText() {
                 // Keep the input method's underline on text still being composed.
@@ -236,6 +248,7 @@ struct EditorTextView: NSViewRepresentable {
             tv.scheduleImageLayout()
             tv.needsDisplay = true
             tv.window?.invalidateCursorRects(for: tv)
+            MainActor.assumeIsolated { parent.controller.documentLoaded() }
         }
 
         // MARK: NSTextStorageDelegate
@@ -284,6 +297,7 @@ struct EditorTextView: NSViewRepresentable {
                     else if tv.selectedRange().location <= slash.anchor { c.cancelSlash() }
                 }
                 c.updateCurrentHeading()
+                c.selectionChanged()
             }
             if NSApp.currentEvent?.type == .keyDown { tv.centerCaretIfNeeded() }
         }
@@ -357,7 +371,10 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         func textViewWillMouseDown(_ textView: TypeTextView) {
-            MainActor.assumeIsolated { if parent.controller.slash?.format != nil { parent.controller.cancelSlash() } }
+            MainActor.assumeIsolated {
+                if parent.controller.slash?.format != nil { parent.controller.cancelSlash() }
+                parent.controller.hideFormatBar()
+            }
         }
     }
 }

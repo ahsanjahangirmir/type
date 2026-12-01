@@ -204,6 +204,11 @@ final class LibraryStore: ObservableObject {
     // MARK: Open pages
 
     /// The shared model for a page (one per file, across all windows).
+    /// The page's model when it is already loaded (its text may be newer than the file).
+    func openModel(for url: URL) -> PageModel? {
+        openPages.object(forKey: url.standardizedFileURL as NSURL)
+    }
+
     func page(for url: URL) -> PageModel {
         let key = url.standardizedFileURL as NSURL
         if let existing = openPages.object(forKey: key) { return existing }

@@ -179,6 +179,7 @@ struct SlashMenu: View {
                     }
                     .padding(6)
                 }
+                .hairlineScroll(ink: .secondary, hitWidth: 9)
                 .onChange(of: state.selection) { _, sel in
                     if sel < items.count { withAnimation { proxy.scrollTo(items[sel].id, anchor: .center) } }
                 }
@@ -192,37 +193,109 @@ struct SlashMenu: View {
 
 // MARK: - Outline
 
-struct OutlineSidebar: View {
+/// Where the outline card sits, and how much the page makes room for it.
+enum OutlineLayout {
+    static let cardWidth: CGFloat = 248
+    /// From the window's right edge to the card.
+    static let edge: CGFloat = 12
+    /// Between the text column and the card.
+    static let gap: CGFloat = 20
+    /// Below the window's top edge (under the toolbar).
+    static let top: CGFloat = 60
+    static var space: CGFloat { cardWidth + edge + gap }
+
+    /// How much narrower the page must be for its text column to end clear of the card: nothing
+    /// on a wide window, where the card sits in the margin. The page never gets narrower than 320 points.
+    static func trailingReserve(width: CGFloat, textWidth: CGFloat?) -> CGFloat {
+        func rightEdge(_ w: CGFloat) -> CGFloat {
+            let layout = TypeTextView.columnLayout(width: w, textWidth: textWidth)
+            return layout.side + layout.column
+        }
+        guard width > 0, rightEdge(width) > width - space else { return 0 }
+        var lo: CGFloat = 0, hi = width
+        for _ in 0..<32 {
+            let mid = (lo + hi) / 2
+            if rightEdge(width - mid) <= width - space { hi = mid } else { lo = mid }
+        }
+        // Whole points: the smallest that clears the card.
+        var reserve = hi.rounded(.down)
+        if rightEdge(width - reserve) > width - space { reserve += 1 }
+        return min(reserve, max(0, width - 320))
+    }
+}
+
+/// The page's headings in a glass card floating at the right. Click one to go there; the
+/// heading you're in is highlighted.
+struct OutlineCard: View {
     @ObservedObject var controller: EditorController
+    var maxHeight: CGFloat
     @EnvironmentObject private var settings: AppSettings
+    @State private var listHeight: CGFloat = 0
+
+    private static let header: CGFloat = 34
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Outline")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .frame(height: Self.header, alignment: .bottomLeading)
+                .padding(.bottom, 4)
             if controller.outline.isEmpty {
-                QuietEmptyState(systemImage: "list.bullet.indent", title: "No Headings",
-                                message: "Headings you add to this page appear here.")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("No headings yet")
+                    Text("Headings you add to this page appear here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 2)
+                .padding(.bottom, 14)
             } else {
-                // Plain buttons rather than a selection list, so clicking the heading that is
-                // already highlighted still scrolls to it.
-                List {
-                    ForEach(controller.outline) { item in
-                        Button { controller.reveal(item) } label: {
-                            Text(item.title)
-                                .font(item.level == 1 ? .body.weight(.semibold) : .body)
-                                .foregroundStyle(item.level <= 2 ? .primary : .secondary)
-                                .lineLimit(2)
-                                .padding(.leading, CGFloat(item.level - 1) * 12)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(.rect)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(controller.outline) { item in row(item).id(item.id) }
                         }
-                        .buttonStyle(.plain)
-                        .listRowBackground(item == controller.currentHeading ? RoundedRectangle(cornerRadius: 8, style: .continuous).fill(settings.theme.tint.opacity(0.11)).padding(.horizontal, 6) : nil)
-                        .accessibilityAddTraits(item == controller.currentHeading ? .isSelected : [])
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 8)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+                    }
+                    .frame(height: max(30, min(listHeight, maxHeight - Self.header - 4)))
+                    .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted), hitWidth: 9)
+                    .onChange(of: controller.currentHeading) { _, heading in
+                        guard let heading else { return }
+                        withAnimation(Motion.animation(.easeOut(duration: 0.2))) { proxy.scrollTo(heading.id) }
                     }
                 }
-                .listStyle(.sidebar)
             }
         }
+        .frame(width: OutlineLayout.cardWidth, alignment: .leading)
+        .glassEffect(settings.theme.palette.chromeGlass, in: .rect(cornerRadius: 18, style: .continuous))
+        .shadow(color: .black.opacity(0.08), radius: 18, y: 6)
+    }
+
+    private func row(_ item: OutlineItem) -> some View {
+        let current = item == controller.currentHeading
+        // Plain buttons, so clicking the heading that is already highlighted still scrolls to it.
+        return Button { controller.reveal(item) } label: {
+            Text(item.title)
+                .font(item.level == 1 ? .callout.weight(.semibold) : .callout)
+                .foregroundStyle(item.level <= 2 ? .primary : .secondary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .padding(.leading, CGFloat(item.level - 1) * 12)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    if current { RoundedRectangle(cornerRadius: 8, style: .continuous).fill(settings.theme.tint.opacity(0.13)) }
+                }
+                .contentShape(.rect)
+        }
+        .buttonStyle(SidebarRowButtonStyle(tint: settings.theme.tint))
+        .accessibilityAddTraits(current ? .isSelected : [])
     }
 }
 

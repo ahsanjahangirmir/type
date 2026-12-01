@@ -262,6 +262,7 @@ struct FontPicker: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
             }
+            .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted))
             .onAppear {
                 // After the lazy list has laid out its first rows.
                 DispatchQueue.main.async { proxy.scrollTo(current, anchor: .center) }
