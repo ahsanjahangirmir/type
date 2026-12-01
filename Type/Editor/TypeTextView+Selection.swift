@@ -176,6 +176,29 @@ final class TypeLayoutManager: NSLayoutManager {
     /// The selection color AppKit asked for during the current background pass.
     private var selectionColor: NSColor?
 
+    /// Text edits laid out late (see `processEditing`), for tests.
+    private(set) var lateEdits = 0
+
+    /// Text changed while an edit is being taken in (by something the edit set off: a selection
+    /// change, the page resizing) is never passed on: the text storage only adds it to the edit it
+    /// is processing, then forgets it. The glyphs then no longer match the text, and the next layout
+    /// to the end of the page (sizing it after an edit there, say) loops forever looking for the
+    /// missing ones. So once the edit is taken in, any length change the storage noted beyond it is too.
+    override func processEditing(for textStorage: NSTextStorage, edited editMask: NSTextStorageEditActions, range newCharRange: NSRange,
+                                 changeInLength delta: Int, invalidatedRange invalidatedCharRange: NSRange) {
+        super.processEditing(for: textStorage, edited: editMask, range: newCharRange, changeInLength: delta, invalidatedRange: invalidatedCharRange)
+        var seen = delta
+        for _ in 0..<16 {
+            let range = textStorage.editedRange, total = textStorage.changeInLength
+            guard total != seen, range.location != NSNotFound else { return }
+            lateEdits += 1
+            // `range` covers this edit and the late one in the text as it is now; before the late one it was `total - seen` shorter.
+            super.processEditing(for: textStorage, edited: textStorage.editedMask.union(.editedCharacters), range: range,
+                                 changeInLength: total - seen, invalidatedRange: range)
+            seen = total
+        }
+    }
+
     override func fillBackgroundRectArray(_ rectArray: UnsafePointer<NSRect>, count rectCount: Int, forCharacterRange charRange: NSRange, color: NSColor) {
         guard let tv = firstTextView as? TypeTextView, tv.isSelectionFill(charRange, color: color) else {
             return super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)

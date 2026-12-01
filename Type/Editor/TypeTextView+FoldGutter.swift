@@ -43,6 +43,8 @@ extension TypeTextView {
         guard inContainer.y >= frag.minY - 1, inContainer.y <= frag.maxY + 1 else { return setFoldHover(nil) }
         let char = lm.characterIndexForGlyph(at: glyph)
         guard !isCollapsed(char), let anchor = foldAnchor(onLineAt: char) else { return setFoldHover(nil) }
+        // The line a zoom opens on doesn't fold: that would hide everything the zoom shows.
+        guard anchor != o.zoom?.location else { return setFoldHover(nil) }
         setFoldHover(anchor)
     }
 
@@ -136,10 +138,24 @@ extension TypeTextView {
 
     /// A subtle ring around a folded list item's bullet, number or checkbox.
     private func drawFoldedBulletRing(_ anchor: Int) {
-        guard let lm = layoutManager, let s = textStorage, let config else { return }
+        guard let (r, box) = foldedBulletRingRect(anchor) else { return }
+        let radius = box ? r.height * 0.3 : r.height / 2
+        let ring = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
+        // A soft halo rather than an outline: it says "more here" without boxing the bullet in.
+        palette.accent.dynamicAlpha(0.2).setFill()
+        ring.fill()
+        ring.lineWidth = 1
+        palette.accent.dynamicAlpha(0.35).setStroke()
+        ring.stroke()
+    }
+
+    /// Where the ring around a list item's marker goes, centred on the ink of the drawn bullet
+    /// or number (not on its advance, which a bullet's kerning pads); `box` for a checklist item.
+    func foldedBulletRingRect(_ anchor: Int) -> (rect: NSRect, box: Bool)? {
+        guard let lm = layoutManager, let s = textStorage, let config, anchor < s.length else { return nil }
         let ns = s.string as NSString
         let line = ns.lineRange(for: NSRange(location: anchor, length: 0))
-        guard let m = MDPattern.list.firstMatch(in: ns.substring(with: line), range: NSRange(location: 0, length: line.length)) else { return }
+        guard let m = MDPattern.list.firstMatch(in: ns.substring(with: line), range: NSRange(location: 0, length: line.length)) else { return nil }
         var marker = NSRange(location: line.location + m.range(at: 2).location, length: m.range(at: 2).length)
         var box = false
         if m.range(at: 3).location != NSNotFound {
@@ -147,40 +163,36 @@ extension TypeTextView {
             let task = NSRange(location: line.location + m.range(at: 3).location, length: m.range(at: 3).length)
             var found: Int?
             s.enumerateAttribute(.typeTaskBox, in: task) { v, r, stop in if v != nil { found = r.location; stop.pointee = true } }
-            guard let found else { return }
+            guard let found else { return nil }
             marker = NSRange(location: found, length: 1)
             box = true
         }
-        guard let mid = lineMidY(anchor) else { return }
         let glyphs = lm.glyphRange(forCharacterRange: marker, actualCharacterRange: nil)
+        guard glyphs.length > 0 else { return nil }
         let first = lm.location(forGlyphAt: glyphs.location)
         let frag = lm.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
         let font = (s.attribute(.font, at: marker.location, effectiveRange: nil) as? NSFont) ?? .systemFont(ofSize: config.fontSize)
         let x0 = frag.minX + first.x + textContainerOrigin.x
-        let ring: NSBezierPath
+        let baseline = frag.minY + first.y + textContainerOrigin.y
         if box {
+            guard let mid = lineMidY(anchor) else { return nil }
             let size = (config.fontSize * 0.95).rounded() + 7
-            let r = NSRect(x: x0 - 3.5, y: mid - size / 2, width: size, height: size)
-            ring = NSBezierPath(roundedRect: r, xRadius: size * 0.3, yRadius: size * 0.3)
-        } else {
-            // The drawn width of the bullet or number (a bullet's kerning pads it to a number's width).
-            let advance = NSMaxRange(glyphs) < lm.numberOfGlyphs
-                ? lm.location(forGlyphAt: NSMaxRange(glyphs)).x - first.x : font.pointSize * 0.5
-            let drawn = (ns.substring(with: marker) as NSString).size(withAttributes: [.font: font]).width
-            let isBullet = "-*+".contains(ns.substring(with: marker))
-            let glyphWidth = isBullet ? ("•" as NSString).size(withAttributes: [.font: font]).width : min(drawn, advance)
-            let height = font.capHeight + 5
-            let width = max(height, glyphWidth + 7)
-            let center = NSPoint(x: x0 + glyphWidth / 2, y: isBullet ? mid + font.capHeight / 2 - font.xHeight / 2 : mid)
-            let r = NSRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
-            ring = NSBezierPath(roundedRect: r, xRadius: height / 2, yRadius: height / 2)
+            return (NSRect(x: x0 - 3.5, y: mid - size / 2, width: size, height: size), true)
         }
-        // A soft halo rather than an outline: it says "more here" without boxing the bullet in.
-        palette.accent.dynamicAlpha(0.2).setFill()
-        ring.fill()
-        ring.lineWidth = 1
-        palette.accent.dynamicAlpha(0.35).setStroke()
-        ring.stroke()
+        // The ink of the glyphs as drawn ("•" stands in for "-", "*" or "+").
+        var ink = NSRect.null
+        for g in glyphs.location..<NSMaxRange(glyphs) {
+            let glyph = lm.cgGlyph(at: g)
+            let at = lm.location(forGlyphAt: g).x - first.x
+            let bounds = font.boundingRect(forCGGlyph: glyph)
+            if !bounds.isEmpty { ink = ink.union(bounds.offsetBy(dx: at, dy: 0)) }
+        }
+        guard !ink.isNull else { return nil }
+        // Flipped view: the ink's y runs up from the baseline.
+        let center = NSPoint(x: x0 + ink.midX, y: baseline - ink.midY)
+        let height = font.capHeight + 5
+        let width = max(height, ink.width + 9)
+        return (NSRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height), false)
     }
 
     /// A click on a folded line's capsule unfolds it. True when the click was handled.

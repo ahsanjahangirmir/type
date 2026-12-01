@@ -41,8 +41,13 @@ final class LibraryStore: ObservableObject {
     private(set) var renames: [URL: URL] = [:]
     /// How many times the listing was rebuilt (for tests).
     private(set) var scanCount = 0
-    /// Moves an item to the Trash (replaceable in tests so they don't fill the real Trash).
-    var trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    /// Moves an item to the Trash and returns where it went there, if known (replaceable in tests
+    /// so they don't fill the real Trash).
+    var trash: (URL) throws -> URL? = { url in
+        var resulting: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+        return resulting as URL?
+    }
 
     init(rootURL: URL, watch: Bool = false) {
         self.rootURL = rootURL
@@ -258,7 +263,7 @@ final class LibraryStore: ObservableObject {
 
     func deleteNotebook(_ url: URL) throws {
         let doomed = openModels.filter { $0.url.path.hasPrefix(url.standardizedFileURL.path + "/") }
-        try trash(url)
+        _ = try trash(url)
         forget(doomed)
         refresh()
     }
@@ -315,11 +320,39 @@ final class LibraryStore: ObservableObject {
         return dest.standardizedFileURL
     }
 
-    func deletePage(_ url: URL) throws {
+    /// Moves a page to the Trash, with its latest edits saved first; returns where it went there.
+    @discardableResult
+    func deletePage(_ url: URL) throws -> URL? {
         let doomed = openPages.object(forKey: url.standardizedFileURL as NSURL).map { [$0] } ?? []
-        try trash(url)
+        for model in doomed { model.saveNow() }
+        let trashed = try trash(url)
         forget(doomed)
         refresh()
+        return trashed
+    }
+
+    /// A file's identity on disk, to tell it apart from another file later given the same name.
+    static func fileIdentity(of url: URL) -> NSObject? {
+        let fresh = URL(fileURLWithPath: url.path)  // a new URL, so no cached value is read
+        return (try? fresh.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier as? NSObject
+    }
+
+    /// Puts a page back from the Trash where it was. If a page has taken that name since, it comes
+    /// back beside it under a free name: nothing is ever replaced. With `identity`, only that very
+    /// file comes back (not another one since put in the Trash under its name).
+    @discardableResult
+    func restorePage(from trashed: URL, to original: URL, identity: NSObject? = nil) throws -> URL {
+        if let identity, Self.fileIdentity(of: trashed)?.isEqual(identity) != true {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: trashed.path])
+        }
+        let dir = original.deletingLastPathComponent()
+        var dest = original
+        if fm.fileExists(atPath: dest.path) {
+            dest = uniqueURL(in: dir, base: original.deletingPathExtension().lastPathComponent, ext: original.pathExtension.isEmpty ? "md" : original.pathExtension)
+        }
+        try fm.moveItem(at: trashed, to: dest)
+        refresh()
+        return dest.standardizedFileURL
     }
 
     /// Retires models of trashed pages, so a new page created at the same path gets a fresh one.

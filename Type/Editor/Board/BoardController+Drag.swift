@@ -149,25 +149,61 @@ extension BoardController {
 
     // MARK: Edge scrolling and Esc
 
-    private func startDragSupport() {
-        NSCursor.closedHand.push()
-        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 53, let self, self.drag != nil else { return event }
-            self.cancelDrag()
-            return nil
-        }
-        edgeTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.edgeScroll() }
+    /// The gesture that begins a drag belongs to the card or column it lifts, and that view leaves
+    /// the list as the drag begins (the lifted copy stands in for it), which can end the gesture
+    /// without a word. So the drag follows the mouse itself: each move carries the copy, and the
+    /// release drops it (or, after Esc, lets the next drag begin).
+    func handleDragMouse(_ type: NSEvent.EventType, windowLocation: CGPoint) {
+        switch type {
+        case .leftMouseDragged:
+            guard let d = drag, !d.settling, let a = dragAnchor else { return }
+            moveDrag(to: CGPoint(x: a.board.x + windowLocation.x - a.window.x, y: a.board.y - (windowLocation.y - a.window.y)))
+        case .leftMouseUp:
+            dragSupport.removeMouse()
+            dragAnchor = nil
+            dragSpent = false
+            if let d = drag, !d.settling { endDrag() }
+        default:
+            break
         }
     }
 
-    private func stopDragSupport() {
-        NSCursor.pop()
-        if let escMonitor { NSEvent.removeMonitor(escMonitor) }
-        escMonitor = nil
-        edgeTimer?.invalidate()
-        edgeTimer = nil
+    /// The gesture saw the pointer at `point`: the mouse monitor measures from here.
+    func noteDragPointer(_ point: CGPoint) {
+        guard let event = NSApp.currentEvent, event.type == .leftMouseDragged || event.type == .leftMouseDown else { return }
+        dragAnchor = (point, event.locationInWindow)
     }
+
+    private func startDragSupport() {
+        let support = dragSupport
+        support.tearDown()
+        // Each holds the controller weakly; one that finds it gone takes everything down.
+        support.mouse = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { return support.tearDown() }
+                self.handleDragMouse(event.type, windowLocation: event.locationInWindow)
+            }
+            return event
+        }
+        NSCursor.closedHand.push()
+        support.cursorPushed = true
+        support.esc = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { support.tearDown(); return event }
+                guard event.keyCode == 53, self.drag != nil else { return event }
+                self.cancelDrag()
+                return nil
+            }
+        }
+        support.timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return support.tearDown() }
+                self.edgeScroll()
+            }
+        }
+    }
+
+    private func stopDragSupport() { dragSupport.stop() }
 
     /// Near the board's left or right edge, scroll toward it: faster the closer the pointer is.
     private func edgeScroll() {
@@ -187,5 +223,35 @@ extension BoardController {
 
     private func commitEditingIfNeeded() {
         if editingID != nil { NSApp.keyWindow?.makeFirstResponder(host?.textView) }
+    }
+}
+
+/// What a board drag installs, held apart from its controller so that a controller freed mid-drag
+/// (its board deleted, the page closed) still has it all taken down by the next event or tick.
+@MainActor
+final class DragSupport {
+    var mouse: Any?
+    var esc: Any?
+    var timer: Timer?
+    var cursorPushed = false
+
+    func removeMouse() {
+        if let mouse { NSEvent.removeMonitor(mouse) }
+        mouse = nil
+    }
+
+    /// Everything but the mouse monitor, which stays until the release.
+    func stop() {
+        if cursorPushed { NSCursor.pop() }
+        cursorPushed = false
+        if let esc { NSEvent.removeMonitor(esc) }
+        esc = nil
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func tearDown() {
+        removeMouse()
+        stop()
     }
 }

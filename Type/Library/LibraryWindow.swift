@@ -28,6 +28,9 @@ final class LibraryWindowState: ObservableObject {
     /// A notebook or page waiting for the user to confirm moving it to the Trash.
     @Published var pendingTrash: URL?
 
+    /// Bumped to give the keyboard back to the sidebar's page list (after a page opens from it, or
+    /// ⌘⌫ there), once the editor that opens has taken it.
+    @Published var pageListFocusRequest = 0
     /// Bumped to put the cursor in the sidebar's search field (⌥⌘F).
     @Published var searchFocusRequest = 0
     /// Searching every notebook from the sidebar.
@@ -43,10 +46,12 @@ final class LibraryWindowState: ObservableObject {
         }
     }
 
-    private var library: LibraryStore { .shared }
+    private let library: LibraryStore
     private var searchHighlight: AnyCancellable?
 
-    init() {
+    /// `library` is the shared one except in tests, which give each window a store of its own.
+    init(library: LibraryStore = .shared) {
+        self.library = library
         navigation.state = self
         // The open page highlights what the search is looking for, a moment after typing stops.
         searchHighlight = search.$query
@@ -183,6 +188,42 @@ final class LibraryWindowState: ObservableObject {
         do {
             try library.deleteNotebook(url)
             if notebook == url { notebook = nil; page = nil }
+        } catch { present(error) }
+    }
+
+    /// ⌘⌫ in the page list: the page goes to the Trash at once and `next` is selected; Undo puts
+    /// the page back (and selects it again if it was open).
+    func trashPage(_ url: URL, selecting next: URL?, undoManager: UndoManager?) {
+        // With nothing to undo it, the page asks first, as from the menu.
+        guard let undoManager else { pendingTrash = url; return }
+        let wasOpen = page == url
+        do {
+            let trashed = try library.deletePage(url)
+            if wasOpen { page = next }
+            pageListFocusRequest += 1
+            guard let trashed else { return }
+            let identity = LibraryStore.fileIdentity(of: trashed)
+            undoManager.registerUndo(withTarget: self) { [weak undoManager] state in
+                guard let undoManager else { return }
+                state.restoreTrashedPage(trashed, identity: identity, to: url, reopen: wasOpen, undoManager: undoManager)
+            }
+            undoManager.setActionName("Move to Trash")
+        } catch { present(error) }
+    }
+
+    private func restoreTrashedPage(_ trashed: URL, identity: NSObject?, to original: URL, reopen: Bool, undoManager: UndoManager) {
+        do {
+            let back = try library.restorePage(from: trashed, to: original, identity: identity)
+            let shown = page
+            if reopen {
+                page = back
+                notebook = back.deletingLastPathComponent()
+            }
+            pageListFocusRequest += 1
+            undoManager.registerUndo(withTarget: self) { [weak undoManager] state in
+                state.trashPage(back, selecting: reopen ? shown : nil, undoManager: undoManager)
+            }
+            undoManager.setActionName("Move to Trash")
         } catch { present(error) }
     }
 

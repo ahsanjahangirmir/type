@@ -33,15 +33,35 @@ extension EditorController {
         rail.placeMarks()
     }
 
-    /// The headings from the outermost section down to the one zoomed into.
+    /// The headings from the outermost section down to the one zoomed into; for a list item zoomed
+    /// into, the headings around it and then the items it is nested in, down to the item.
     static func zoomTrail(in tv: TypeTextView) -> [OutlineItem] {
-        guard let section = tv.zoomedSection else { return [] }
+        guard let zoom = tv.zoomedRange else { return [] }
         let map = tv.blockMap
         let page = tv.outlining.pageTitle ?? ""
-        let trail = (map.ancestors(of: section) + [section]).map { s in
+        func crumb(_ s: BlockMap.Section) -> OutlineItem {
             let line = map.text.substring(with: s.heading)
             let title = DocumentAnalysis.stripInline(String(line.drop { $0 == "#" })).trimmingCharacters(in: .whitespacesAndNewlines)
             return OutlineItem(id: s.heading.location, level: s.level, title: title)
+        }
+        func crumb(item i: Int) -> OutlineItem {
+            let line = map.text.substring(with: map.items[i].line) as NSString
+            let marker = MDPattern.list.firstMatch(in: line as String, range: NSRange(location: 0, length: line.length))?.range.length ?? 0
+            let title = DocumentAnalysis.stripInline(line.substring(from: marker)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return OutlineItem(id: map.items[i].line.location, level: 7, title: title)
+        }
+        let trail: [OutlineItem]
+        if let section = map.section(at: zoom.location) {
+            trail = (map.ancestors(of: section) + [section]).map(crumb)
+        } else if let item = map.itemIndex(at: zoom.location) {
+            var sections: [BlockMap.Section] = []
+            if let s = map.section(containing: zoom.location) { sections = map.ancestors(of: s) + [s] }
+            var chain: [Int] = []
+            var next: Int? = item
+            while let i = next { chain.insert(i, at: 0); next = map.items[i].parent }
+            trail = sections.map(crumb) + chain.map { crumb(item: $0) }
+        } else {
+            return []
         }
         // A page whose title heading is its name: the page's crumb already says it.
         if trail.count > 1, trail[0].title.caseInsensitiveCompare(page) == .orderedSame { return Array(trail.dropFirst()) }
@@ -80,7 +100,7 @@ extension EditorController {
     /// Whether the heading has anything under it to fold.
     func canFold(_ item: OutlineItem) -> Bool {
         guard let tv = textView else { return false }
-        return tv.blockMap.foldRange(at: item.location) != nil
+        return tv.blockMap.foldRange(at: item.location) != nil && !tv.foldHidesZoom(item.location)
     }
 
     func fold(_ item: OutlineItem) { textView?.fold(item.location) }

@@ -14,6 +14,9 @@ struct SlashState: Equatable {
     var aboveRect: CGRect?
     /// Format menu: inline formats the whole selection already has (checkmarked), worked out once on opening.
     var active: Set<InlineFormat> = []
+    /// Format menu: everything typed since the "/" (the query leaves out a leading space), which
+    /// replaces the selection if the typing turns out not to be for the menu.
+    var typed = ""
 }
 
 struct SlashCommand: Identifiable {
@@ -175,6 +178,16 @@ final class EditorController: ObservableObject {
     func comment() {
         guard let tv = textView else { return }
         let sel = tv.selectedRange()
+        // On a comment, Insert Comment takes it off rather than putting one inside another.
+        if let c = tv.comment(holding: sel.location), NSMaxRange(sel) <= NSMaxRange(c) - 3 {
+            tv.uncomment(c, selection: sel)
+            return
+        }
+        let touched = tv.comments(touching: sel)
+        if !touched.isEmpty {
+            tv.uncomment(touched, selection: sel)
+            return
+        }
         if sel.length > 0 {
             let inner = (tv.string as NSString).substring(with: sel)
             tv.replace(sel, with: "<!-- \(inner) -->", caret: nil, select: NSRange(location: sel.location + 5, length: (inner as NSString).length))
@@ -300,7 +313,7 @@ final class EditorController: ObservableObject {
         filteredCommands(slash?.format != nil ? Self.formatCommands : Self.slashCommands, query: slash?.query ?? "")
     }
 
-    private func filteredCommands(_ all: [SlashCommand], query: String) -> [SlashCommand] {
+    func filteredCommands(_ all: [SlashCommand], query: String) -> [SlashCommand] {
         let q = query.lowercased()
         guard !q.isEmpty else { return all }
         return all.filter { $0.title.lowercased().contains(q) || $0.keywords.contains { $0.hasPrefix(q) } }

@@ -56,6 +56,11 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     let caretOverlay = CaretOverlay(frame: .zero)
     private var caretUpdateScheduled = false
     private var caretAnimates = false
+    /// Where the page was scrolled when the pending caret update was scheduled.
+    private var caretScrollAnchor: NSPoint?
+    /// A key asked for the caret to be scrolled into view while its edit was still being made: the caret
+    /// update does it once the edit, its restyle and its layout are done.
+    private var caretScrollPending = false
     private var windowObservers: [NSObjectProtocol] = []
     private var lastClipHeight: CGFloat = 0
     /// Just-typed characters that are still fading in.
@@ -166,6 +171,16 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     var smoothTyping: Bool {
         config?.smoothTyping == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
+
+    /// Tests: handle edits and selection changes as if a key had been pressed (the caret glides,
+    /// typed characters fade in), since tests never send real key events.
+    var simulatesKeyboard = false
+
+    /// The change being handled comes from a key press.
+    var isKeyboardEvent: Bool { simulatesKeyboard || NSApp.currentEvent?.type == .keyDown }
+
+    /// The caret shows (and blinks) only while the text view takes the keys.
+    var isCaretActive: Bool { (window?.isKeyWindow == true || simulatesKeyboard) && window?.firstResponder === self }
 
     // MARK: Setup
 
@@ -295,7 +310,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if isOverBoard(point) { pageLinks?.hoverPageLink(nil); return }
         pageLinkMouseMoved(event)
         if (event.modifierFlags.contains(.command) && link(at: point) != nil)
-            || taskBox(at: point) != nil {
+            || taskBox(at: point) != nil || bulletAnchor(at: point) != nil {
             NSCursor.pointingHand.set()
         }
     }
@@ -306,6 +321,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             addCursorRect(checkboxRect(forCharacterAt: range.location).insetBy(dx: -4, dy: -4), cursor: .pointingHand)
         }
         addFoldCursorRects()
+        addBulletCursorRects()
     }
 
     // MARK: Keyboard
@@ -325,6 +341,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             events?.textViewDidType(self)
         }
         super.keyDown(with: event)
+        // The key's edit, restyle and scroll are done: the caret moves with them, in the same frame.
+        flushCaretUpdate()
     }
 
     override func doCommand(by selector: Selector) {
@@ -337,6 +355,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if selector == #selector(insertNewline(_:)), insertTableRowOnNewline() { return }
         if selector == #selector(insertNewline(_:)), newlineBeforeHeading() { return }
         if selector == #selector(insertNewline(_:)), newlineInLinkLabel() { return }
+        if selector == #selector(insertNewline(_:)), newlineInComment() { return }
         if selector == #selector(insertTab(_:)), moveToTableCell(forward: true) { return }
         if selector == #selector(insertBacktab(_:)), moveToTableCell(forward: false) { return }
         if selector == #selector(insertNewline(_:)), breakLineOutsideSpans(continuingList: { [self] closers, openers in
@@ -371,14 +390,23 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
            typeAfterSelectedDiagram(literalText(typed, replacing: NSRange(location: NSMaxRange(selectedRange()), length: 0))) { return }
         // Typing over a selection that crosses table cells clears their text and keeps the table.
         let target = replacementRange.location != NSNotFound ? replacementRange : selectedRange()
+        // Each types again only once the selection has gone: a deletion that was refused (it would
+        // break a fold's hidden lines; the fold opens instead) leaves it, and trying again would never end.
+        let before = (self.string as NSString).length, selected = selectedRange()
         if target.length > 0, deleteKeepingTables(target) {
-            insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            // Only where the deletion went, or the selection it replaced.
+            if selectedRange().length == 0, (self.string as NSString).length != before || target == selected {
+                insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
             return
         }
         // Typing over a selection that cuts through formatting or a line prefix keeps the Markdown whole.
         if target.length > 0, needsVisibleDeletion(target) {
-            deleteVisible(target)
-            insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            // Over only hidden syntax (a code block's closing fence, say) nothing can go: typing there would break it.
+            guard deleteVisible(target) else { return NSSound.beep() }
+            if (self.string as NSString).length < before, selectedRange().length == 0 {
+                insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
             return
         }
         // Typed characters are literal: Markdown punctuation is stored escaped.
@@ -387,7 +415,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             super.insertText(literal, replacementRange: replacementRange)
             return
         }
-        let fromKeyboard = NSApp.currentEvent?.type == .keyDown
+        let fromKeyboard = isKeyboardEvent
         let plain = replacementRange.location == NSNotFound || replacementRange == selectedRange()
         if plain, typed == " ", pendingFormats.isEmpty, convertListShortcut() { return }
         if plain, handlePageLinkTyping(typed) { return }
@@ -630,6 +658,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             didChangeText()
         }
         if let select { setSelectedRange(select) } else if let caret { setSelectedRange(NSRange(location: caret, length: 0)) }
+        // A key's edit keeps the caret in view, as AppKit's own edits do (a list's next item, a slash command).
+        if isKeyboardEvent, window?.firstResponder === self, selectedRange().length == 0 { scrollRangeToVisible(selectedRange()) }
     }
 
     /// `old` → `new` at `range`, narrowed to the part that differs (never splitting a surrogate pair).
@@ -901,6 +931,14 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             return
         }
         if foldCapsuleClick(at: point) { return }
+        // A click on a bullet zooms into its item, the way a section is zoomed into; a drag from it
+        // selects as usual.
+        if let anchor = bulletZoomAnchor(for: event) {
+            guard mouseStaysPut(after: event) else { return super.mouseDown(with: event) }
+            window?.makeFirstResponder(self)
+            if !zoom(into: anchor) { setSelectedRange(NSRange(location: characterIndexForInsertion(at: point), length: 0)) }
+            return
+        }
         super.mouseDown(with: event)
     }
 
@@ -1068,7 +1106,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if let r = ranges.first?.rangeValue, r.length > 0 || r.location != pendingFormatLocation { pendingFormats = [:] }
         if let r = ranges.first?.rangeValue, r.length > 0 || r.location != rejoin?.location { rejoin = nil }
         updateImageSelection()
-        scheduleCaretUpdate(animated: !stillSelecting && NSApp.currentEvent?.type == .keyDown)
+        scheduleCaretUpdate(animated: !stillSelecting && isKeyboardEvent)
     }
 
     /// Set while the arrow keys move the caret one character (a step out of a table cell's text goes to the next cell).
@@ -1317,6 +1355,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if deleteKeepingTables(sel) { return }
         if sel.length > 0, needsVisibleDeletion(sel) { deleteVisible(sel); return }
         if sel.length == 0, removeLinePrefix(at: sel.location) { return }
+        if sel.length == 0, backspaceInComment(at: sel.location) { return }
         if sel.length == 0, backspaceAfterBoard(at: sel.location) { return }
         if sel.length == 0, backspaceAfterDiagram(at: sel.location) { return }
         if sel.length == 0, backspaceOnBlankLineBelowHiddenLines(at: sel.location) { return }
@@ -1402,7 +1441,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     // MARK: Decorations (quote bars, rules, checkboxes)
 
-    private func visibleCharacterRange() -> NSRange {
+    func visibleCharacterRange() -> NSRange {
         guard let lm = layoutManager, let tc = textContainer else { return NSRange(location: 0, length: 0) }
         var rect = visibleRect
         rect.origin.x -= textContainerOrigin.x
@@ -1758,27 +1797,98 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     // MARK: Caret & smooth typing
 
-    /// Repositions the caret after the current event (coalesced).
+    /// Repositions the caret after the current event (coalesced): at the end of a key press, before the
+    /// page is next drawn, or when the event loop comes round, whichever is first — never mid-edit, so it
+    /// never shows a place the caret only passes through while an edit and its restyle are made.
     func scheduleCaretUpdate(animated: Bool) {
         caretAnimates = caretAnimates || animated
         guard !caretUpdateScheduled else { return }
         caretUpdateScheduled = true
+        // Where the page was when the caret was last drawn: the glide starts there on screen.
+        caretScrollAnchor = scrollOrigin
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated { self?.flushCaretUpdate() }
         }
     }
 
-    private func flushCaretUpdate() {
+    /// The top-left of the visible part of the page, in this view's coordinates.
+    private var scrollOrigin: NSPoint {
+        guard let clip = enclosingScrollView?.contentView else { return visibleRect.origin }
+        return convert(clip.bounds.origin, from: clip)
+    }
+
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        // The caret moves in the same frame as the text it follows.
+        flushCaretUpdate()
+    }
+
+    /// Applies a scheduled caret update now (nothing when none is waiting).
+    func flushCaretUpdate() {
+        guard caretUpdateScheduled else { return }
         caretUpdateScheduled = false
         let animate = caretAnimates && smoothTyping
         caretAnimates = false
+        if caretScrollPending {
+            caretScrollPending = false
+            if !scrollCaretIntoView() { super.scrollRangeToVisible(selectedRange()) }
+        }
+        let origin = scrollOrigin
+        let anchor = caretScrollAnchor ?? origin
+        caretScrollAnchor = nil
         guard caretOverlay.superview === self else { return }
-        let active = window?.isKeyWindow == true && window?.firstResponder === self
+        let active = isCaretActive
         guard let frame = caretFrame() else { caretOverlay.isCaretVisible = false; return }
-        let old = caretOverlay.target
-        let near = !old.isNull && hypot(frame.midX - old.midX, frame.midY - old.midY) < 600
-        caretOverlay.move(to: frame, animated: animate && near && caretOverlay.isCaretVisible && active)
+        caretOverlay.move(to: frame, animated: animate && caretOverlay.isCaretVisible && active,
+                          scrolled: NSSize(width: origin.x - anchor.x, height: origin.y - anchor.y))
         caretOverlay.isCaretVisible = active
+    }
+
+    // MARK: Keeping the caret in view
+
+    /// As keys move the caret, the page scrolls no more than it takes to keep the caret, and the page's margin
+    /// beyond it, in view: holding Return or ↓ at the bottom moves the page a line at a time under a caret that
+    /// stays put. (AppKit waits until the caret's line is out of view and then centres it, or at the end of the
+    /// page shows the whole bottom margin: the page leapt several lines at once and the caret bobbed up and down.)
+    /// A caret far out of view is still centred. While a key's edit is being made the layout isn't final, so its
+    /// scroll waits for the caret update at the end of the key.
+    override func scrollRangeToVisible(_ range: NSRange) {
+        guard range.length == 0, range == selectedRange(), isKeyboardEvent, config?.typewriterScrolling != true,
+              enclosingScrollView != nil else { return super.scrollRangeToVisible(range) }
+        if holdsHeight {
+            caretScrollPending = true
+            scheduleCaretUpdate(animated: false)
+            return
+        }
+        caretScrollPending = false
+        if !scrollCaretIntoView() { super.scrollRangeToVisible(range) }
+    }
+
+    /// Scrolls the least that shows the caret with the page's margin beyond it; false when the caret is too far
+    /// out of view for a step. The caret comes no nearer an edge than the margin, or than it was already seen:
+    /// typing along a line near the edge leaves the page alone, and moving on from there scrolls the page by
+    /// just as far as the caret moved. Asking again changes nothing.
+    private func scrollCaretIntoView() -> Bool {
+        guard let scroll = enclosingScrollView, let caret = caretFrame() else { return false }
+        let clip = scroll.contentView
+        let visible = convert(clip.bounds, from: clip)
+        let top = visible.minY + scroll.contentInsets.top, bottom = visible.maxY - scroll.contentInsets.bottom
+        let margin = max(0, min(textContainerInset.height, (bottom - top - caret.height) / 2))
+        // Where the caret was seen: its last place, moved by any scroll since (the caret is drawn on the page).
+        var lowest = bottom - margin, highest = top + margin
+        if !caretOverlay.target.isNull {
+            let scrolled = scrollOrigin.y - (caretScrollAnchor ?? scrollOrigin).y
+            lowest = min(bottom, max(lowest, caretOverlay.target.maxY + scrolled))
+            highest = max(top, min(highest, caretOverlay.target.minY + scrolled))
+        }
+        let dy = caret.maxY > lowest ? caret.maxY - lowest : caret.minY < highest ? caret.minY - highest : 0
+        guard abs(dy) > 0.25 else { return true }
+        guard abs(dy) <= (bottom - top) / 2 else { return false }
+        var bounds = clip.bounds
+        bounds.origin.y += dy
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        scroll.reflectScrolledClipView(clip)
+        return true
     }
 
     /// The caret: as tall as the text being typed (not the line, so blank
@@ -2031,7 +2141,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// deleted. Only when nothing visible follows on the line (text closing up
     /// over a ghost would look muddled).
     func captureGhost(of range: NSRange) -> (image: CGImage, frame: NSRect)? {
-        guard smoothTyping, NSApp.currentEvent?.type == .keyDown, let lm = layoutManager, let tc = textContainer else { return nil }
+        guard smoothTyping, isKeyboardEvent, let lm = layoutManager, let tc = textContainer else { return nil }
         let ns = string as NSString
         guard range.length > 0, NSMaxRange(range) <= ns.length, !isHidden(range.location),
               !ns.substring(with: range).contains("\n") else { return nil }

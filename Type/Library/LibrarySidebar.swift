@@ -32,6 +32,7 @@ struct LibrarySidebar: View {
     @State private var order: [URL] = []
     @State private var springLoad: Task<Void, Never>?
     @FocusState private var listFocused: Bool
+    @Environment(\.undoManager) private var undoManager
 
     static let spring = Animation.spring(response: 0.32, dampingFraction: 0.88)
 
@@ -126,9 +127,25 @@ struct LibrarySidebar: View {
                 return .handled
             }
             .onKeyPress(keys: [.delete, .deleteForward], phases: .down) { press in
-                guard press.modifiers.contains(.command), state.renaming == nil, let page = state.page else { return .ignored }
-                state.pendingTrash = page
+                guard press.modifiers.contains(.command), state.renaming == nil, !Self.typingInText, let page = state.page else { return .ignored }
+                trashNow(page, in: urls)
                 return .handled
+            }
+            .background {
+                // ⌘⌫ as a shortcut too, so it reaches the list before anything else can take it; it
+                // exists only while the list has the keyboard, so in a page ⌘⌫ is left alone.
+                if listFocused, state.renaming == nil, !state.creatingNotebook, let page = state.page {
+                    Button("Move to Trash") { trashFromShortcut(page, in: urls) }
+                        .keyboardShortcut(.delete, modifiers: .command)
+                        .focusable(false)
+                        .opacity(0)
+                        .frame(width: 0, height: 0)
+                        .accessibilityHidden(true)
+                }
+            }
+            .onChange(of: state.pageListFocusRequest) {
+                // After the editor that opens has taken the keyboard (it does so a turn later).
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { listFocused = true }
             }
         }
     }
@@ -242,8 +259,11 @@ struct LibrarySidebar: View {
                         PageRow(page: page, now: context.date, state: state,
                                 live: page.url == state.page ? state.model : nil,
                                 tint: settings.theme.tint, selectionSpace: selectionSpace) {
+                            let editorOpens = state.model == nil
                             state.page = page.url
                             listFocused = true
+                            // A page opening where none was builds the editor, which takes the keyboard.
+                            if editorOpens { state.pageListFocusRequest += 1 }
                         }
                         .transition(Motion.transition(.opacity.combined(with: .offset(y: -6))))
                     }
@@ -252,6 +272,29 @@ struct LibrarySidebar: View {
             .animation(Motion.animation(.spring(response: 0.3, dampingFraction: 0.86)), value: state.page)
             .animation(Motion.animation(.snappy(duration: 0.25)), value: pages.map(\.url))
         }
+    }
+
+    /// Whether the keyboard is in a text field (a rename, a new notebook's name) or a page, where
+    /// ⌘⌫ deletes to the start of the line.
+    private static var typingInText: Bool { NSApp.keyWindow?.firstResponder is NSText }
+
+    /// The ⌘⌫ shortcut: the page, unless the keyboard is in text after all, where ⌘⌫ keeps its
+    /// usual meaning.
+    private func trashFromShortcut(_ page: URL, in urls: [URL]) {
+        if let text = NSApp.keyWindow?.firstResponder as? NSTextView {
+            text.doCommand(by: #selector(NSResponder.deleteToBeginningOfLine(_:)))
+            return
+        }
+        trashNow(page, in: urls)
+    }
+
+    /// Trashes `page` at once (Edit ▸ Undo puts it back) and selects the page after it, or before.
+    private func trashNow(_ page: URL, in urls: [URL]) {
+        let next = urls.firstIndex(of: page).flatMap { i in i + 1 < urls.count ? urls[i + 1] : (i > 0 ? urls[i - 1] : nil) }
+        // The undo manager ⌘Z reaches from here (the window's), not one a view may hold.
+        let undo = NSApp.keyWindow?.firstResponder?.undoManager ?? undoManager
+        state.trashPage(page, selecting: next, undoManager: undo)
+        listFocused = true
     }
 
     private func movePageSelection(by step: Int, in urls: [URL]) -> KeyPress.Result {

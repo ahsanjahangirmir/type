@@ -255,17 +255,25 @@ final class BoardTests: XCTestCase {
         XCTAssertTrue(e.text.contains("* Doing\n* Done"))
         e.tv.undoManager!.undo()
         XCTAssertEqual(e.text, text)
-        e.spin()
+        e.spin(0.4)
+        // The field the move left focused (now another line's) writes nothing as the board redraws.
+        XCTAssertEqual(e.text, text)
+        XCTAssertTrue(e.tv.undoManager!.canRedo, "nothing wrote to the page after the undo")
         // The second card of a column goes to the top of the next one too, its details with it.
         c.moveCard(text: "Draft intro", line: 3, dx: 1, dy: 0)
         XCTAssertTrue(e.text.contains("* Doing\n    * Draft intro\n        + check the opening quote\n    * Chapter 2\n"), e.text)
         e.tv.undoManager!.undo()
         XCTAssertEqual(e.text, text)
-        e.spin()
+        e.spin(0.4)
+        XCTAssertEqual(e.text, text)
+        XCTAssertTrue(e.tv.undoManager!.canRedo, "nothing wrote to the page after the undo")
         c.tab(text: "Draft intro", line: 3, out: false)
         XCTAssertTrue(e.text.contains("\n        * Draft intro\n            + check"))
         e.tv.undoManager!.undo()
         XCTAssertEqual(e.text, text)
+        e.spin(0.4)
+        XCTAssertEqual(e.text, text)
+        XCTAssertTrue(e.tv.undoManager!.canRedo, "nothing wrote to the page after the undo")
     }
 
     func testDropThroughTheDragModel() {
@@ -419,7 +427,7 @@ final class BoardTests: XCTestCase {
         let e = LiveEditor("Plan\n/")
         defer { e.close() }
         e.controller.insertBoard(NSRange(location: 5, length: 1))
-        XCTAssertEqual(e.text, "Plan\n" + Board.template)
+        XCTAssertEqual(e.text, "Plan\n" + Board.template + "\n\n", "with a blank line under it, then one to write on")
         e.spin(0.4)
         let c = e.tv.boardViews.first!.controller
         XCTAssertEqual(c.editingID.flatMap(c.line(ofID:)), Board.templateFirstCard)
@@ -442,5 +450,37 @@ final class BoardTests: XCTestCase {
         XCTAssertTrue(list.contains("<li>To do"))
         XCTAssertFalse(DocumentAnalysis.plainText(text).contains("<!--"))
         XCTAssertTrue(Exporter.htmlDocument(markdown: text, title: "t", fontChoice: .sans, customFamily: "").contains(".board-card"))
+    }
+
+    func testABoardAtTheEndOfThePageLeavesALineUnderIt() {
+        let e = LiveEditor("Plans\n")
+        defer { e.close() }
+        let end = (e.text as NSString).length
+        e.controller.insertBoard(NSRange(location: end, length: 0))
+        e.spin(0.4)
+        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\n\n")
+        // Leaving the board, the caret goes past the blank line under it.
+        e.tv.returnFromBoard(e.tv.boardViews.first!)
+        XCTAssertEqual(e.tv.selectedRange(), NSRange(location: (e.text as NSString).length, length: 0))
+        e.window.makeFirstResponder(e.tv)
+        e.tv.setSelectedRange(NSRange(location: 0, length: 0))
+        e.tv.moveToEndOfDocument(nil)
+        XCTAssertEqual(e.tv.selectedRange().location, (e.text as NSString).length)
+        e.type("- After")
+        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\n\n- After")
+        XCTAssertEqual(BoardScanner.blocks(in: e.text).first.map { NSMaxRange($0) }, ("Plans\n" + Board.template as NSString).length,
+                       "a list written under the board isn't part of it")
+    }
+
+    /// A board put in above other text keeps a blank line between them.
+    func testABoardAboveTextKeepsABlankLineUnderIt() {
+        let e = LiveEditor("Plans\n\n- Next\n")
+        defer { e.close() }
+        e.controller.insertBoard(NSRange(location: 6, length: 0))
+        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\n\n- Next\n")
+        let f = LiveEditor("Plans\n\n\nNext\n")
+        defer { f.close() }
+        f.controller.insertBoard(NSRange(location: 6, length: 0))
+        XCTAssertEqual(f.text, "Plans\n" + Board.template + "\n\nNext\n", "a blank line already there is enough")
     }
 }

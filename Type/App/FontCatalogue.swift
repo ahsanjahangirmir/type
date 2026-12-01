@@ -398,6 +398,47 @@ enum FontResolver {
         }
     }
 
+    /// `font` with the bold and italic traits added. A light or medium system face keeps its weight
+    /// when only given the bold trait (bold text would look like the text around it), so then the
+    /// face is made again at the bold weight.
+    static func adding(bold: Bool, italic: Bool, to font: NSFont) -> NSFont {
+        let current = font.fontDescriptor.symbolicTraits
+        var traits = current
+        if bold { traits.insert(.bold) }
+        if italic { traits.insert(.italic) }
+        guard traits != current else { return font }
+        let result = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(traits), size: font.pointSize) ?? font
+        guard bold, !result.fontDescriptor.symbolicTraits.contains(.bold), weight(of: result) <= weight(of: font) + 0.01 else { return result }
+        var heavier: NSFont
+        let name = font.fontName
+        if name.hasPrefix(".") {
+            let size = font.pointSize
+            let system = NSFont.systemFont(ofSize: size, weight: .bold)
+            if name.contains("Monospaced") {
+                heavier = .monospacedSystemFont(ofSize: size, weight: .bold)
+            } else if name.contains("NewYork") {
+                heavier = system.fontDescriptor.withDesign(.serif).flatMap { NSFont(descriptor: $0, size: size) } ?? system
+            } else if name.contains("Rounded") {
+                heavier = system.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? system
+            } else {
+                heavier = system
+            }
+        } else {
+            heavier = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+        }
+        guard weight(of: heavier) > weight(of: font) + 0.01 else { return result }
+        if italic || current.contains(.italic), let slanted = NSFont(descriptor: heavier.fontDescriptor.withSymbolicTraits(heavier.fontDescriptor.symbolicTraits.union(.italic)), size: heavier.pointSize) {
+            heavier = slanted
+        }
+        return heavier
+    }
+
+    /// A face's weight, from -1 (thinnest) to 1 (heaviest); 0 is regular.
+    static func weight(of font: NSFont) -> CGFloat {
+        let traits = CTFontCopyTraits(font as CTFont) as NSDictionary
+        return (traits[kCTFontWeightTrait] as? NSNumber).map { CGFloat($0.doubleValue) } ?? 0
+    }
+
     /// Bold (or italic) version of `font`, keeping its family; the font itself when the family has none.
     static func convert(_ font: NSFont, bold: Bool, italic: Bool) -> NSFont {
         var result = font

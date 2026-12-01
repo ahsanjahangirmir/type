@@ -103,11 +103,12 @@ extension TypeTextView {
         let length = (string as NSString).length
         guard location < length || location > 0, let run = collapsedRun(containing: min(location, length - 1)) else { return location }
         // The end of a run is the start of the next shown line, which is fine. At the end of the
-        // page it isn't: there the caret would sit after the hidden text, and typing would add to it.
-        if location == NSMaxRange(run) && location < length { return location }
+        // page it usually isn't: there the caret would sit after the hidden text, and typing would
+        // add to it (a folded last section). The empty line under a drawn block is its own line.
+        if location == NSMaxRange(run) && (location < length || emptyLineFollowsDrawnBlock(run)) { return location }
         if location < run.location { return location }
         let after = NSMaxRange(run)
-        let canGoForward = after < length || (after == length && length > 0 && (string as NSString).character(at: length - 1) == 10 && !isCollapsed(length - 1))
+        let canGoForward = after < length || (after == length && emptyLineFollowsDrawnBlock(run))
         if forward && canGoForward { return after }
         if run.location > 0 { return run.location - 1 }
         return after
@@ -118,7 +119,19 @@ extension TypeTextView {
     func caretRestsOnCollapsedLine(_ location: Int) -> Bool {
         let length = (string as NSString).length
         guard length > 0, location <= length, let run = collapsedRun(containing: min(location, length - 1)) else { return false }
+        if location == length && emptyLineFollowsDrawnBlock(run) { return false }
         return location >= run.location && (location < NSMaxRange(run) || location == length)
+    }
+
+    /// Whether collapsed text that ends the page is a drawn block (a diagram's or board's source)
+    /// whose last line ends in a newline, so the page's empty last line sits under it and the caret
+    /// can rest there: what's typed there isn't part of the block. Under a fold or outside a zoom
+    /// it would be, so there it can't.
+    func emptyLineFollowsDrawnBlock(_ run: NSRange) -> Bool {
+        let ns = string as NSString
+        let length = ns.length
+        return NSMaxRange(run) == length && length > 0 && ns.character(at: length - 1) == 10
+            && collapsedSpan(containing: length - 1) == nil
     }
 
     // MARK: Edits keep collapsed text whole

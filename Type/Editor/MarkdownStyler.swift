@@ -187,13 +187,7 @@ final class MarkdownStyler {
         } else {
             base = Self.baseFont(choice: config.fontChoice, family: config.customFontFamily, weight: config.bodyWeight, size: size)
         }
-        var traits = base.fontDescriptor.symbolicTraits
-        if bold { traits.insert(.bold) }
-        if italic { traits.insert(.italic) }
-        if traits != base.fontDescriptor.symbolicTraits {
-            let desc = base.fontDescriptor.withSymbolicTraits(traits)
-            base = NSFont(descriptor: desc, size: base.pointSize) ?? base
-        }
+        base = FontResolver.adding(bold: bold, italic: italic, to: base)
         fontCache[key] = base
         return base
     }
@@ -302,7 +296,12 @@ final class MarkdownStyler {
     func style(_ storage: NSTextStorage, range requested: NSRange? = nil, blocks: BlockRanges) {
         let ns = storage.string as NSString
         let full = NSRange(location: 0, length: ns.length)
-        var range = requested.map { ns.paragraphRange(for: NSIntersectionRange($0, full)) } ?? full
+        // Clamped by hand: NSIntersectionRange makes an empty range at the very end (a deletion there)
+        // {0, 0}, which restyled the first line instead of the last and so laid the whole page out again.
+        var range = requested.map { r -> NSRange in
+            let location = min(max(0, r.location), full.length)
+            return ns.paragraphRange(for: NSRange(location: location, length: min(max(0, r.length), full.length - location)))
+        } ?? full
         if range.location == NSNotFound { range = full }
         // A list item's spacing depends on the line after it, so restyle the line above too.
         if range.location > 0 { range = NSUnionRange(range, ns.paragraphRange(for: NSRange(location: range.location - 1, length: 0))) }
@@ -320,6 +319,7 @@ final class MarkdownStyler {
             self.styleLine(storage, ns: ns, line: line, enclosing: enclosing, blocks: blocks)
         }
         for t in tables { alignTable(storage, ns: ns, table: t) }
+        spaceAfterCodeBlocks(storage, ns: ns, range: range, blocks: blocks)
 
         for comment in blocks.comments where NSIntersectionRange(comment, range).length > 0 {
             let r = NSIntersectionRange(comment, range)
@@ -337,6 +337,22 @@ final class MarkdownStyler {
         }
         styleBoards(storage, ns: ns, range: range, boards: boards)
         storage.endEditing()
+    }
+
+    /// The line after a code block keeps the gap a paragraph leaves after itself: the block's
+    /// hidden closing fence has none, so without this the next line sits right under the block.
+    private func spaceAfterCodeBlocks(_ s: NSTextStorage, ns: NSString, range: NSRange, blocks: BlockRanges) {
+        guard config.paragraphSpacing else { return }
+        let gap = config.fontSize * 0.5
+        for block in blocks.code where s.attribute(.typeCodeBlock, at: block.location, effectiveRange: nil) != nil {
+            let end = NSMaxRange(block)
+            let next = end + 1
+            guard end < ns.length, ns.character(at: end) == 10, next < ns.length, NSLocationInRange(next, range) else { continue }
+            let current = (s.attribute(.paragraphStyle, at: next, effectiveRange: nil) as? NSParagraphStyle) ?? paragraphStyle()
+            guard current.paragraphSpacingBefore < gap, let p = current.mutableCopy() as? NSMutableParagraphStyle else { continue }
+            p.paragraphSpacingBefore = gap
+            s.addAttribute(.paragraphStyle, value: p, range: NSIntersectionRange(ns.paragraphRange(for: NSRange(location: next, length: 0)), range))
+        }
     }
 
     private func styleLine(_ s: NSTextStorage, ns: NSString, line: NSRange, enclosing: NSRange, blocks: BlockRanges) {
@@ -825,11 +841,7 @@ final class MarkdownStyler {
     func addTraits(_ s: NSTextStorage, _ range: NSRange, bold: Bool = false, italic: Bool = false) {
         s.enumerateAttribute(.font, in: range) { value, sub, _ in
             guard let f = value as? NSFont else { return }
-            var traits = f.fontDescriptor.symbolicTraits
-            if bold { traits.insert(.bold) }
-            if italic { traits.insert(.italic) }
-            let desc = f.fontDescriptor.withSymbolicTraits(traits)
-            if let nf = NSFont(descriptor: desc, size: f.pointSize) { s.addAttribute(.font, value: nf, range: sub) }
+            s.addAttribute(.font, value: FontResolver.adding(bold: bold, italic: italic, to: f), range: sub)
         }
     }
 }
