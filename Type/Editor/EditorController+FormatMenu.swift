@@ -78,6 +78,12 @@ extension EditorController {
         if (typed.first?.isWhitespace == true && state.query.isEmpty) || state.query.count >= 20 { return true }
         state.query += typed
         state.selection = 0
+        if filteredCommands(Self.formatCommands, query: state.query).isEmpty, let selection = state.format, let tv = textView {
+            // Nothing matches, so this was typing: it replaces the selection, "/" and all.
+            cancelSlash()
+            tv.insertText("/" + state.query, replacementRange: selection)
+            return true
+        }
         slash = state
         return true
     }

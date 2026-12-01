@@ -305,7 +305,7 @@ final class EditorController: ObservableObject {
         filteredCommands(slash?.format != nil ? Self.formatCommands : Self.slashCommands, query: slash?.query ?? "")
     }
 
-    private func filteredCommands(_ all: [SlashCommand], query: String) -> [SlashCommand] {
+    func filteredCommands(_ all: [SlashCommand], query: String) -> [SlashCommand] {
         let q = query.lowercased()
         guard !q.isEmpty else { return all }
         return all.filter { $0.title.lowercased().contains(q) || $0.keywords.contains { $0.hasPrefix(q) } }
