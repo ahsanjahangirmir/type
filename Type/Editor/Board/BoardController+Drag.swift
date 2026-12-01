@@ -149,7 +149,38 @@ extension BoardController {
 
     // MARK: Edge scrolling and Esc
 
+    /// The gesture that begins a drag belongs to the card or column it lifts, and that view leaves
+    /// the list as the drag begins (the lifted copy stands in for it), which can end the gesture
+    /// without a word. So the drag follows the mouse itself: each move carries the copy, and the
+    /// release drops it (or, after Esc, lets the next drag begin).
+    func handleDragMouse(_ type: NSEvent.EventType, windowLocation: CGPoint) {
+        switch type {
+        case .leftMouseDragged:
+            guard let d = drag, !d.settling, let a = dragAnchor else { return }
+            moveDrag(to: CGPoint(x: a.board.x + windowLocation.x - a.window.x, y: a.board.y - (windowLocation.y - a.window.y)))
+        case .leftMouseUp:
+            if let monitor = dragMouseMonitor { NSEvent.removeMonitor(monitor) }
+            dragMouseMonitor = nil
+            dragAnchor = nil
+            dragSpent = false
+            if let d = drag, !d.settling { endDrag() }
+        default:
+            break
+        }
+    }
+
+    /// The gesture saw the pointer at `point`: the mouse monitor measures from here.
+    func noteDragPointer(_ point: CGPoint) {
+        guard let event = NSApp.currentEvent, event.type == .leftMouseDragged || event.type == .leftMouseDown else { return }
+        dragAnchor = (point, event.locationInWindow)
+    }
+
     private func startDragSupport() {
+        if let monitor = dragMouseMonitor { NSEvent.removeMonitor(monitor) }
+        dragMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleDragMouse(event.type, windowLocation: event.locationInWindow) }
+            return event
+        }
         NSCursor.closedHand.push()
         escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53, let self, self.drag != nil else { return event }

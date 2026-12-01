@@ -55,6 +55,11 @@ final class BoardController: ObservableObject {
     /// Esc cancelled the drag while the pointer is still down: ignore the rest of that gesture.
     var dragSpent = false
     var escMonitor: Any?
+    /// Follows the mouse while a drag is on (see BoardController+Drag): the pointer moves the lifted
+    /// copy, and the release drops it, even when the gesture that began it went with its card's view.
+    var dragMouseMonitor: Any?
+    /// Where the drag's pointer was, in the board and in the window, when it was last known.
+    var dragAnchor: (board: CGPoint, window: CGPoint)?
     /// A card shown as hovered (DEBUG launch arguments only).
     @Published var debugHover: Int?
     var debugApplied = false

@@ -7,8 +7,6 @@ struct BoardView: View {
     @ObservedObject var controller: BoardController
 
     @State private var rail = RailMetrics.zero
-    @State private var railActive = false
-    @State private var railFade: Task<Void, Never>?
     @State private var hovering = false
 
     private var style: BoardStyle { controller.style }
@@ -48,32 +46,12 @@ struct BoardView: View {
                     controller.visibleWidth = new.visible
                     controller.contentWidth = new.content
                 }
-                .onScrollPhaseChange { _, phase in
-                    railFade?.cancel()
-                    if phase.isScrolling {
-                        railActive = true
-                    } else {
-                        railFade = Task {
-                            try? await Task.sleep(for: .milliseconds(800))
-                            guard !Task.isCancelled else { return }
-                            railActive = false
-                        }
-                    }
-                }
 
                 lifted(board)
             }
+            // No scroll bar: a board scrolls sideways with the trackpad or Shift and the wheel, near
+            // its edges while dragging, and its edges fade to show there's more.
             .coordinateSpace(.named(BoardView.space))
-            .overlay(alignment: .bottom) {
-                BoardHairline(metrics: rail, active: railActive || controller.drag != nil, ink: style.ink) { offset, animated in
-                    if animated {
-                        withAnimation(.smooth(duration: 0.28)) { controller.scrollPosition.scrollTo(x: offset) }
-                    } else {
-                        controller.scrollPosition.scrollTo(x: offset)
-                    }
-                }
-                .padding(.horizontal, BoardMetrics.columnInset)
-            }
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color(nsColor: style.palette.selection).opacity(0.35))
@@ -288,6 +266,7 @@ struct BoardColumnView: View {
                     controller.beginColumnDrag(column, at: value.startLocation)
                 }
                 controller.moveDrag(to: value.location)
+                controller.noteDragPointer(value.location)
             }
             .onEnded { _ in
                 if controller.dragSpent { controller.dragSpent = false; return }
@@ -470,6 +449,7 @@ struct BoardCardView: View {
                     controller.beginCardDrag(card, at: value.startLocation)
                 }
                 controller.moveDrag(to: value.location)
+                controller.noteDragPointer(value.location)
             }
             .onEnded { _ in
                 if controller.dragSpent { controller.dragSpent = false; return }
