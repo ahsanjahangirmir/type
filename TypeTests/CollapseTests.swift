@@ -89,6 +89,27 @@ final class CollapseTests: XCTestCase {
         XCTAssertTrue(e.text.contains("one\n2\nthree"))
     }
 
+    func testCollapsedTextKeepsNoSpellingMarks() {
+        let e = LiveEditor(markdown)
+        e.spin()
+        let lm = e.tv.layoutManager!
+        let spelling = NSAttributedString.SpellingState.spelling.rawValue
+        let two = span("two", in: e), four = span("four", in: e)
+        func marked(_ r: NSRange) -> Bool { lm.temporaryAttribute(.spellingState, atCharacterIndex: r.location, effectiveRange: nil) != nil }
+
+        // A mark made before the lines collapse comes off when they do (it would draw as a stray dot).
+        e.tv.setSpellingState(spelling, range: two)
+        XCTAssertTrue(marked(two))
+        e.tv.setCollapsedSpans([span("one\ntwo\nthree\n", in: e)])
+        XCTAssertFalse(marked(two))
+
+        // While collapsed, no mark is made there; text that shows is marked as before.
+        e.tv.setSpellingState(spelling, range: NSRange(location: two.location, length: NSMaxRange(four) - two.location))
+        XCTAssertFalse(marked(two))
+        XCTAssertTrue(marked(four))
+        XCTAssertEqual(e.text, markdown, "the text is untouched")
+    }
+
     func testNothingIsDrawnForACollapsedChecklistOrImage() {
         let e = LiveEditor("# A\n\n- [ ] task\n\nend\n")
         let hidden = span("- [ ] task\n", in: e)

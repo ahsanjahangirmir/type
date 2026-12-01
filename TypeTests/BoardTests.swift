@@ -185,6 +185,17 @@ final class BoardTests: XCTestCase {
         return e.tv.boardViews.first!
     }
 
+    func testTheClickThatBringsTheWindowForwardDoesNothingOnABoard() {
+        let e = LiveEditor(page())
+        defer { e.close() }
+        let view = boardView(e)
+        // Like the text around it: a click on an inactive window only activates it, so it can't tick a box.
+        let hit = view.hitTest(NSPoint(x: view.frame.midX, y: view.frame.midY))
+        XCTAssertNotNil(hit)
+        XCTAssertFalse(hit!.acceptsFirstMouse(for: nil))
+        XCTAssertFalse(e.tv.acceptsFirstMouse(for: nil))
+    }
+
     func testStylingMarksTheBlockAndLeavesTheText() {
         let text = page()
         let e = LiveEditor(text)

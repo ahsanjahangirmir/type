@@ -85,13 +85,19 @@ private extension NSFont {
     }
 }
 
+/// The board's SwiftUI host. The click that brings the window forward only does that, as it does
+/// in the text around the board: it never ticks a box, opens a card or starts a drag.
+final class BoardHostingView: NSHostingView<BoardView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
+}
+
 /// A board drawn over its marker line: an AppKit host for the SwiftUI `BoardView`, placed and
 /// sized by the text view.
 final class BoardBlockView: NSView {
     weak var textView: TypeTextView?
     let controller = BoardController()
     private(set) var sourceRange = NSRange(location: 0, length: 0)
-    private var hosting: NSHostingView<BoardView>!
+    private var hosting: BoardHostingView!
     /// True once the board has been sized; later size changes glide.
     private(set) var hasAppeared = false
 
@@ -101,7 +107,7 @@ final class BoardBlockView: NSView {
         self.textView = textView
         super.init(frame: .zero)
         controller.host = self
-        hosting = NSHostingView(rootView: BoardView(controller: controller))
+        hosting = BoardHostingView(rootView: BoardView(controller: controller))
         hosting.sizingOptions = []
         hosting.autoresizingMask = [.width, .height]
         addSubview(hosting)

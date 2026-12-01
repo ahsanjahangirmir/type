@@ -15,7 +15,13 @@ extension TypeTextView {
             storage.enumerateAttribute(.typeBoard, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
                 if let spec = value as? BoardSpec { specs.append(spec) }
             }
+            let old = boardSpecs.map(\.range)
             boardSpecs = specs
+            // A board's hidden list keeps no spelling marks; a list that stopped being a board gets them back.
+            for spec in specs { refreshSpellingMarks(in: spec.range, recheckShown: false) }
+            if specs.count < old.count {
+                for r in old where !specs.contains(where: { $0.range == r }) { refreshSpellingMarks(in: r, recheckShown: true) }
+            }
         }
         let ns = string as NSString
         let specs = boardSpecs.filter { NSMaxRange($0.range) <= ns.length }
