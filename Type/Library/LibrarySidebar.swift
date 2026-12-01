@@ -137,10 +137,15 @@ struct LibrarySidebar: View {
                 if listFocused, state.renaming == nil, !state.creatingNotebook, let page = state.page {
                     Button("Move to Trash") { trashFromShortcut(page, in: urls) }
                         .keyboardShortcut(.delete, modifiers: .command)
+                        .focusable(false)
                         .opacity(0)
                         .frame(width: 0, height: 0)
                         .accessibilityHidden(true)
                 }
+            }
+            .onChange(of: state.pageListFocusRequest) {
+                // After the editor that opens has taken the keyboard (it does so a turn later).
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { listFocused = true }
             }
         }
     }
@@ -254,8 +259,11 @@ struct LibrarySidebar: View {
                         PageRow(page: page, now: context.date, state: state,
                                 live: page.url == state.page ? state.model : nil,
                                 tint: settings.theme.tint, selectionSpace: selectionSpace) {
+                            let editorOpens = state.model == nil
                             state.page = page.url
                             listFocused = true
+                            // A page opening where none was builds the editor, which takes the keyboard.
+                            if editorOpens { state.pageListFocusRequest += 1 }
                         }
                         .transition(Motion.transition(.opacity.combined(with: .offset(y: -6))))
                     }
@@ -274,7 +282,7 @@ struct LibrarySidebar: View {
     /// usual meaning.
     private func trashFromShortcut(_ page: URL, in urls: [URL]) {
         if let text = NSApp.keyWindow?.firstResponder as? NSTextView {
-            text.deleteToBeginningOfLine(nil)
+            text.doCommand(by: #selector(NSResponder.deleteToBeginningOfLine(_:)))
             return
         }
         trashNow(page, in: urls)
@@ -283,7 +291,9 @@ struct LibrarySidebar: View {
     /// Trashes `page` at once (Edit ▸ Undo puts it back) and selects the page after it, or before.
     private func trashNow(_ page: URL, in urls: [URL]) {
         let next = urls.firstIndex(of: page).flatMap { i in i + 1 < urls.count ? urls[i + 1] : (i > 0 ? urls[i - 1] : nil) }
-        state.trashPage(page, selecting: next, undoManager: undoManager)
+        // The undo manager ⌘Z reaches from here (the window's), not one a view may hold.
+        let undo = NSApp.keyWindow?.firstResponder?.undoManager ?? undoManager
+        state.trashPage(page, selecting: next, undoManager: undo)
         listFocused = true
     }
 

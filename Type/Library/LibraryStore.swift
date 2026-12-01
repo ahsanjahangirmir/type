@@ -331,10 +331,20 @@ final class LibraryStore: ObservableObject {
         return trashed
     }
 
+    /// A file's identity on disk, to tell it apart from another file later given the same name.
+    static func fileIdentity(of url: URL) -> NSObject? {
+        let fresh = URL(fileURLWithPath: url.path)  // a new URL, so no cached value is read
+        return (try? fresh.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier as? NSObject
+    }
+
     /// Puts a page back from the Trash where it was. If a page has taken that name since, it comes
-    /// back beside it under a free name: nothing is ever replaced.
+    /// back beside it under a free name: nothing is ever replaced. With `identity`, only that very
+    /// file comes back (not another one since put in the Trash under its name).
     @discardableResult
-    func restorePage(from trashed: URL, to original: URL) throws -> URL {
+    func restorePage(from trashed: URL, to original: URL, identity: NSObject? = nil) throws -> URL {
+        if let identity, Self.fileIdentity(of: trashed)?.isEqual(identity) != true {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: trashed.path])
+        }
         let dir = original.deletingLastPathComponent()
         var dest = original
         if fm.fileExists(atPath: dest.path) {
