@@ -45,6 +45,15 @@ final class FeedbackRoundTests: XCTestCase {
         e.tv.undoManager?.undo()
         e.spin()
         XCTAssertTrue(e.text.contains("brave"), e.text)
+
+        // A space typed first isn't lost.
+        let f = LiveEditor("Hello brave world\n")
+        defer { f.close() }
+        f.select("brave")
+        f.tv.insertText("/", replacementRange: NSRange(location: NSNotFound, length: 0))
+        f.type(" zz")
+        XCTAssertNil(f.controller.slash)
+        XCTAssertEqual(f.text, "Hello / zz world\n")
     }
 
     // MARK: Comments
@@ -431,5 +440,124 @@ final class FeedbackRoundTests: XCTestCase {
         }
         guard weight > 0 else { return nil }
         return CGPoint(x: sum.x / weight / scale, y: sum.y / weight / scale)
+    }
+}
+
+// MARK: From the review
+
+extension FeedbackRoundTests {
+    /// Return in a comment at the end of a list item carries the list on, as at the end of the line.
+    func testReturnInACommentOnAListItemContinuesTheList() {
+        let e = LiveEditor("- task <!-- note -->\n")
+        defer { e.close() }
+        e.caret(at: (e.text as NSString).range(of: "note").location + 2)
+        e.type("\n")
+        XCTAssertEqual(e.text, "- task <!-- note -->\n- \n")
+        XCTAssertEqual(e.tv.selectedRange(), NSRange(location: 23, length: 0))
+    }
+
+    /// Insert Comment over a whole comment line, or a selection running past its marks, takes the
+    /// comment off rather than putting one around it.
+    func testInsertCommentOverACommentTakesItOff() {
+        let e = LiveEditor("Intro\n<!-- a note -->\nEnd\n")
+        defer { e.close() }
+        e.select("<!-- a note -->\n")
+        e.controller.comment()
+        XCTAssertEqual(e.text, "Intro\na note\nEnd\n")
+        XCTAssertEqual(e.tv.selectedRange(), (e.text as NSString).range(of: "a note\n"))
+
+        let f = LiveEditor("Intro <!-- a note --> end\n")
+        defer { f.close() }
+        f.select("note --> e")
+        f.controller.comment()
+        XCTAssertEqual(f.text, "Intro a note end\n")
+        XCTAssertEqual(f.tv.selectedRange(), (f.text as NSString).range(of: "note e"))
+    }
+
+    /// Bold in an italic run (a quote, say) stays italic at a light body weight.
+    func testBoldKeepsTheSlantOfTheTextAroundIt() {
+        let md = "> quoted **bold** quoted\n"
+        for weight in [BodyWeight.light, .medium] {
+            let e = LiveEditor(md) { $0.fontChoice = .sans; $0.bodyWeight = weight }
+            defer { e.close() }
+            let font = e.tv.textStorage!.attribute(.font, at: (md as NSString).range(of: "bold").location, effectiveRange: nil) as! NSFont
+            XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.italic), "\(weight)")
+        }
+    }
+
+    /// A click that drags off a bullet selects text rather than zooming.
+    func testDraggingFromABulletDoesNotZoom() throws {
+        let e = LiveEditor(plans)
+        defer { e.close() }
+        let ns = e.text as NSString
+        let crypto = ns.lineRange(for: NSRange(location: ns.range(of: "Crypto course").location, length: 0)).location
+        let ring = try XCTUnwrap(e.tv.foldedBulletRingRect(crypto)?.rect)
+        let point = e.tv.convert(NSPoint(x: ring.midX, y: ring.midY), to: nil)
+        func event(_ type: NSEvent.EventType, dx: CGFloat) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: NSPoint(x: point.x + dx, y: point.y), modifierFlags: [], timestamp: 0,
+                               windowNumber: e.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        let down = event(.leftMouseDown, dx: 0)
+        NSApp.postEvent(event(.leftMouseDragged, dx: 1), atStart: false)
+        NSApp.postEvent(event(.leftMouseUp, dx: 1), atStart: false)
+        XCTAssertTrue(e.tv.mouseStaysPut(after: down), "a wobble is still a click")
+        NSApp.postEvent(event(.leftMouseDragged, dx: 12), atStart: false)
+        XCTAssertFalse(e.tv.mouseStaysPut(after: down), "a drag isn't")
+        XCTAssertNil(e.tv.zoomedRange)
+    }
+
+    /// While zoomed into an item, Fold All and folding around the caret keep to what shows.
+    func testFoldingWhileZoomedKeepsInsideTheZoom() throws {
+        let e = LiveEditor(plans)
+        defer { e.close() }
+        try clickBullet(of: "Ideas for 2026", in: e)
+        let zoom = e.tv.zoomedRange
+        e.tv.foldAll()
+        e.spin(0.4)
+        XCTAssertEqual(e.tv.zoomedRange, zoom)
+        XCTAssertTrue(shown("Ideas for 2026", in: e), "the item zoomed into never folds away")
+        XCTAssertTrue(shown("Crypto course", in: e))
+        XCTAssertFalse(e.tv.isFolded((e.text as NSString).range(of: "## Side hustles").location), "nor the section around it")
+    }
+
+    /// Without an undo manager, ⌘⌫ asks first rather than trashing a page nothing can bring back.
+    func testTrashingWithoutUndoAsksFirst() throws {
+        let lib = try makeLibrary(["Alpha", "Beta"])
+        let state = LibraryWindowState(library: lib.store)
+        let beta = lib.page("Beta")
+        state.notebook = lib.notebook
+        state.page = beta
+        state.trashPage(beta, selecting: lib.page("Alpha"), undoManager: nil)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: beta.path))
+        XCTAssertEqual(state.pendingTrash, beta)
+        XCTAssertEqual(state.page, beta)
+    }
+
+    /// Undo brings back the page's notebook with it, and only that very file comes back.
+    func testUndoReopensTheNotebookAndChecksTheFile() throws {
+        let lib = try makeLibrary(["Alpha", "Beta"])
+        let state = LibraryWindowState(library: lib.store)
+        let undo = UndoManager()
+        let beta = lib.page("Beta")
+        state.notebook = lib.notebook
+        state.page = beta
+        state.trashPage(beta, selecting: lib.page("Alpha"), undoManager: undo)
+        state.notebook = lib.notebook.deletingLastPathComponent().appendingPathComponent("Elsewhere", isDirectory: true)
+        spin()
+        undo.undo()
+        XCTAssertEqual(state.page, beta)
+        XCTAssertEqual(state.notebook?.standardizedFileURL, lib.notebook)
+
+        // Another file put in the Trash under the trashed one's name isn't brought back.
+        let alpha = lib.page("Alpha")
+        _ = try lib.store.deletePage(alpha)
+        let trashed = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: lib.bin, includingPropertiesForKeys: nil).first)
+        let identity = LibraryStore.fileIdentity(of: trashed)
+        XCTAssertNotNil(identity)
+        try FileManager.default.removeItem(at: trashed)
+        try "# Someone else\n".write(to: trashed, atomically: false, encoding: .utf8)
+        XCTAssertThrowsError(try lib.store.restorePage(from: trashed, to: alpha, identity: identity))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: alpha.path))
+        XCTAssertEqual(read(trashed), "# Someone else\n", "the stranger stays where it is")
     }
 }
