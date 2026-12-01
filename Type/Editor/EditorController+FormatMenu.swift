@@ -75,13 +75,19 @@ extension EditorController {
             return typed == "/" && beginFormatMenu()
         }
         guard typed.count == 1, typed.first?.isNewline == false else { cancelSlash(); return false }
-        if (typed.first?.isWhitespace == true && state.query.isEmpty) || state.query.count >= 20 { return true }
+        if typed.first?.isWhitespace == true && state.query.isEmpty {
+            state.typed += typed
+            slash = state
+            return true
+        }
+        if state.query.count >= 20 { return true }
         state.query += typed
+        state.typed += typed
         state.selection = 0
         if filteredCommands(Self.formatCommands, query: state.query).isEmpty, let selection = state.format, let tv = textView {
             // Nothing matches, so this was typing: it replaces the selection, "/" and all.
             cancelSlash()
-            tv.insertText("/" + state.query, replacementRange: selection)
+            tv.insertText("/" + state.typed, replacementRange: selection)
             return true
         }
         slash = state
@@ -91,7 +97,14 @@ extension EditorController {
     /// Backspace edits the filter and closes the menu (keeping the selection) when it is empty.
     func backspaceInFormatMenu() -> Bool {
         guard var state = slash, state.format != nil else { return false }
-        if state.query.isEmpty { cancelSlash() } else { state.query.removeLast(); state.selection = 0; slash = state }
+        if state.query.isEmpty {
+            cancelSlash()
+        } else {
+            state.query.removeLast()
+            if !state.typed.isEmpty { state.typed.removeLast() }
+            state.selection = 0
+            slash = state
+        }
         return true
     }
 }

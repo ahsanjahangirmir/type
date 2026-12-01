@@ -14,6 +14,9 @@ struct SlashState: Equatable {
     var aboveRect: CGRect?
     /// Format menu: inline formats the whole selection already has (checkmarked), worked out once on opening.
     var active: Set<InlineFormat> = []
+    /// Format menu: everything typed since the "/" (the query leaves out a leading space), which
+    /// replaces the selection if the typing turns out not to be for the menu.
+    var typed = ""
 }
 
 struct SlashCommand: Identifiable {
