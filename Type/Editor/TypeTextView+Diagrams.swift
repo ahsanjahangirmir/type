@@ -200,12 +200,19 @@ extension TypeTextView {
         onEditDiagram?(block)
     }
 
-    /// Replaces the code inside the fence at `block` (fences untouched), as one undo step.
-    /// False when the fence is no longer there.
+    /// Replaces the code inside the fence at `block` (fences untouched), as one undo step. With
+    /// `source` (the fence as it was), only while the page still holds that fence: at `block`, or
+    /// where an edit elsewhere moved it. False when it is gone.
     @discardableResult
-    func replaceDiagramCode(block: NSRange, with code: String) -> Bool {
+    func replaceDiagramCode(block: NSRange, source: String? = nil, with code: String) -> Bool {
         let ns = string as NSString
-        guard NSMaxRange(block) <= ns.length, let current = codeBlock(containing: block.location), current.location == block.location else { return false }
+        var start = block.location
+        if let source, !(NSMaxRange(block) <= ns.length && ns.substring(with: block) == source) {
+            guard let moved = nearestOccurrence(of: source, to: block.location) else { return false }
+            start = moved.location
+        }
+        guard start < ns.length, let current = codeBlock(containing: start), current.location == start else { return false }
+        if let source, ns.substring(with: current) != source { return false }
         let open = contentLineRange(at: current.location)
         let lastLine = contentLineRange(at: max(current.location, NSMaxRange(current) - 1))
         guard lastLine.location > open.location else { return false }
@@ -214,6 +221,21 @@ extension TypeTextView {
         let newBlock = NSRange(location: current.location, length: current.length - body.length + (text as NSString).length)
         replace(body, with: text, caret: nil, select: newBlock)
         return true
+    }
+
+    /// Where `text` occurs in the page closest to `location`, if anywhere.
+    private func nearestOccurrence(of text: String, to location: Int) -> NSRange? {
+        let ns = string as NSString
+        guard !text.isEmpty else { return nil }
+        var best: NSRange?
+        var from = 0
+        while from < ns.length {
+            let r = ns.range(of: text, options: .literal, range: NSRange(location: from, length: ns.length - from))
+            guard r.location != NSNotFound else { break }
+            if best == nil || abs(r.location - location) < abs(best!.location - location) { best = r }
+            from = r.location + 1
+        }
+        return best
     }
 
     /// Inserts a new diagram fence on its own lines at `location`, with the caret on the line below.

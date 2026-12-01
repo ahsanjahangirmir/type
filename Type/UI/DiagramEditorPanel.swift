@@ -17,7 +17,7 @@ struct DiagramEditorPanel: View {
         self.controller = controller
         self.state = state
         self.style = style
-        _code = State(initialValue: state.code)
+        _code = State(initialValue: state.draft ?? state.code)
     }
 
     private var palette: ThemePalette { settings.theme.palette }
@@ -38,7 +38,10 @@ struct DiagramEditorPanel: View {
         .glassEffect(palette.chromeGlass, in: .rect(cornerRadius: 24, style: .continuous))
         .shadow(color: .black.opacity(0.16), radius: 30, y: 12)
         .onAppear { preview.update(code: code, style: style, immediate: true) }
-        .onChange(of: code) { _, new in preview.update(code: new, style: style, immediate: false) }
+        .onChange(of: code) { _, new in
+            controller.diagramDraft = new
+            preview.update(code: new, style: style, immediate: false)
+        }
         .onChange(of: style) { _, new in preview.update(code: code, style: new, immediate: true) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(state.isNew ? "New Diagram" : "Edit Diagram")

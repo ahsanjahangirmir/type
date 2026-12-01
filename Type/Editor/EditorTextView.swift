@@ -169,7 +169,8 @@ struct EditorTextView: NSViewRepresentable {
         func saveViewState(of tv: TypeTextView) {
             guard let id = documentID, let clip = tv.enclosingScrollView?.contentView else { return }
             viewStates[id] = MainActor.assumeIsolated {
-                EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: tv.outlining.state, boards: tv.boardMemory)
+                EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: tv.outlining.state,
+                                boards: tv.boardMemory, diagramEditor: parent.controller.diagramEditorToPark)
             }
         }
 
@@ -183,6 +184,7 @@ struct EditorTextView: NSViewRepresentable {
             MainActor.assumeIsolated {
                 tv.restoreOutline(saved.outline)
                 tv.restoreBoards(saved.boards)
+                if let editor = saved.diagramEditor { parent.controller.reopenDiagramEditor(editor) }
                 // Back and Forward can bring the caret back to a spot folded away since.
                 tv.revealOutline(NSRange(location: loc, length: 0))
             }
@@ -199,6 +201,8 @@ struct EditorTextView: NSViewRepresentable {
         func switchDocument(to id: AnyHashable?, text: String, baseURL: URL?, in tv: TypeTextView) {
             guard let scroll = tv.enclosingScrollView else { return }
             saveViewState(of: tv)
+            // An open diagram editor stays with its page (saved above, nothing written): it reopens there.
+            MainActor.assumeIsolated { parent.controller.parkDiagramEditor() }
             documentID = id
             tv.breakUndoCoalescing()
             MainActor.assumeIsolated { parent.controller.cancelSlash() }

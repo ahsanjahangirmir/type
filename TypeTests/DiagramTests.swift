@@ -165,6 +165,72 @@ final class DiagramTests: XCTestCase {
         XCTAssertEqual(e.text, page, "one undo step")
     }
 
+    func testDoneFindsTheDiagramAfterAnEditAboveIt() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        e.controller.editDiagram(block: fence(e))
+        // An edit made elsewhere (the same page in another window) moves the fence down.
+        e.tv.replace(NSRange(location: 0, length: 0), with: "New first line\n\n", caret: nil)
+        XCTAssertTrue(e.controller.finishDiagram(code: "graph TD\n  x --> y"))
+        XCTAssertEqual(e.text, "New first line\n\n" + page.replacingOccurrences(of: "flowchart LR\n    a[Draft] --> b[Edit]", with: "graph TD\n  x --> y"))
+    }
+
+    func testDoneNeverOverwritesAnotherBlockAtTheDiagramsOldPlace() {
+        let e = LiveEditor(page)
+        defer { e.close() }
+        let block = fence(e)
+        e.controller.editDiagram(block: block)
+        // The page changes under the editor: the diagram goes, and a Swift block starts where it did.
+        e.tv.replace(block, with: "```swift\nlet x = 1\n```", caret: nil)
+        let before = e.text
+        XCTAssertFalse(e.controller.finishDiagram(code: "graph TD\n  x --> y"))
+        XCTAssertEqual(e.text, before)
+        XCTAssertNotNil(e.controller.diagramEditor, "the editor stays open, so the code isn't lost")
+        e.controller.cancelDiagram()
+    }
+
+    func testTheEditorStaysWithItsPageWhenTheWindowShowsAnother() {
+        let controller = EditorController()
+        let config = AppSettings.shared.editorConfig
+        let other = "# Other\n\nPlain text here.\n"
+        var texts = [1: page, 2: other]
+        func view(_ id: Int) -> some View {
+            EditorTextView(text: Binding(get: { texts[id]! }, set: { texts[id] = $0 }), config: config, controller: controller, documentID: id)
+                .frame(width: 800, height: 600)
+        }
+        let host = NSHostingView(rootView: AnyView(view(1)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        func show(_ id: Int) {
+            host.rootView = AnyView(view(id))
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        }
+        show(1)
+        guard let tv = controller.textView else { return XCTFail("no text view") }
+        let ns = tv.string as NSString
+        let start = ns.range(of: "```mermaid").location
+        controller.editDiagram(block: NSRange(location: start, length: ns.range(of: "```\n\nAfter").location + 3 - start))
+        XCTAssertNotNil(controller.diagramEditor)
+        controller.diagramDraft = "graph TD\n  x --> y"
+
+        // Another page: the editor goes, and neither page changes.
+        show(2)
+        XCTAssertNil(controller.diagramEditor)
+        XCTAssertEqual(tv.string, other)
+        XCTAssertEqual(texts[2], other)
+        XCTAssertEqual(texts[1], page)
+
+        // Back: it opens again with the code as typed, and Done changes only its own page.
+        show(1)
+        XCTAssertEqual(controller.diagramEditor?.draft, "graph TD\n  x --> y")
+        XCTAssertTrue(controller.finishDiagram(code: controller.diagramDraft ?? ""))
+        XCTAssertEqual(texts[1], page.replacingOccurrences(of: "flowchart LR\n    a[Draft] --> b[Edit]", with: "graph TD\n  x --> y"))
+        XCTAssertEqual(texts[2], other)
+    }
+
     func testEditingAnEmptyFenceKeepsTheFences() {
         let e = LiveEditor("```mermaid\n```\n")
         defer { e.close() }

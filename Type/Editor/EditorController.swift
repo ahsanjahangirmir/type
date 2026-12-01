@@ -36,6 +36,8 @@ struct EditorViewState {
     var outline = OutlineViewState()
     /// Each board's collapsed columns and folded cards, in page order.
     var boards: [BoardMemory] = []
+    /// The diagram editor left open on this page, with its code as typed.
+    var diagramEditor: DiagramEditorState?
 }
 
 @MainActor
@@ -55,6 +57,8 @@ final class EditorController: ObservableObject {
     @Published var zoomTrail: [OutlineItem] = []
     /// The diagram editor, while it is open (see EditorController+Diagrams).
     @Published var diagramEditor: DiagramEditorState?
+    /// The code in the open diagram editor as typed so far (kept with the page when the window leaves it).
+    var diagramDraft: String?
 
     /// The hairline scroll rail beside the page.
     let rail = EditorScrollRail()
