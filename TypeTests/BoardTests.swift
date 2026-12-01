@@ -255,17 +255,25 @@ final class BoardTests: XCTestCase {
         XCTAssertTrue(e.text.contains("* Doing\n* Done"))
         e.tv.undoManager!.undo()
         XCTAssertEqual(e.text, text)
-        e.spin()
+        e.spin(0.4)
+        // The field the move left focused (now another line's) writes nothing as the board redraws.
+        XCTAssertEqual(e.text, text)
+        XCTAssertTrue(e.tv.undoManager!.canRedo, "nothing wrote to the page after the undo")
         // The second card of a column goes to the top of the next one too, its details with it.
         c.moveCard(text: "Draft intro", line: 3, dx: 1, dy: 0)
         XCTAssertTrue(e.text.contains("* Doing\n    * Draft intro\n        + check the opening quote\n    * Chapter 2\n"), e.text)
         e.tv.undoManager!.undo()
         XCTAssertEqual(e.text, text)
-        e.spin()
+        e.spin(0.4)
+        XCTAssertEqual(e.text, text)
+        XCTAssertTrue(e.tv.undoManager!.canRedo, "nothing wrote to the page after the undo")
         c.tab(text: "Draft intro", line: 3, out: false)
         XCTAssertTrue(e.text.contains("\n        * Draft intro\n            + check"))
         e.tv.undoManager!.undo()
         XCTAssertEqual(e.text, text)
+        e.spin(0.4)
+        XCTAssertEqual(e.text, text)
+        XCTAssertTrue(e.tv.undoManager!.canRedo, "nothing wrote to the page after the undo")
     }
 
     func testDropThroughTheDragModel() {
