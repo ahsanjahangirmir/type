@@ -26,7 +26,7 @@ final class WindowNavigation: ObservableObject {
     private var pendingReveal: Target.Reveal?
     private var pendingTransition: (forward: Bool, overlay: NSView)?
     private var lastPageChange: TimeInterval = 0
-    /// Each open page's title when it was opened, to notice a rename when it's left.
+    /// The shown page's title when it was opened, to notice a rename when it's left.
     private var titleAtOpen: [ObjectIdentifier: (model: PageModel, title: String)] = [:]
     private var backlinksTask: Task<Void, Never>?
     private var subscriptions: Set<AnyCancellable> = []
@@ -67,6 +67,9 @@ final class WindowNavigation: ObservableObject {
             if !restoring, let entry = entry(for: old) { history.push(entry) }
             noticeRename(of: old)
         }
+        // Only the page shown now is kept here: holding every page left would keep each one, its
+        // text and its undo history, in memory until the window closes.
+        titleAtOpen = [:]
         if let new {
             RecentPages.shared.visited(new)
             let model = library.page(for: new)
@@ -279,19 +282,25 @@ final class WindowNavigation: ObservableObject {
         directory.rebuild()
         let url = library.openModel(for: prompt.pageURL)?.url ?? prompt.pageURL
         guard let page = directory.page(for: url) else { return }
+        let pages = directory.pages, order = directory.notebookOrder
         let found = PageLinks.links(to: page, titled: prompt.oldTitle, in: PageDirectory.read(directory.pendingDocuments()),
-                                    pages: directory.pages, notebookOrder: directory.notebookOrder)
-        for (doc, links) in found {
-            Self.rewrite(doc.page.url, edits: PageLinks.retargetEdits(links, to: prompt.newTitle, notebookName: page.notebookName), library: library)
+                                    pages: pages, notebookOrder: order)
+        for (doc, _) in found {
+            // The directory's copy of a page can be older than the page itself: the links are found
+            // again in the text the rewrite changes, so only links are ever touched.
+            Self.rewrite(doc.page.url, library: library) { text in
+                let links = PageLinks.links(to: page, titled: prompt.oldTitle, in: [LinkDocument(page: doc.page, text: text)],
+                                            pages: pages, notebookOrder: order).first?.1 ?? []
+                return PageLinks.retargetEdits(links, to: prompt.newTitle, notebookName: page.notebookName)
+            }
         }
         directory.rebuild()
         refreshBacklinks()
     }
 
-    /// Applies `edits` to a page: through an editor showing it (so ⌘Z undoes them there), else
-    /// through its page model, saved straight away.
-    static func rewrite(_ url: URL, edits: [PageLinks.Edit], library: LibraryStore) {
-        guard !edits.isEmpty else { return }
+    /// Applies the edits `edits` works out from a page's current text: through an editor showing
+    /// it (so ⌘Z undoes them there), else through its page model, saved straight away.
+    static func rewrite(_ url: URL, library: LibraryStore, edits: (String) -> [PageLinks.Edit]) {
         let url = url.standardizedFileURL
         let editors = all.allObjects.compactMap { nav -> TypeTextView? in
             guard nav.state?.page?.standardizedFileURL == url else { return nil }
@@ -299,12 +308,16 @@ final class WindowNavigation: ObservableObject {
         }
         let model = library.page(for: url)
         if let tv = editors.first, tv.string == model.text {
+            let changes = edits(tv.string)
+            guard !changes.isEmpty else { return }
             tv.undoManager?.beginUndoGrouping()
-            for e in edits.sorted(by: { $0.range.location > $1.range.location }) { _ = tv.replaceUndoably(e.range, with: e.replacement) }
+            for e in changes.sorted(by: { $0.range.location > $1.range.location }) { _ = tv.replaceUndoably(e.range, with: e.replacement) }
             tv.undoManager?.endUndoGrouping()
             tv.undoManager?.setActionName("Update Links")
         } else {
-            model.text = PageLinks.apply(edits, to: model.text)
+            let changes = edits(model.text)
+            guard !changes.isEmpty else { return }
+            model.text = PageLinks.apply(changes, to: model.text)
         }
         model.saveNow()
     }

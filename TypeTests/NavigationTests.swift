@@ -367,6 +367,39 @@ final class NavigationTests: XCTestCase {
         store.refresh()
     }
 
+    func testRenameFindsTheLinksAgainInTheTextItChanges() throws {
+        let store = LibraryStore.shared
+        let tag = UUID().uuidString.prefix(6)
+        let dir = store.rootURL.appendingPathComponent("NavStale-\(tag)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        dirs.append(dir)
+        let targetURL = dir.appendingPathComponent("Zq Target \(tag).md")
+        try Data("# Zq Target \(tag)\n".utf8).write(to: targetURL)
+        let linkingURL = dir.appendingPathComponent("Linking.md")
+        try Data("# Linking\n\nSee [[Zq Target \(tag)]].\n".utf8).write(to: linkingURL)
+        store.refresh()
+        PageDirectory.shared.rebuild()
+
+        let state = LibraryWindowState()
+        let controller = EditorController()
+        state.editor = controller
+        state.rename(targetURL, to: "Zq Moved \(tag)", isNotebook: false)
+        spin(until: { controller.navigation.renamePrompt != nil }, timeout: 3)
+        let prompt = try XCTUnwrap(controller.navigation.renamePrompt)
+
+        // The page changes after the directory read it, keeping its date (as a save of Type's own
+        // can): the link is no longer where the directory saw it, and the text is now longer.
+        let date = try FileManager.default.attributesOfItem(atPath: linkingURL.path)[.modificationDate] as! Date
+        let changed = "# Linking\n\nA new paragraph went in above, long enough to move the link well past where it was.\n\nSee [[Zq Target \(tag)]].\n"
+        try Data(changed.utf8).write(to: linkingURL)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: linkingURL.path)
+
+        state.navigation.applyRename(prompt)
+        XCTAssertEqual(try String(contentsOf: linkingURL, encoding: .utf8), changed.replacingOccurrences(of: "[[Zq Target \(tag)]]", with: "[[Zq Moved \(tag)]]"),
+                       "only the link changed, wherever it is now")
+        store.refresh()
+    }
+
     func testRewriteGoesThroughAnOpenEditorSoItCanBeUndone() {
         let md = "Go to [[Old]] now.\n"
         let e = LiveEditor(md)

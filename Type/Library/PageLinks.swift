@@ -183,10 +183,12 @@ enum PageLinks {
         }
     }
 
-    /// Applies `edits` (which never overlap) to `text`.
+    /// Applies `edits` (which never overlap) to `text`. An edit that no longer fits the text is skipped.
     static func apply(_ edits: [Edit], to text: String) -> String {
         let out = NSMutableString(string: text)
-        for e in edits.sorted(by: { $0.range.location > $1.range.location }) { out.replaceCharacters(in: e.range, with: e.replacement) }
+        for e in edits.sorted(by: { $0.range.location > $1.range.location }) where NSMaxRange(e.range) <= out.length {
+            out.replaceCharacters(in: e.range, with: e.replacement)
+        }
         return out as String
     }
 }
