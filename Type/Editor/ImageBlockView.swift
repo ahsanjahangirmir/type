@@ -142,11 +142,13 @@ final class ImageBlockView: NSView {
         updateChrome()
     }
 
-    private func updateChrome() {
+    /// Redraws the outline and selection ring (after a hover, selection, appearance or theme change).
+    func updateChrome() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            imageLayer.borderColor = NSColor.separatorColor.cgColor
+            let palette = AppSettings.shared.theme.palette
+            imageLayer.borderColor = palette.rule.cgColor
             imageLayer.backgroundColor = imageLayer.contents == nil ? NSColor.secondaryLabelColor.withAlphaComponent(0.08).cgColor : nil
-            ringLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+            ringLayer.borderColor = palette.accent.dynamicAlpha(0.85).cgColor
         }
         fade(ringLayer, visible: isSelected)
         let showHandles = (hovering || isSelected) && drag == .none || drag != .none

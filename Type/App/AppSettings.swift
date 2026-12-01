@@ -52,56 +52,13 @@ enum AppearanceChoice: String, CaseIterable, Identifiable {
     }
 }
 
-enum PaperTheme: String, CaseIterable, Identifiable {
-    case plain, paper, sepia, slate
-    var id: String { rawValue }
-    var label: String { rawValue.capitalized }
-
-    var nsColor: NSColor {
-        func dynamic(_ light: NSColor, _ dark: NSColor) -> NSColor {
-            NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light }
-        }
-        switch self {
-        case .plain:
-            return .textBackgroundColor
-        case .paper:
-            return dynamic(NSColor(srgbRed: 0.985, green: 0.978, blue: 0.962, alpha: 1),
-                           NSColor(srgbRed: 0.105, green: 0.105, blue: 0.11, alpha: 1))
-        case .sepia:
-            return dynamic(NSColor(srgbRed: 0.968, green: 0.937, blue: 0.874, alpha: 1),
-                           NSColor(srgbRed: 0.16, green: 0.135, blue: 0.11, alpha: 1))
-        case .slate:
-            return dynamic(NSColor(srgbRed: 0.93, green: 0.945, blue: 0.96, alpha: 1),
-                           NSColor(srgbRed: 0.09, green: 0.11, blue: 0.14, alpha: 1))
-        }
-    }
-    var color: Color { Color(nsColor: nsColor) }
-
-    /// The hue sidebar fills are tinted with (selection, hover, edit outlines):
-    /// neutral for Plain and Paper, warm for Sepia, cool for Slate.
-    var tint: Color {
-        func dynamic(_ light: NSColor, _ dark: NSColor) -> Color {
-            Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light })
-        }
-        switch self {
-        case .plain, .paper:
-            return dynamic(.black, .white)
-        case .sepia:
-            return dynamic(NSColor(srgbRed: 0.42, green: 0.27, blue: 0.10, alpha: 1),
-                           NSColor(srgbRed: 1.0, green: 0.86, blue: 0.66, alpha: 1))
-        case .slate:
-            return dynamic(NSColor(srgbRed: 0.16, green: 0.27, blue: 0.45, alpha: 1),
-                           NSColor(srgbRed: 0.74, green: 0.84, blue: 1.0, alpha: 1))
-        }
-    }
-}
-
 enum CaretColor: String, CaseIterable, Identifiable {
-    case accent, blue, purple, pink, orange, green, graphite
+    case theme, accent, blue, purple, pink, orange, green, graphite
     var id: String { rawValue }
     var label: String { rawValue.capitalized }
-    var nsColor: NSColor {
+    func nsColor(theme: PaperTheme) -> NSColor {
         switch self {
+        case .theme: theme.palette.caret
         case .accent: .controlAccentColor
         case .blue: .systemBlue
         case .purple: .systemPurple
@@ -115,13 +72,14 @@ enum CaretColor: String, CaseIterable, Identifiable {
 
 /// Background color of selected text.
 enum SelectionColor: String, CaseIterable, Identifiable {
-    case system, accent, blue, purple, pink, orange, yellow, green, graphite, custom
+    case theme, system, accent, blue, purple, pink, orange, yellow, green, graphite, custom
     var id: String { rawValue }
     var label: String { self == .system ? "System Highlight" : rawValue.capitalized }
 
     /// Swatch for pickers (the solid hue, before transparency).
-    var swatch: NSColor {
+    func swatch(theme: PaperTheme) -> NSColor {
         switch self {
+        case .theme: theme.palette.selection
         case .system: .selectedTextBackgroundColor
         case .accent: .controlAccentColor
         case .blue: .systemBlue
@@ -137,11 +95,12 @@ enum SelectionColor: String, CaseIterable, Identifiable {
 
     /// The selection background. Tints are translucent so the text stays readable;
     /// a custom color is used exactly as picked (including its opacity).
-    func nsColor(custom hex: String) -> NSColor {
+    func nsColor(custom hex: String, theme: PaperTheme) -> NSColor {
         switch self {
+        case .theme: theme.palette.selection
         case .system: .selectedTextBackgroundColor
         case .custom: NSColor(hex: hex) ?? .selectedTextBackgroundColor
-        default: swatch.dynamicAlpha(0.32)
+        default: swatch(theme: theme).dynamicAlpha(0.32)
         }
     }
 }
@@ -233,6 +192,7 @@ struct EditorConfig: Equatable {
     var typingSounds: Bool
     var commentTint: CommentTint
     var smoothTyping: Bool
+    var theme: PaperTheme = .paper
 }
 
 // MARK: - Settings store
@@ -244,7 +204,10 @@ final class AppSettings: ObservableObject {
 
     // Appearance
     @Published var appearance: AppearanceChoice = .system { didSet { save(appearance.rawValue, "appearance") } }
-    @Published var theme: PaperTheme = .paper { didSet { save(theme.rawValue, "theme") } }
+    @Published var theme: PaperTheme = .paper {
+        willSet { if newValue != theme { MainActor.assumeIsolated { ThemeTransition.crossfade() } } }
+        didSet { save(theme.rawValue, "theme") }
+    }
     @Published var autoHideChrome = true { didSet { save(autoHideChrome, "autoHideChrome") } }
 
     // Typography
@@ -388,7 +351,8 @@ final class AppSettings: ObservableObject {
             continueLists: continueLists,
             typingSounds: typingSounds,
             commentTint: commentTint,
-            smoothTyping: smoothTyping
+            smoothTyping: smoothTyping,
+            theme: theme
         )
     }
 

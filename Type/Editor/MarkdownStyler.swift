@@ -192,10 +192,12 @@ final class MarkdownStyler {
 
     // MARK: Colors
 
-    var textColor: NSColor { .labelColor }
-    var syntaxColor: NSColor { .tertiaryLabelColor }
-    var accentColor: NSColor { .controlAccentColor }
-    var codeBackground: NSColor { NSColor.labelColor.dynamicAlpha(0.06) }
+    var palette: ThemePalette { config.theme.palette }
+    var textColor: NSColor { palette.ink }
+    var syntaxColor: NSColor { palette.syntax }
+    var mutedColor: NSColor { palette.muted }
+    var accentColor: NSColor { palette.accent }
+    var codeBackground: NSColor { palette.code }
     var commentColor: NSColor { config.commentTint.nsColor }
 
     // MARK: Paragraph style
@@ -303,7 +305,7 @@ final class MarkdownStyler {
         for comment in blocks.comments where NSIntersectionRange(comment, range).length > 0 {
             let r = NSIntersectionRange(comment, range)
             storage.addAttributes([
-                .foregroundColor: commentColor.dynamicBlend(0.25, with: .labelColor),
+                .foregroundColor: commentColor.dynamicBlend(0.25, with: textColor),
                 .backgroundColor: commentColor.dynamicAlpha(0.12),
                 .typeComment: true,
             ], range: r)
@@ -391,7 +393,7 @@ final class MarkdownStyler {
         // Block quotes
         if let m = MDPattern.quote.firstMatch(in: text, range: textRange) {
             let markerRange = NSRange(location: line.location, length: m.range.length)
-            s.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: line)
+            s.addAttribute(.foregroundColor, value: mutedColor, range: line)
             addTraits(s, line, italic: true)
             marker(s, markerRange, prefix: true)
             s.addAttribute(.typeQuoteBar, value: true, range: enclosing)
@@ -413,7 +415,7 @@ final class MarkdownStyler {
                 let done = (text as NSString).substring(with: m.range(at: 3)).lowercased().contains("x")
                 if done {
                     let rest = NSRange(location: NSMaxRange(markerRange), length: NSMaxRange(line) - NSMaxRange(markerRange))
-                    s.addAttributes([.foregroundColor: NSColor.secondaryLabelColor, .strikethroughStyle: NSUnderlineStyle.single.rawValue], range: rest)
+                    s.addAttributes([.foregroundColor: mutedColor, .strikethroughStyle: NSUnderlineStyle.single.rawValue], range: rest)
                 }
                 // "- [ ] " → checkbox glyph: hide the bullet and brackets, draw the box over the middle char.
                 let indentLen = m.range(at: 1).length
@@ -728,13 +730,13 @@ final class MarkdownStyler {
         }
         for m in MDPattern.strike.matches(in: str, range: all) where outsideCode(at(m.range)) {
             let r = at(m.range)
-            s.addAttributes([.strikethroughStyle: NSUnderlineStyle.single.rawValue, .foregroundColor: NSColor.secondaryLabelColor], range: r)
+            s.addAttributes([.strikethroughStyle: NSUnderlineStyle.single.rawValue, .foregroundColor: mutedColor], range: r)
             marker(s, NSRange(location: r.location, length: 2))
             marker(s, NSRange(location: NSMaxRange(r) - 2, length: 2))
         }
         for m in MDPattern.highlight.matches(in: str, range: all) where outsideCode(at(m.range)) {
             let r = at(m.range)
-            s.addAttribute(.backgroundColor, value: NSColor.systemYellow.dynamicAlpha(0.35), range: r)
+            s.addAttribute(.backgroundColor, value: palette.highlight, range: r)
             marker(s, NSRange(location: r.location, length: 2))
             marker(s, NSRange(location: NSMaxRange(r) - 2, length: 2))
         }
@@ -750,7 +752,7 @@ final class MarkdownStyler {
             let isImage = m.range(at: 1).length > 0
             let label = at(m.range(at: 2))
             dim(s, whole)
-            s.addAttribute(.foregroundColor, value: isImage ? NSColor.secondaryLabelColor : accentColor, range: label)
+            s.addAttribute(.foregroundColor, value: isImage ? mutedColor : accentColor, range: label)
             if !isImage {
                 s.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: label)
                 s.addAttribute(.underlineColor, value: accentColor.dynamicAlpha(0.35), range: label)

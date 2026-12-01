@@ -122,6 +122,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         return textStorage?.attribute(.typeCodeBlock, at: len - 1, effectiveRange: nil) == nil
     }
 
+    /// The current theme's colors.
+    var palette: ThemePalette { (config?.theme ?? .paper).palette }
+
     var smoothTyping: Bool {
         config?.smoothTyping == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
@@ -132,10 +135,11 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         guard let config else { return }
         // The system caret stays invisible; `caretOverlay` draws ours.
         insertionPointColor = .clear
-        caretOverlay.color = config.caretColor.nsColor
-        selectedTextAttributes = [.backgroundColor: config.selectionColor.nsColor(custom: config.selectionCustomHex)]
+        caretOverlay.color = config.caretColor.nsColor(theme: config.theme)
+        selectedTextAttributes = [.backgroundColor: config.selectionColor.nsColor(custom: config.selectionCustomHex, theme: config.theme)]
         baseWritingDirection = config.direction.nsDirection
         refreshFocusDimming(force: true)
+        imageViews.forEach { $0.updateChrome() }
         needsDisplay = true
         scheduleCaretUpdate(animated: false)
     }
@@ -1337,7 +1341,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     private func drawCheckbox(in r: NSRect, checked: Bool) {
         let box = NSBezierPath(roundedRect: r.insetBy(dx: 0.75, dy: 0.75), xRadius: r.width * 0.26, yRadius: r.width * 0.26)
         if checked {
-            NSColor.controlAccentColor.setFill()
+            palette.accent.setFill()
             box.fill()
             let mark = NSBezierPath()
             mark.move(to: NSPoint(x: r.minX + r.width * 0.27, y: r.minY + r.height * 0.52))
@@ -1346,11 +1350,11 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             mark.lineWidth = max(1.5, r.width * 0.12)
             mark.lineCapStyle = .round
             mark.lineJoinStyle = .round
-            NSColor.white.setStroke()
+            palette.onAccent.setStroke()
             mark.stroke()
         } else {
             box.lineWidth = 1.5
-            NSColor.secondaryLabelColor.setStroke()
+            palette.muted.setStroke()
             box.stroke()
         }
     }
@@ -1369,7 +1373,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let visible = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
 
         // Quote bars
-        NSColor.controlAccentColor.withAlphaComponent(0.55).setFill()
+        palette.accent.dynamicAlpha(0.55).setFill()
         for (range, _) in attributeRuns(.typeQuoteBar, in: visible, whole: true) {
             let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             var union = NSRect.null
@@ -1386,7 +1390,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
             let y = frag.midY + textContainerOrigin.y
             let selected = selection.length > 0 && NSIntersectionRange(selection, range).length > 0
-            (selected ? NSColor.controlAccentColor : NSColor.separatorColor).setFill()
+            (selected ? palette.accent : palette.rule).setFill()
             NSRect(x: textContainerOrigin.x, y: y.rounded() - (selected ? 0.5 : 0), width: columnWidth, height: selected ? 2 : 1).fill()
         }
 
@@ -1861,13 +1865,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             if t >= 1 {
                 lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: r)
                 if let config, config.focusMode, let focused = focusedParagraph, NSIntersectionRange(focused, r).length == 0 {
-                    lm.addTemporaryAttribute(.foregroundColor, value: NSColor.labelColor.dynamicAlpha(max(0.05, config.focusOpacity)), forCharacterRange: r)
+                    lm.addTemporaryAttribute(.foregroundColor, value: config.theme.palette.ink.dynamicAlpha(max(0.05, config.focusOpacity)), forCharacterRange: r)
                 }
                 continue
             }
             let eased = CGFloat(1 - pow(1 - t, 2.4))
             s.enumerateAttribute(.foregroundColor, in: r) { value, run, _ in
-                let base = (value as? NSColor) ?? .labelColor
+                let base = (value as? NSColor) ?? palette.ink
                 lm.addTemporaryAttribute(.foregroundColor, value: base.dynamicAlphaScaled(0.1 + 0.9 * eased), forCharacterRange: run)
             }
             remaining.append(fade)
@@ -1957,7 +1961,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         guard force || current != focusedParagraph else { return }
         focusedParagraph = current
         lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: full)
-        let dim = NSColor.labelColor.dynamicAlpha(max(0.05, config.focusOpacity))
+        let dim = config.theme.palette.ink.dynamicAlpha(max(0.05, config.focusOpacity))
         if current.location > 0 {
             lm.addTemporaryAttribute(.foregroundColor, value: dim, forCharacterRange: NSRange(location: 0, length: current.location))
         }

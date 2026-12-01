@@ -82,6 +82,12 @@ struct LibrarySidebar: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+        .background {
+            // A faint wash of the theme inside the sidebar's glass, so the window reads as one surface.
+            if let chrome = settings.theme.palette.chrome {
+                Color(nsColor: chrome).opacity(0.5).ignoresSafeArea()
+            }
+        }
         .onChange(of: urls) { _, new in order = new }
         .onChange(of: state.notebook) { order = [] }
         .onChange(of: settings.pageSort) { order = [] }
