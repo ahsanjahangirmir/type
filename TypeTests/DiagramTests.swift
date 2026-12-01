@@ -279,6 +279,32 @@ final class DiagramTests: XCTestCase {
         XCTAssertEqual(e.text, "```mermaid\ngraph TD\n  a --> b\n```\n")
     }
 
+    func testANewDiagramAtTheEndOfThePageLeavesTheCaretUnderIt() {
+        for md in ["Hey there \n", "Hey there ", ""] {
+            let e = LiveEditor(md)
+            defer { e.close() }
+            e.controller.newDiagram(at: (e.text as NSString).length)
+            XCTAssertTrue(e.controller.finishDiagram(code: DiagramSamples.flowchart))
+            e.spin(0.5)
+            let length = (e.text as NSString).length
+            XCTAssertTrue(e.text.hasSuffix("```\n"), md.debugDescription)
+            XCTAssertEqual(e.tv.selectedRange(), NSRange(location: length, length: 0), "\(md.debugDescription): on the empty line under the diagram")
+            // Clicking there, or moving to the end of the page, keeps it there too.
+            e.tv.setSelectedRange(NSRange(location: 0, length: 0))
+            e.tv.moveToEndOfDocument(nil)
+            XCTAssertEqual(e.tv.selectedRange().location, length)
+            e.type("Next")
+            XCTAssertTrue(e.text.hasSuffix("```\nNext"), e.text)
+            e.spin(0.3)
+            // The line it's on is drawn below the diagram.
+            let lm = e.tv.layoutManager!
+            let line = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: length), effectiveRange: nil)
+                .offsetBy(dx: 0, dy: e.tv.textContainerOrigin.y)
+            let diagram = try! XCTUnwrap(e.tv.diagramViews.first)
+            XCTAssertGreaterThanOrEqual(line.minY, diagram.frame.maxY - 1, md.debugDescription)
+        }
+    }
+
     func testSlashCommandInsertsTheFenceOnItsOwnLines() {
         let e = LiveEditor("Intro\n\nAfter\n")
         defer { e.close() }

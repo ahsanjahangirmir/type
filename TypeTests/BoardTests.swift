@@ -419,7 +419,7 @@ final class BoardTests: XCTestCase {
         let e = LiveEditor("Plan\n/")
         defer { e.close() }
         e.controller.insertBoard(NSRange(location: 5, length: 1))
-        XCTAssertEqual(e.text, "Plan\n" + Board.template)
+        XCTAssertEqual(e.text, "Plan\n" + Board.template + "\n", "with an empty line under it to write on")
         e.spin(0.4)
         let c = e.tv.boardViews.first!.controller
         XCTAssertEqual(c.editingID.flatMap(c.line(ofID:)), Board.templateFirstCard)
@@ -442,5 +442,20 @@ final class BoardTests: XCTestCase {
         XCTAssertTrue(list.contains("<li>To do"))
         XCTAssertFalse(DocumentAnalysis.plainText(text).contains("<!--"))
         XCTAssertTrue(Exporter.htmlDocument(markdown: text, title: "t", fontChoice: .sans, customFamily: "").contains(".board-card"))
+    }
+
+    func testABoardAtTheEndOfThePageLeavesALineUnderIt() {
+        let e = LiveEditor("Plans\n")
+        defer { e.close() }
+        let end = (e.text as NSString).length
+        e.controller.insertBoard(NSRange(location: end, length: 0))
+        e.spin(0.4)
+        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\n")
+        e.window.makeFirstResponder(e.tv)
+        e.tv.setSelectedRange(NSRange(location: 0, length: 0))
+        e.tv.moveToEndOfDocument(nil)
+        XCTAssertEqual(e.tv.selectedRange().location, (e.text as NSString).length)
+        e.type("After")
+        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\nAfter")
     }
 }
