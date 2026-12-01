@@ -90,11 +90,16 @@ final class DrawnTextFinderClient: NSObject, NSTextFinderClient {
         get { [NSValue(range: firstSelectedRange)] }
         set {
             guard let r = newValue.first?.rangeValue, let tv = textView else { return }
+            // A match in a fold or outside the zoomed section shows first.
+            tv.revealOutline(sourceRange(for: r))
             tv.setSelectedRange(sourceRange(for: r))
         }
     }
 
-    func scrollRangeToVisible(_ range: NSRange) { textView?.scrollRangeToVisible(sourceRange(for: range)) }
+    func scrollRangeToVisible(_ range: NSRange) {
+        textView?.revealOutline(sourceRange(for: range))
+        textView?.scrollRangeToVisible(sourceRange(for: range))
+    }
 
     var visibleCharacterRanges: [NSValue] {
         guard let tv = textView, let lm = tv.layoutManager, let tc = tv.textContainer else { return [] }

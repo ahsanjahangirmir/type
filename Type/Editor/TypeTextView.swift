@@ -98,6 +98,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     weak var pageLinks: PageLinkHandling?
     /// Restyles the whole page (after pages were added or renamed, so links find them).
     var restyleAll: (() -> Void)?
+    /// Folds, the zoom and their chevron (see TypeTextView+Outline).
+    let outlining = Outlining()
 
     override var typingAttributes: [NSAttributedString.Key: Any] {
         get {
@@ -173,6 +175,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         }
         layoutManager?.delegate = self
         installCaretOverlay()
+        installFoldGutter()
         // Inline predictions show grey suggested text inside the word being
         // typed, which fights the live Markdown styling (headings, emphasis).
         inlinePredictionType = .no
@@ -288,6 +291,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         for (range, _) in attributeRuns(.typeTaskBox, in: visibleCharacterRange()) where !isCollapsed(range.location) {
             addCursorRect(checkboxRect(forCharacterAt: range.location).insetBy(dx: -4, dy: -4), cursor: .pointingHand)
         }
+        addFoldCursorRects()
     }
 
     // MARK: Keyboard
@@ -312,6 +316,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     override func doCommand(by selector: Selector) {
         if events?.textView(self, handleSlashCommand: selector) == true { return }
         if pageLinks?.handlePageLinkKey(selector) == true { return }
+        if selector == #selector(cancelOperation(_:)), stepOutOfZoom() { return }
         if selector == #selector(insertNewline(_:)), newlineAfterSelectedAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), newlineBeforeAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), insertTableRowOnNewline() { return }
@@ -878,6 +883,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             toggleTask(at: box)
             return
         }
+        if foldCapsuleClick(at: point) { return }
         super.mouseDown(with: event)
     }
 
@@ -1472,6 +1478,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             guard r.intersects(rect) else { continue }
             drawCheckbox(in: r, checked: checked)
         }
+
+        // Folded lines' capsules and rings
+        drawFoldDecorations(in: visible)
     }
 
     // MARK: Images

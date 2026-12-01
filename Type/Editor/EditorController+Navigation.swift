@@ -9,6 +9,8 @@ extension EditorController {
         let clip = scroll.contentView
         let length = (tv.string as NSString).length
         let location = min(selection.location, length)
+        // A fold or a zoom may hide the spot since it was left: show it again first.
+        tv.revealOutline(NSRange(location: location, length: min(selection.length, length - location)))
         tv.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
         tv.window?.makeFirstResponder(tv)
         let y = max(-scroll.contentInsets.top, min(scrollY, tv.frame.height - clip.bounds.height))

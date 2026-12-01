@@ -120,6 +120,7 @@ struct EditorPane: View {
                     .padding(.trailing, railInset)
             }
             .overlay(alignment: .trailing) { headingRail }
+            .overlay(alignment: .topLeading) { zoomBreadcrumbs }
             .overlay(alignment: .topLeading) { formatBarOverlay }
             .overlay(alignment: .topLeading) { slashOverlay }
             .overlay(alignment: .topLeading) {
@@ -153,6 +154,8 @@ struct EditorPane: View {
                 controller.reveal(location: mark.location, length: (mark.title as NSString).length + mark.level + 1)
             } onScrub: { mark in
                 controller.rail.scroll(to: mark.y - controller.rail.metrics.visible * 0.3, animated: false)
+            } onZoom: { mark in
+                controller.zoom(into: mark.location)
             }
             .padding(.trailing, 14)
             .padding(.top, 52)
@@ -160,6 +163,19 @@ struct EditorPane: View {
             .opacity(chromeShown ? 1 : 0)
             .allowsHitTesting(chromeShown)
             .transition(.opacity)
+        }
+    }
+
+    /// While zoomed: the way back out, over the text column just under the toolbar.
+    @ViewBuilder
+    private var zoomBreadcrumbs: some View {
+        if !controller.zoomTrail.isEmpty, editorSize.width > 0 {
+            let layout = TypeTextView.columnLayout(width: editorSize.width, textWidth: settings.textWidth.points)
+            ZoomBreadcrumbs(controller: controller, maxWidth: layout.column + 16)
+                // The page icon lines up with the text's left edge.
+                .padding(.leading, layout.side - 13)
+                .padding(.top, chromeShown ? 60 : 14)
+                .transition(Motion.transition(.offset(y: -10).combined(with: .opacity)))
         }
     }
 
@@ -221,6 +237,7 @@ struct EditorPane: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { controller.showFormatBar() }
             }
             controller.navigation.applyDebugPreview()
+            controller.applyOutlineDebugPreview()
         }
         #endif
     }

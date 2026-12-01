@@ -1,0 +1,349 @@
+import AppKit
+
+/// What folding looks like: a chevron in the left margin beside a hovered heading or list item that
+/// folds, a soft "⋯ 12 lines" capsule at the end of a folded line (click it to unfold), and a ring
+/// around a folded list item's bullet.
+extension TypeTextView {
+    /// Adds the chevron and starts following the pointer. Safe to call more than once.
+    func installFoldGutter() {
+        let o = outlining
+        startOutlineTracking()
+        if o.chevron.superview !== self {
+            addSubview(o.chevron, positioned: .above, relativeTo: nil)
+            o.chevron.onClick = { [weak self] in
+                guard let self, let anchor = self.outlining.hoverAnchor else { return }
+                self.window?.makeFirstResponder(self)
+                self.toggleFold(anchor)
+                self.outlining.chevron.setFolded(self.isFolded(anchor), animated: true)
+            }
+        }
+        if o.hoverTracking == nil {
+            let owner = FoldHoverOwner(textView: self)
+            let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                      owner: owner, userInfo: nil)
+            addTrackingArea(area)
+            o.hoverOwner = owner
+            o.hoverTracking = area
+        }
+    }
+
+    // MARK: Chevron
+
+    /// Shows the chevron for the heading or list item under `point` (view coordinates), or hides it.
+    func updateFoldHover(at point: NSPoint?) {
+        let o = outlining
+        guard let point, let lm = layoutManager, let tc = textContainer, !hasMarkedText(), o.motion == nil else { return setFoldHover(nil) }
+        let origin = textContainerOrigin
+        // The line's band runs from the chevron in the margin to the column's right edge.
+        guard point.x >= origin.x - 34, point.x <= origin.x + columnWidth + 8 else { return setFoldHover(nil) }
+        let inContainer = NSPoint(x: max(0, min(point.x - origin.x, columnWidth - 1)), y: point.y - origin.y)
+        let glyph = lm.glyphIndex(for: inContainer, in: tc)
+        guard glyph < lm.numberOfGlyphs else { return setFoldHover(nil) }
+        let frag = lm.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        guard inContainer.y >= frag.minY - 1, inContainer.y <= frag.maxY + 1 else { return setFoldHover(nil) }
+        let char = lm.characterIndexForGlyph(at: glyph)
+        guard !isCollapsed(char), let anchor = foldAnchor(onLineAt: char) else { return setFoldHover(nil) }
+        setFoldHover(anchor)
+    }
+
+    func setFoldHover(_ anchor: Int?) {
+        let o = outlining
+        let chevron = o.chevron
+        guard let anchor, let mid = lineMidY(anchor) else {
+            o.hoverAnchor = nil
+            chevron.show(false)
+            return
+        }
+        let size = FoldChevronView.size
+        let frame = NSRect(x: textContainerOrigin.x - 24 - size / 2 + 4, y: (mid - size / 2).rounded(), width: size, height: size)
+        let moved = o.hoverAnchor != anchor
+        o.hoverAnchor = anchor
+        chevron.color = palette.muted
+        chevron.hoverColor = palette.ink
+        if moved {
+            chevron.frame = frame
+            chevron.setFolded(isFolded(anchor), animated: false)
+        }
+        chevron.show(true)
+    }
+
+    /// Hides the chevron when its line folded away or no longer folds.
+    func hideFoldChevronIfStale() {
+        guard let anchor = outlining.hoverAnchor else { return }
+        if isCollapsed(anchor) || foldAnchor(onLineAt: anchor) != anchor { setFoldHover(nil) } else { setFoldHover(anchor) }
+    }
+
+    /// The middle of the text on the line starting at `location`, in view coordinates (between baseline and cap height).
+    func lineMidY(_ location: Int) -> CGFloat? {
+        guard let lm = layoutManager, let s = textStorage, location < s.length else { return nil }
+        let ns = s.string as NSString
+        let line = ns.lineRange(for: NSRange(location: location, length: 0))
+        // The first drawn character sets the size (a heading's `#` is hidden).
+        var i = line.location
+        while i < NSMaxRange(line) - 1, isHidden(i) || ns.character(at: i) == 32 || ns.character(at: i) == 9 { i += 1 }
+        let g = lm.glyphIndexForCharacter(at: i)
+        let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+        let baseline = frag.minY + lm.location(forGlyphAt: g).y
+        let font = (s.attribute(.font, at: i, effectiveRange: nil) as? NSFont) ?? .systemFont(ofSize: config?.fontSize ?? 16)
+        return baseline - font.capHeight / 2 + textContainerOrigin.y
+    }
+
+    // MARK: Folded cue
+
+    static let foldCapsuleFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+
+    /// "⋯ 12 lines": how much a fold hides, counting lines with something on them.
+    func foldCapsuleLabel(for hidden: NSRange) -> String {
+        let text = (string as NSString).substring(with: hidden)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.count
+        return "⋯  " + DocumentStats.count(max(lines, 1), "line")
+    }
+
+    /// Where the capsule for the fold at `anchor` sits, in view coordinates.
+    func foldCapsuleRect(_ anchor: Int) -> NSRect? {
+        guard let hidden = outlining.hidden[anchor], let lm = layoutManager, let mid = lineMidY(anchor) else { return nil }
+        let ns = string as NSString
+        let line = ns.lineRange(for: NSRange(location: anchor, length: 0))
+        var end = NSMaxRange(line)
+        if end > line.location, ns.character(at: end - 1) == 10 { end -= 1 }
+        let glyphs = lm.glyphRange(forCharacterRange: NSRange(location: line.location, length: max(1, end - line.location)), actualCharacterRange: nil)
+        let used = lm.lineFragmentUsedRect(forGlyphAt: max(glyphs.location, NSMaxRange(glyphs) - 1), effectiveRange: nil)
+        let label = foldCapsuleLabel(for: hidden) as NSString
+        let textWidth = label.size(withAttributes: [.font: Self.foldCapsuleFont]).width
+        let width = (textWidth + 16).rounded(), height: CGFloat = 18
+        let x = min(used.maxX + textContainerOrigin.x + 10, textContainerOrigin.x + columnWidth - width)
+        return NSRect(x: x.rounded(), y: (mid - height / 2).rounded(), width: width, height: height)
+    }
+
+    /// The capsules after folded lines and the rings around folded bullets, drawn under the text.
+    func drawFoldDecorations(in visible: NSRange) {
+        let o = outlining
+        guard !o.hidden.isEmpty, let s = textStorage else { return }
+        let ns = s.string as NSString
+        let probe = NSRange(location: max(0, visible.location - 1), length: visible.length + 2)
+        for (anchor, hidden) in o.hidden where NSLocationInRange(anchor, probe) || NSIntersectionRange(ns.lineRange(for: NSRange(location: anchor, length: 0)), visible).length > 0 {
+            guard !isCollapsed(anchor), let rect = foldCapsuleRect(anchor) else { continue }
+            let pill = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
+            palette.muted.dynamicAlpha(0.13).setFill()
+            pill.fill()
+            let label = foldCapsuleLabel(for: hidden) as NSString
+            let attrs: [NSAttributedString.Key: Any] = [.font: Self.foldCapsuleFont, .foregroundColor: palette.muted]
+            let size = label.size(withAttributes: attrs)
+            label.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2), withAttributes: attrs)
+            drawFoldedBulletRing(anchor)
+        }
+    }
+
+    /// A subtle ring around a folded list item's bullet, number or checkbox.
+    private func drawFoldedBulletRing(_ anchor: Int) {
+        guard let lm = layoutManager, let s = textStorage, let config else { return }
+        let ns = s.string as NSString
+        let line = ns.lineRange(for: NSRange(location: anchor, length: 0))
+        guard let m = MDPattern.list.firstMatch(in: ns.substring(with: line), range: NSRange(location: 0, length: line.length)) else { return }
+        var marker = NSRange(location: line.location + m.range(at: 2).location, length: m.range(at: 2).length)
+        var box = false
+        if m.range(at: 3).location != NSNotFound {
+            // A checklist item: its box is drawn over the middle of the hidden "[ ]".
+            let task = NSRange(location: line.location + m.range(at: 3).location, length: m.range(at: 3).length)
+            var found: Int?
+            s.enumerateAttribute(.typeTaskBox, in: task) { v, r, stop in if v != nil { found = r.location; stop.pointee = true } }
+            guard let found else { return }
+            marker = NSRange(location: found, length: 1)
+            box = true
+        }
+        guard let mid = lineMidY(anchor) else { return }
+        let glyphs = lm.glyphRange(forCharacterRange: marker, actualCharacterRange: nil)
+        let first = lm.location(forGlyphAt: glyphs.location)
+        let frag = lm.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        let font = (s.attribute(.font, at: marker.location, effectiveRange: nil) as? NSFont) ?? .systemFont(ofSize: config.fontSize)
+        let x0 = frag.minX + first.x + textContainerOrigin.x
+        let ring: NSBezierPath
+        if box {
+            let size = (config.fontSize * 0.95).rounded() + 7
+            let r = NSRect(x: x0 - 3.5, y: mid - size / 2, width: size, height: size)
+            ring = NSBezierPath(roundedRect: r, xRadius: size * 0.3, yRadius: size * 0.3)
+        } else {
+            // The drawn width of the bullet or number (a bullet's kerning pads it to a number's width).
+            let advance = NSMaxRange(glyphs) < lm.numberOfGlyphs
+                ? lm.location(forGlyphAt: NSMaxRange(glyphs)).x - first.x : font.pointSize * 0.5
+            let drawn = (ns.substring(with: marker) as NSString).size(withAttributes: [.font: font]).width
+            let isBullet = "-*+".contains(ns.substring(with: marker))
+            let glyphWidth = isBullet ? ("•" as NSString).size(withAttributes: [.font: font]).width : min(drawn, advance)
+            let height = font.capHeight + 5
+            let width = max(height, glyphWidth + 7)
+            let center = NSPoint(x: x0 + glyphWidth / 2, y: isBullet ? mid + font.capHeight / 2 - font.xHeight / 2 : mid)
+            let r = NSRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
+            ring = NSBezierPath(roundedRect: r, xRadius: height / 2, yRadius: height / 2)
+        }
+        // A soft halo rather than an outline: it says "more here" without boxing the bullet in.
+        palette.accent.dynamicAlpha(0.2).setFill()
+        ring.fill()
+        ring.lineWidth = 1
+        palette.accent.dynamicAlpha(0.35).setStroke()
+        ring.stroke()
+    }
+
+    /// A click on a folded line's capsule unfolds it. True when the click was handled.
+    func foldCapsuleClick(at point: NSPoint) -> Bool {
+        for anchor in outlining.hidden.keys where !isCollapsed(anchor) {
+            guard let rect = foldCapsuleRect(anchor), rect.insetBy(dx: -3, dy: -3).contains(point) else { continue }
+            unfold(anchor)
+            return true
+        }
+        return false
+    }
+
+    /// The pointing hand over each capsule on screen.
+    func addFoldCursorRects() {
+        let visible = visibleRect
+        for anchor in outlining.hidden.keys where !isCollapsed(anchor) {
+            guard let rect = foldCapsuleRect(anchor), rect.intersects(visible) else { continue }
+            addCursorRect(rect.insetBy(dx: -3, dy: -3), cursor: .pointingHand)
+        }
+    }
+}
+
+/// Receives the pointer moves for the fold chevron (a tracking area of its own, beside the text view's).
+@MainActor
+final class FoldHoverOwner: NSResponder {
+    weak var textView: TypeTextView?
+
+    init(textView: TypeTextView) {
+        self.textView = textView
+        super.init()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard let tv = textView else { return }
+        tv.updateFoldHover(at: tv.convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+
+    override func mouseExited(with event: NSEvent) { textView?.setFoldHover(nil) }
+}
+
+/// The chevron beside a heading or list item that folds: pointing down while open, turned to point
+/// right while folded. It fades in and turns with a spring.
+final class FoldChevronView: NSView {
+    static let size: CGFloat = 18
+    var onClick: (() -> Void)?
+    var color: NSColor = .secondaryLabelColor { didSet { updateColor() } }
+    var hoverColor: NSColor = .labelColor
+    private let shape = CAShapeLayer()
+    private var shown = false
+    private var folded = false
+    private var hovering = false
+    private var tracking: NSTrackingArea?
+
+    override init(frame: NSRect) {
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.size, height: Self.size))
+        wantsLayer = true
+        layer?.opacity = 0
+        let s = Self.size
+        shape.frame = CGRect(x: 0, y: 0, width: s, height: s)
+        let path = CGMutablePath()
+        // A "v" in a flipped layer: 8 wide, 4.5 tall, centred.
+        path.move(to: CGPoint(x: s / 2 - 4, y: s / 2 - 2.25))
+        path.addLine(to: CGPoint(x: s / 2, y: s / 2 + 2.25))
+        path.addLine(to: CGPoint(x: s / 2 + 4, y: s / 2 - 2.25))
+        shape.path = path
+        shape.fillColor = nil
+        shape.lineWidth = 1.6
+        shape.lineCap = .round
+        shape.lineJoin = .round
+        layer?.addSublayer(shape)
+        updateColor()
+        setAccessibilityRole(.disclosureTriangle)
+        setAccessibilityLabel("Fold")
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        shape.frame = bounds
+    }
+
+    private func updateColor() {
+        let ink = hovering ? hoverColor : color
+        effectiveAppearance.performAsCurrentDrawingAppearance { shape.strokeColor = ink.cgColor }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColor()
+    }
+
+    func show(_ visible: Bool) {
+        guard visible != shown, let layer else { return }
+        shown = visible
+        let to: Float = visible ? 1 : 0
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = layer.presentation()?.opacity ?? layer.opacity
+        fade.toValue = to
+        fade.duration = 0.12
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.opacity = to
+        layer.add(fade, forKey: "fade")
+        if !visible { hovering = false; updateColor() }
+        window?.invalidateCursorRects(for: self)
+    }
+
+    func setFolded(_ folded: Bool, animated: Bool) {
+        self.folded = folded
+        // Turned a quarter: from pointing down to pointing right (the layer is flipped).
+        let angle: CGFloat = folded ? -.pi / 2 : 0
+        let from = (shape.presentation()?.value(forKeyPath: "transform.rotation.z") as? CGFloat) ?? angle
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shape.setValue(angle, forKeyPath: "transform.rotation.z")
+        CATransaction.commit()
+        guard animated, from != angle else { return }
+        let turn: CABasicAnimation
+        if Motion.reduced {
+            turn = CABasicAnimation(keyPath: "transform.rotation.z")
+            turn.duration = 0.12
+        } else {
+            let spring = CASpringAnimation(perceptualDuration: 0.32, bounce: 0.18)
+            spring.keyPath = "transform.rotation.z"
+            turn = spring
+        }
+        turn.fromValue = from
+        turn.toValue = angle
+        shape.add(turn, forKey: "turn")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        shown ? super.hitTest(point) : nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = shown; updateColor() }
+    override func mouseExited(with event: NSEvent) { hovering = false; updateColor() }
+
+    override func resetCursorRects() {
+        if shown { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard shown else { return super.mouseDown(with: event) }
+        onClick?()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+}

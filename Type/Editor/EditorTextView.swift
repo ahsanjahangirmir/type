@@ -75,6 +75,7 @@ struct EditorTextView: NSViewRepresentable {
             guard let tv, let coordinator else { return }
             coordinator.restyle(tv, range: nil)
         }
+        controller.attachOutline(tv)
         tv.onSearchMatchesChange = { [weak controller] ranges in
             MainActor.assumeIsolated { controller?.searchMatchesChanged(ranges) }
         }
@@ -158,7 +159,7 @@ struct EditorTextView: NSViewRepresentable {
 
         func saveViewState(of tv: TypeTextView) {
             guard let id = documentID, let clip = tv.enclosingScrollView?.contentView else { return }
-            viewStates[id] = EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y)
+            viewStates[id] = EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: MainActor.assumeIsolated { tv.outlining.state })
         }
 
         /// Restores the caret and scroll position saved for `id`; false if none was saved.
@@ -168,6 +169,11 @@ struct EditorTextView: NSViewRepresentable {
             let clip = scroll.contentView
             let len = (tv.string as NSString).length
             let loc = min(saved.selection.location, len)
+            MainActor.assumeIsolated {
+                tv.restoreOutline(saved.outline)
+                // Back and Forward can bring the caret back to a spot folded away since.
+                tv.revealOutline(NSRange(location: loc, length: 0))
+            }
             tv.setSelectedRange(NSRange(location: loc, length: min(saved.selection.length, len - loc)))
             tv.layoutManager?.ensureLayout(forCharacterRange: NSRange(location: 0, length: min(len, loc + 1)))
             let top = -scroll.contentInsets.top
@@ -209,6 +215,7 @@ struct EditorTextView: NSViewRepresentable {
         func load(_ text: String, into tv: TypeTextView) {
             let selection = tv.selectedRange()
             tv.resetTypingEffects()
+            MainActor.assumeIsolated { tv.resetOutline() }
             tv.string = text
             tv.bodyAttributes = styler.baseAttributes
             restyle(tv, range: nil)

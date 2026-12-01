@@ -115,7 +115,12 @@ final class WindowNavigation: ObservableObject {
             return
         }
         let model = library.page(for: entry.page)
-        controller.viewStates[AnyHashable(ObjectIdentifier(model))] = EditorViewState(selection: entry.selection, scrollY: entry.scrollY)
+        // Keep the page's folds and zoom; only the caret and scroll come from the history entry.
+        let key = AnyHashable(ObjectIdentifier(model))
+        var viewState = controller.viewStates[key] ?? EditorViewState(selection: entry.selection, scrollY: entry.scrollY)
+        viewState.selection = entry.selection
+        viewState.scrollY = entry.scrollY
+        controller.viewStates[key] = viewState
         if let overlay = controller.beginPageTransition() { pendingTransition = (forward, overlay) }
         restoring = true
         state.page = entry.page

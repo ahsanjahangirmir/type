@@ -32,6 +32,8 @@ struct SlashCommand: Identifiable {
 struct EditorViewState {
     var selection: NSRange
     var scrollY: CGFloat
+    /// Folds and zoom (see TypeTextView+Outline).
+    var outline = OutlineViewState()
 }
 
 @MainActor
@@ -47,6 +49,8 @@ final class EditorController: ObservableObject {
     @Published var searchQuery = ""
     /// The floating format bar over the selection, when it shows.
     @Published var formatBar: FormatBarState?
+    /// The headings down to the section the page is zoomed into, outermost first; empty when the whole page shows.
+    @Published var zoomTrail: [OutlineItem] = []
 
     /// The hairline scroll rail beside the page.
     let rail = EditorScrollRail()
@@ -97,7 +101,8 @@ final class EditorController: ObservableObject {
         analysisTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
-            let result = await Task.detached(priority: .utility) { DocumentAnalysis.analyze(text) }.value
+            let zoom = self?.textView?.zoomedRange
+            let result = await Task.detached(priority: .utility) { EditorController.analyze(text, zoom: zoom) }.value
             guard !Task.isCancelled, let self else { return }
             if self.stats != result.0 { self.stats = result.0 }
             if self.outline != result.1 { self.outline = result.1 }
@@ -226,6 +231,7 @@ final class EditorController: ObservableObject {
         let length = (tv.string as NSString).length
         let location = min(max(0, location), length)
         navigation.willReveal(location)
+        tv.revealOutline(NSRange(location: location, length: min(max(0, highlight), length - location)))
         tv.setSelectedRange(NSRange(location: location, length: 0))
         tv.window?.makeFirstResponder(tv)
         if let clip = tv.enclosingScrollView?.contentView {
