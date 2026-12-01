@@ -58,6 +58,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     private var caretAnimates = false
     /// Where the page was scrolled when the pending caret update was scheduled.
     private var caretScrollAnchor: NSPoint?
+    /// A key asked for the caret to be scrolled into view while its edit was still being made: the caret
+    /// update does it once the edit, its restyle and its layout are done.
+    private var caretScrollPending = false
     private var windowObservers: [NSObjectProtocol] = []
     private var lastClipHeight: CGFloat = 0
     /// Just-typed characters that are still fading in.
@@ -644,6 +647,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             didChangeText()
         }
         if let select { setSelectedRange(select) } else if let caret { setSelectedRange(NSRange(location: caret, length: 0)) }
+        // A key's edit keeps the caret in view, as AppKit's own edits do (a list's next item, a slash command).
+        if isKeyboardEvent, window?.firstResponder === self, selectedRange().length == 0 { scrollRangeToVisible(selectedRange()) }
     }
 
     /// `old` → `new` at `range`, narrowed to the part that differs (never splitting a surrogate pair).
@@ -1804,6 +1809,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         caretUpdateScheduled = false
         let animate = caretAnimates && smoothTyping
         caretAnimates = false
+        if caretScrollPending {
+            caretScrollPending = false
+            if !scrollCaretIntoView() { super.scrollRangeToVisible(selectedRange()) }
+        }
         let origin = scrollOrigin
         let anchor = caretScrollAnchor ?? origin
         caretScrollAnchor = nil
@@ -1813,6 +1822,53 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         caretOverlay.move(to: frame, animated: animate && caretOverlay.isCaretVisible && active,
                           scrolled: NSSize(width: origin.x - anchor.x, height: origin.y - anchor.y))
         caretOverlay.isCaretVisible = active
+    }
+
+    // MARK: Keeping the caret in view
+
+    /// As keys move the caret, the page scrolls no more than it takes to keep the caret, and the page's margin
+    /// beyond it, in view: holding Return or ↓ at the bottom moves the page a line at a time under a caret that
+    /// stays put. (AppKit waits until the caret's line is out of view and then centres it, or at the end of the
+    /// page shows the whole bottom margin: the page leapt several lines at once and the caret bobbed up and down.)
+    /// A caret far out of view is still centred. While a key's edit is being made the layout isn't final, so its
+    /// scroll waits for the caret update at the end of the key.
+    override func scrollRangeToVisible(_ range: NSRange) {
+        guard range.length == 0, range == selectedRange(), isKeyboardEvent, config?.typewriterScrolling != true,
+              enclosingScrollView != nil else { return super.scrollRangeToVisible(range) }
+        if holdsHeight {
+            caretScrollPending = true
+            scheduleCaretUpdate(animated: false)
+            return
+        }
+        caretScrollPending = false
+        if !scrollCaretIntoView() { super.scrollRangeToVisible(range) }
+    }
+
+    /// Scrolls the least that shows the caret with the page's margin beyond it; false when the caret is too far
+    /// out of view for a step. The caret comes no nearer an edge than the margin, or than it was already seen:
+    /// typing along a line near the edge leaves the page alone, and moving on from there scrolls the page by
+    /// just as far as the caret moved. Asking again changes nothing.
+    private func scrollCaretIntoView() -> Bool {
+        guard let scroll = enclosingScrollView, let caret = caretFrame() else { return false }
+        let clip = scroll.contentView
+        let visible = convert(clip.bounds, from: clip)
+        let top = visible.minY + scroll.contentInsets.top, bottom = visible.maxY - scroll.contentInsets.bottom
+        let margin = max(0, min(textContainerInset.height, (bottom - top - caret.height) / 2))
+        // Where the caret was seen: its last place, moved by any scroll since (the caret is drawn on the page).
+        var lowest = bottom - margin, highest = top + margin
+        if !caretOverlay.target.isNull {
+            let scrolled = scrollOrigin.y - (caretScrollAnchor ?? scrollOrigin).y
+            lowest = min(bottom, max(lowest, caretOverlay.target.maxY + scrolled))
+            highest = max(top, min(highest, caretOverlay.target.minY + scrolled))
+        }
+        let dy = caret.maxY > lowest ? caret.maxY - lowest : caret.minY < highest ? caret.minY - highest : 0
+        guard abs(dy) > 0.25 else { return true }
+        guard abs(dy) <= (bottom - top) / 2 else { return false }
+        var bounds = clip.bounds
+        bounds.origin.y += dy
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        scroll.reflectScrolledClipView(clip)
+        return true
     }
 
     /// The caret: as tall as the text being typed (not the line, so blank
