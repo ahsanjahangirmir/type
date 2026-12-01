@@ -76,15 +76,15 @@ struct StatsDetails: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 90)
                     .onSubmit(applyGoal)
-                Button("Set", action: applyGoal).buttonStyle(.glass)
+                Button("Set", action: applyGoal).buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
                 if goal > 0 {
-                    Button("Clear") { goal = 0; goalText = "" }.buttonStyle(.glass)
+                    Button("Clear") { goal = 0; goalText = "" }.buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
                 }
             }
             HStack(spacing: 6) {
                 ForEach([250, 500, 1000, 2000], id: \.self) { preset in
                     Button(preset.formatted()) { goal = preset; goalText = "\(preset)" }
-                        .buttonStyle(.glass)
+                        .buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
                         .controlSize(.small)
                 }
             }
@@ -194,12 +194,13 @@ struct SlashMenu: View {
 
 struct OutlineSidebar: View {
     @ObservedObject var controller: EditorController
+    @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
         Group {
             if controller.outline.isEmpty {
-                ContentUnavailableView("No Headings", systemImage: "list.bullet.indent",
-                                       description: Text("Start a line with # to add a heading."))
+                QuietEmptyState(systemImage: "list.bullet.indent", title: "No Headings",
+                                message: "Headings you add to this page appear here.")
             } else {
                 // Plain buttons rather than a selection list, so clicking the heading that is
                 // already highlighted still scrolls to it.
@@ -215,7 +216,7 @@ struct OutlineSidebar: View {
                                 .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
-                        .listRowBackground(item == controller.currentHeading ? RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.18)).padding(.horizontal, 6) : nil)
+                        .listRowBackground(item == controller.currentHeading ? RoundedRectangle(cornerRadius: 8, style: .continuous).fill(settings.theme.tint.opacity(0.11)).padding(.horizontal, 6) : nil)
                         .accessibilityAddTraits(item == controller.currentHeading ? .isSelected : [])
                     }
                 }

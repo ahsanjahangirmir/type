@@ -76,6 +76,24 @@ enum PaperTheme: String, CaseIterable, Identifiable {
         }
     }
     var color: Color { Color(nsColor: nsColor) }
+
+    /// The hue sidebar fills are tinted with (selection, hover, edit outlines):
+    /// neutral for Plain and Paper, warm for Sepia, cool for Slate.
+    var tint: Color {
+        func dynamic(_ light: NSColor, _ dark: NSColor) -> Color {
+            Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light })
+        }
+        switch self {
+        case .plain, .paper:
+            return dynamic(.black, .white)
+        case .sepia:
+            return dynamic(NSColor(srgbRed: 0.42, green: 0.27, blue: 0.10, alpha: 1),
+                           NSColor(srgbRed: 1.0, green: 0.86, blue: 0.66, alpha: 1))
+        case .slate:
+            return dynamic(NSColor(srgbRed: 0.16, green: 0.27, blue: 0.45, alpha: 1),
+                           NSColor(srgbRed: 0.74, green: 0.84, blue: 1.0, alpha: 1))
+        }
+    }
 }
 
 enum CaretColor: String, CaseIterable, Identifiable {
@@ -264,6 +282,8 @@ final class AppSettings: ObservableObject {
     // Library
     @Published var libraryPath: String = AppSettings.defaultLibraryPath { didSet { save(libraryPath, "libraryPath") } }
     @Published var pageSort: PageSort = .modified { didSet { save(pageSort.rawValue, "pageSort") } }
+    /// Hand-arranged notebook order (folder names). Kept in preferences, never in the library folder.
+    @Published var notebookOrder: [String] = [] { didSet { save(notebookOrder, "notebookOrder") } }
 
     static var defaultLibraryPath: String {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Type").path
@@ -309,6 +329,7 @@ final class AppSettings: ObservableObject {
             libraryPath = FileManager.default.temporaryDirectory.appendingPathComponent("TypeTestHostLibrary").path
         }
         load("pageSort", &pageSort)
+        if let order = store.stringArray(forKey: "notebookOrder") { notebookOrder = order }
         load("commentTint", &commentTint)
         load("focusMode", &focusMode)
         load("focusOpacity", &focusOpacity)
@@ -369,6 +390,40 @@ final class AppSettings: ObservableObject {
             commentTint: commentTint,
             smoothTyping: smoothTyping
         )
+    }
+
+    // Notebook order
+
+    /// `notebooks` in the hand-arranged order; notebooks never arranged follow, alphabetically.
+    func ordered(_ notebooks: [Notebook]) -> [Notebook] {
+        Self.ordered(notebooks, by: notebookOrder)
+    }
+
+    static func ordered(_ notebooks: [Notebook], by order: [String]) -> [Notebook] {
+        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        return notebooks.enumerated().sorted { a, b in
+            switch (rank[a.element.name], rank[b.element.name]) {
+            case let (x?, y?): x < y
+            case (.some, nil): true
+            case (nil, .some): false
+            case (nil, nil): a.offset < b.offset
+            }
+        }.map(\.element)
+    }
+
+    /// Moves notebook `name` to `target`'s place (before it when moving up, after it when moving down).
+    func moveNotebook(_ name: String, to target: String, in notebooks: [Notebook]) {
+        var names = ordered(notebooks).map(\.name)
+        guard let from = names.firstIndex(of: name), let to = names.firstIndex(of: target), from != to else { return }
+        names.remove(at: from)
+        names.insert(name, at: to)
+        notebookOrder = names
+    }
+
+    /// Keeps a renamed notebook in its place.
+    func renameNotebookInOrder(from old: String, to new: String) {
+        guard let i = notebookOrder.firstIndex(of: old) else { return }
+        notebookOrder[i] = new
     }
 
     // Zoom (⌘+ / ⌘- / ⌘0)

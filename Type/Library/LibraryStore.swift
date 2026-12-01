@@ -37,6 +37,8 @@ final class LibraryStore: ObservableObject {
     private let fm = FileManager.default
     private let scanner = LibraryScanner()
     private var scanGeneration = 0
+    /// Pages renamed this session (old URL → new URL), so the sidebar can keep a renamed page in its place.
+    private(set) var renames: [URL: URL] = [:]
     /// How many times the listing was rebuilt (for tests).
     private(set) var scanCount = 0
     /// Moves an item to the Trash (replaceable in tests so they don't fill the real Trash).
@@ -276,6 +278,7 @@ final class LibraryStore: ObservableObject {
         try fm.moveItem(at: url, to: dest)
         GoalStore.moveGoals(from: url, to: dest)
         reassignOpenPages(from: url, to: dest)
+        renames[url.standardizedFileURL] = dest.standardizedFileURL
         refresh()
         return dest.standardizedFileURL
     }

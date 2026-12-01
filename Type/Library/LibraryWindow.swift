@@ -15,23 +15,43 @@ final class LibraryWindowState: ObservableObject {
     @Published var focusEditorRequest = 0
     /// Whether the sidebar shows (toggled with the toolbar button or View ▸ Hide Sidebar).
     @Published var columns: NavigationSplitViewVisibility = .all
+    /// Whether the sidebar's notebook switcher is open.
+    @Published var notebookListOpen = false
+    /// Whether the switcher shows the "new notebook" name field. Nothing is created on disk until a name is entered.
+    @Published var creatingNotebook = false
+    /// A notebook or page waiting for the user to confirm moving it to the Trash.
+    @Published var pendingTrash: URL?
 
     /// This window's editor, so renaming the open page can edit its text as an undoable change.
     weak var editor: EditorController?
 
     private var library: LibraryStore { .shared }
 
+    /// Starts a new notebook: opens the switcher with an empty name field.
     func newNotebook() {
+        columns = .all
+        renaming = nil
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+            notebookListOpen = true
+            creatingNotebook = true
+        }
+    }
+
+    /// Creates the notebook named in the switcher and switches to it.
+    func createNotebook(named name: String) {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) { creatingNotebook = false }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
         do {
-            let url = try library.createNotebook()
-            notebook = url
+            let url = try library.createNotebook(named: name)
             page = nil
-            renaming = url
+            notebook = url
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) { notebookListOpen = false }
         } catch { present(error) }
     }
 
     func newPage() {
-        if notebook == nil { notebook = library.notebooks.first?.url }
+        if notebook == nil { notebook = AppSettings.shared.ordered(library.notebooks).first?.url }
         if notebook == nil { newNotebook() }
         guard let notebook else { return }
         do {
@@ -45,6 +65,7 @@ final class LibraryWindowState: ObservableObject {
         do {
             if isNotebook {
                 let new = try library.renameNotebook(url, to: name)
+                AppSettings.shared.renameNotebookInOrder(from: url.lastPathComponent, to: new.lastPathComponent)
                 if notebook == url { notebook = new }
                 if let p = page, p.path.hasPrefix(url.path + "/") {
                     page = new.appendingPathComponent(p.lastPathComponent).standardizedFileURL
@@ -102,6 +123,12 @@ final class LibraryWindowState: ObservableObject {
         } catch { present(error) }
     }
 
+    /// Moves the notebook or page waiting in `pendingTrash` to the Trash.
+    func confirmTrash(_ url: URL) {
+        pendingTrash = nil
+        if library.notebooks.contains(where: { $0.url == url }) { deleteNotebook(url) } else { deletePage(url) }
+    }
+
     private func present(_ error: Error) {
         NSAlert(error: error).runModal()
     }
@@ -116,6 +143,7 @@ struct LibraryWindow: View {
     @SceneStorage("library.page") private var storedPage = ""
     @SceneStorage("library.outline") private var showOutline = false
     @SceneStorage("library.sidebarHidden") private var storedSidebarHidden = false
+    @SceneStorage("library.notebookListOpen") private var storedNotebookListOpen = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: $state.columns) {
@@ -132,6 +160,7 @@ struct LibraryWindow: View {
         .preferredColorScheme(settings.appearance.colorScheme)
         .onAppear(perform: restoreSelection)
         .onChange(of: state.columns) { _, columns in storedSidebarHidden = columns == .detailOnly }
+        .onChange(of: state.notebookListOpen) { _, open in storedNotebookListOpen = open }
         .onChange(of: state.notebook) { old, new in
             storedNotebook = new?.path ?? ""
             // Switching notebooks opens its most recent page.
@@ -153,7 +182,7 @@ struct LibraryWindow: View {
             }
         }
         .onChange(of: library.notebooks) { _, notebooks in
-            if let nb = state.notebook, !notebooks.contains(where: { $0.url == nb }) { state.notebook = notebooks.first?.url }
+            if let nb = state.notebook, !notebooks.contains(where: { $0.url == nb }) { state.notebook = settings.ordered(notebooks).first?.url }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in library.saveAll() }
     }
@@ -163,32 +192,44 @@ struct LibraryWindow: View {
         if let model = state.model, !model.isDeleted, FileManager.default.fileExists(atPath: model.url.path) {
             LibraryPageEditor(page: model, controller: controller, showOutline: $showOutline)
         } else {
-            ContentUnavailableView {
-                Label(state.notebook == nil ? "No Notebook Selected" : "No Page Selected", systemImage: "doc.text")
-            } description: {
-                Text(state.notebook == nil ? "Choose or create a notebook to start writing." : "Choose a page, or create a new one.")
-            } actions: {
-                Button(state.notebook == nil ? "New Notebook" : "New Page") {
-                    state.notebook == nil ? state.newNotebook() : state.newPage()
-                }
-                .buttonStyle(.glassProminent)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(settings.theme.color.ignoresSafeArea())
+            LibraryEmptyState(state: state)
         }
     }
 
     private func restoreSelection() {
         state.editor = controller
         if storedSidebarHidden { state.columns = .detailOnly }
+        state.notebookListOpen = storedNotebookListOpen || library.notebooks.isEmpty
         if !storedNotebook.isEmpty, library.notebooks.contains(where: { $0.url.path == storedNotebook }) {
             state.notebook = URL(fileURLWithPath: storedNotebook, isDirectory: true).standardizedFileURL
         } else {
-            state.notebook = library.notebooks.first?.url
+            state.notebook = settings.ordered(library.notebooks).first?.url
         }
         if !storedPage.isEmpty, FileManager.default.fileExists(atPath: storedPage) {
             state.page = URL(fileURLWithPath: storedPage).standardizedFileURL
         }
+    }
+}
+
+/// Shown in place of the editor when no page is open.
+struct LibraryEmptyState: View {
+    @ObservedObject var state: LibraryWindowState
+    @EnvironmentObject private var settings: AppSettings
+
+    var body: some View {
+        let noNotebook = state.notebook == nil
+        QuietEmptyState(systemImage: noNotebook ? "book.closed" : "doc.text",
+                        title: noNotebook ? "No Notebook Selected" : "No Page Selected",
+                        message: noNotebook ? "Choose or create a notebook to start writing." : "Choose a page, or create a new one.") {
+            Button {
+                noNotebook ? state.newNotebook() : state.newPage()
+            } label: {
+                Label(noNotebook ? "New Notebook" : "New Page", systemImage: noNotebook ? "book.closed" : "square.and.pencil")
+            }
+            .buttonStyle(SoftButtonStyle(tint: settings.theme.tint, prominent: true))
+            .help(noNotebook ? "New Notebook (⇧⌘N)" : "New Page (⌘N)")
+        }
+        .background(settings.theme.color.ignoresSafeArea())
     }
 }
 
@@ -218,6 +259,7 @@ private struct LibraryPageEditor: View {
 private struct ConflictBanner: View {
     let copy: URL
     let dismiss: () -> Void
+    @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
         HStack(spacing: 10) {
@@ -226,7 +268,7 @@ private struct ConflictBanner: View {
                 .font(.callout)
                 .lineLimit(2)
             Button("Show") { NSWorkspace.shared.activateFileViewerSelecting([copy]) }
-                .buttonStyle(.glass)
+                .buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
             Button { dismiss() } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dismiss")
@@ -236,207 +278,5 @@ private struct ConflictBanner: View {
         .glassEffect(.regular, in: .rect(cornerRadius: 16))
         .frame(maxWidth: 640)
         .padding(.horizontal, 24)
-    }
-}
-
-// MARK: - Sidebar (notebooks, with their pages beneath)
-
-private struct LibrarySidebar: View {
-    @ObservedObject var state: LibraryWindowState
-    @ObservedObject private var library = LibraryStore.shared
-    @EnvironmentObject private var settings: AppSettings
-    @State private var expanded: Set<URL> = []
-    @State private var dropTarget: URL?
-
-    private func isNotebook(_ url: URL) -> Bool { library.notebooks.contains { $0.url == url } }
-
-    /// One selection for the whole list: a page row opens that page; a notebook
-    /// row opens the notebook (and its most recent page).
-    private var selection: Binding<URL?> {
-        Binding {
-            state.page ?? state.notebook
-        } set: { url in
-            guard let url else { return }
-            if isNotebook(url) {
-                expanded.insert(url)
-                state.notebook = url
-            } else {
-                state.notebook = url.deletingLastPathComponent().standardizedFileURL
-                state.page = url
-            }
-        }
-    }
-
-    private func isExpanded(_ url: URL) -> Binding<Bool> {
-        Binding { expanded.contains(url) } set: { open in
-            if open { expanded.insert(url) } else { expanded.remove(url) }
-        }
-    }
-
-    var body: some View {
-        List(selection: selection) {
-            Section("Notebooks") {
-                ForEach(library.notebooks) { notebook in
-                    DisclosureGroup(isExpanded: isExpanded(notebook.url)) {
-                        let pages = library.pages(in: notebook.url, sort: settings.pageSort)
-                        ForEach(pages) { page in
-                            PageRow(page: page, state: state, live: page.url == state.page ? state.model : nil)
-                                .tag(page.url)
-                                .draggable(page.url)
-                        }
-                        if pages.isEmpty {
-                            Text("No pages").foregroundStyle(.tertiary).selectionDisabled()
-                        }
-                    } label: {
-                        NotebookRow(notebook: notebook, state: state, isDropTarget: dropTarget == notebook.url)
-                            .tag(notebook.url)
-                            .dropDestination(for: URL.self) { urls, _ in
-                                let pages = urls.filter { LibraryStore.pageExtensions.contains($0.pathExtension.lowercased()) }
-                                for url in pages { state.move(url, to: notebook.url) }
-                                return !pages.isEmpty
-                            } isTargeted: { targeted in
-                                dropTarget = targeted ? notebook.url : (dropTarget == notebook.url ? nil : dropTarget)
-                            }
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .contextMenu(forSelectionType: URL.self) { urls in
-            if let url = urls.first {
-                if isNotebook(url) {
-                    Button("New Page") { state.notebook = url; state.newPage() }
-                    Button("Rename") { state.renaming = url }
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                    Divider()
-                    Button("Move to Trash", role: .destructive) { state.deleteNotebook(url) }
-                } else {
-                    PageMenu(url: url, state: state)
-                }
-            }
-        } primaryAction: { urls in
-            if let url = urls.first { state.renaming = url }
-        }
-        .safeAreaInset(edge: .bottom) {
-            Button { state.newNotebook() } label: {
-                Label("New Notebook", systemImage: "plus")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glass)
-            .controlSize(.large)
-            .padding(12)
-            .help("New Notebook (⇧⌘N)")
-        }
-        .toolbar {
-            ToolbarItem {
-                Menu {
-                    Picker("Sort Pages By", selection: $settings.pageSort) {
-                        ForEach(PageSort.allCases) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.inline)
-                } label: {
-                    Label("Sort Pages", systemImage: "arrow.up.arrow.down")
-                }
-                .help("Sort Pages")
-            }
-            ToolbarItem {
-                Button { state.newPage() } label: { Label("New Page", systemImage: "square.and.pencil") }
-                    .help("New Page (⌘N)")
-                    .disabled(library.notebooks.isEmpty)
-            }
-        }
-        .onAppear { if let nb = state.notebook { expanded.insert(nb) } }
-        .onChange(of: state.notebook) { _, nb in if let nb { expanded.insert(nb) } }
-    }
-}
-
-private struct NotebookRow: View {
-    let notebook: Notebook
-    @ObservedObject var state: LibraryWindowState
-    var isDropTarget: Bool
-    @State private var draft = ""
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        Label {
-            if state.renaming == notebook.url {
-                TextField("Notebook name", text: $draft)
-                    .textFieldStyle(.plain)
-                    .focused($focused)
-                    .onAppear { draft = notebook.name; focused = true }
-                    .onSubmit { state.rename(notebook.url, to: draft, isNotebook: true) }
-                    .onExitCommand { state.renaming = nil }
-                    .onChange(of: focused) { _, f in if !f, state.renaming == notebook.url { state.rename(notebook.url, to: draft, isNotebook: true) } }
-            } else {
-                HStack {
-                    Text(notebook.name).lineLimit(1)
-                    Spacer()
-                    Text("\(notebook.pageCount)").font(.caption).foregroundStyle(.tertiary).monospacedDigit()
-                }
-            }
-        } icon: {
-            Image(systemName: isDropTarget ? "book.fill" : "book.closed")
-                .foregroundStyle(isDropTarget ? Color.accentColor : .secondary)
-        }
-    }
-}
-
-private struct PageRow: View {
-    let page: PageInfo
-    @ObservedObject var state: LibraryWindowState
-    /// The open page's model, so its name follows the heading as you type.
-    var live: PageModel?
-    @State private var draft = ""
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            if state.renaming == page.url {
-                TextField("Page title", text: $draft)
-                    .textFieldStyle(.plain)
-                    .focused($focused)
-                    .onAppear { draft = page.title; focused = true }
-                    .onSubmit { state.rename(page.url, to: draft, isNotebook: false) }
-                    .onExitCommand { state.renaming = nil }
-                    .onChange(of: focused) { _, f in if !f, state.renaming == page.url { state.rename(page.url, to: draft, isNotebook: false) } }
-            } else if let live {
-                LiveTitle(page: live)
-            } else {
-                Text(page.title).lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            Text(page.modified, format: .relative(presentation: .named, unitsStyle: .abbreviated))
-                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                .lineLimit(1)
-                .layoutPriority(1)
-        }
-        .padding(.vertical, 3)
-    }
-}
-
-private struct PageMenu: View {
-    let url: URL
-    @ObservedObject var state: LibraryWindowState
-    @ObservedObject private var library = LibraryStore.shared
-
-    var body: some View {
-        Button("Rename") { state.renaming = url }
-        Menu("Move To") {
-            ForEach(library.notebooks.filter { $0.url != url.deletingLastPathComponent().standardizedFileURL }) { nb in
-                Button(nb.name) { state.move(url, to: nb.url) }
-            }
-        }
-        Button("Duplicate") { state.duplicate(url) }
-        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        Divider()
-        Button("Move to Trash", role: .destructive) { state.deletePage(url) }
-    }
-}
-
-/// The open page's name, updated live from its first heading.
-private struct LiveTitle: View {
-    @ObservedObject var page: PageModel
-    var body: some View {
-        Text(page.title).lineLimit(1)
     }
 }
