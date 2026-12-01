@@ -7,6 +7,16 @@ struct SlashState: Equatable {
     var query: String = ""
     var rect: CGRect = .zero // caret rect in editor (top-left origin) coordinates
     var selection = 0
+    /// Set for the Format menu: the text selection it applies to (`anchor` and `query` then mean nothing
+    /// to the text; the query filters the list only).
+    var format: NSRange?
+    /// Format menu: top line of the selection, where the menu goes when it flips above (`rect` is the last line).
+    var aboveRect: CGRect?
+    /// Format menu: inline formats the whole selection already has (checkmarked), worked out once on opening.
+    var active: Set<InlineFormat> = []
+    /// Format menu: everything typed since the "/" (the query leaves out a leading space), which
+    /// replaces the selection if the typing turns out not to be for the menu.
+    var typed = ""
 }
 
 struct SlashCommand: Identifiable {
@@ -15,6 +25,9 @@ struct SlashCommand: Identifiable {
     let subtitle: String
     let symbol: String
     let keywords: [String]
+    /// Format menu: key equivalent shown beside the title, and the inline format whose active state gets a checkmark.
+    var shortcut: String? = nil
+    var format: InlineFormat? = nil
     let run: (EditorController, NSRange) -> Void
 }
 
@@ -22,6 +35,12 @@ struct SlashCommand: Identifiable {
 struct EditorViewState {
     var selection: NSRange
     var scrollY: CGFloat
+    /// Folds and zoom (see TypeTextView+Outline).
+    var outline = OutlineViewState()
+    /// Each board's collapsed columns and folded cards, in page order.
+    var boards: [BoardMemory] = []
+    /// The diagram editor left open on this page, with its code as typed.
+    var diagramEditor: DiagramEditorState?
 }
 
 @MainActor
@@ -33,22 +52,57 @@ final class EditorController: ObservableObject {
     @Published var slash: SlashState?
     @Published var chromeVisible = true
     @Published var currentHeading: OutlineItem?
+    /// The library search shown on the page (see EditorController+Tooling).
+    @Published var searchQuery = ""
+    /// The floating format bar over the selection, when it shows.
+    @Published var formatBar: FormatBarState?
+    /// The headings down to the section the page is zoomed into, outermost first; empty when the whole page shows.
+    @Published var zoomTrail: [OutlineItem] = []
+    /// The diagram editor, while it is open (see EditorController+Diagrams).
+    @Published var diagramEditor: DiagramEditorState?
+    /// The code in the open diagram editor as typed so far (kept with the page when the window leaves it).
+    var diagramDraft: String?
+
+    /// The hairline scroll rail beside the page.
+    let rail = EditorScrollRail()
+    /// Page links, backlinks and Back/Forward for this editor (see EditorNavigation).
+    lazy var navigation = EditorNavigation(controller: self)
+    var formatBarTask: Task<Void, Never>?
+    var formatBarActing = false
+    var findQuery = ""
+    var findFieldObserver: NSObjectProtocol?
+    var findMarksTask: Task<Void, Never>?
+    /// A search result was opened: go to its first match once its page has loaded.
+    var revealSearchPending = false
 
     var fileURL: URL?
     var title: String { fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled" }
 
     private var analysisTask: Task<Void, Never>?
+    /// Closes the Format menu when the editor scrolls away from the selection it was opened on.
+    var formatScrollObserver: NSObjectProtocol?
+    private var chrome = ChromeVisibility()
+
+    init() {
+        rail.onScroll = { [weak self] in self?.editorScrolled() }
+    }
 
     // MARK: Activity
 
+    /// Hides the chrome on a keystroke (once; repeated keys don't re-run the animation).
     func userTyped() {
-        if chromeVisible, AppSettings.shared.autoHideChrome {
-            withAnimation(.smooth(duration: 0.35)) { chromeVisible = false }
-        }
+        hideFormatBar()
+        guard AppSettings.shared.autoHideChrome else { return }
+        guard chrome.hide(at: ProcessInfo.processInfo.systemUptime) else { return }
+        withAnimation(.smooth(duration: 0.35)) { chromeVisible = false }
     }
 
+    /// Shows the chrome only for real pointer movement (see `ChromeVisibility`).
+    /// Reads the screen position, so it is safe to call from hover and mouse-move
+    /// callbacks that fire while the content shifts under a still pointer.
     func mouseMoved() {
-        if !chromeVisible { withAnimation(.smooth(duration: 0.25)) { chromeVisible = true } }
+        guard chrome.pointerMoved(to: NSEvent.mouseLocation, at: ProcessInfo.processInfo.systemUptime) else { return }
+        withAnimation(.smooth(duration: 0.25)) { chromeVisible = true }
     }
 
     // MARK: Analysis
@@ -58,10 +112,12 @@ final class EditorController: ObservableObject {
         analysisTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
-            let result = await Task.detached(priority: .utility) { DocumentAnalysis.analyze(text) }.value
+            let zoom = self?.textView?.zoomedRange
+            let result = await Task.detached(priority: .utility) { EditorController.analyze(text, zoom: zoom) }.value
             guard !Task.isCancelled, let self else { return }
             if self.stats != result.0 { self.stats = result.0 }
             if self.outline != result.1 { self.outline = result.1 }
+            self.rail.setHeadings(self.outline)
             self.updateCurrentHeading()
         }
     }
@@ -89,11 +145,12 @@ final class EditorController: ObservableObject {
     func taskList() { textView?.setLinePrefix("- [ ] ", kind: .task) }
     func quote() { textView?.setLinePrefix("> ", kind: .quote) }
 
-    private var linkPopover: NSPopover?
+    var linkPopover: NSPopover?
 
     /// ⌘K: a small popover to add, edit or remove the link at the selection.
     func link() {
         guard let tv = textView, tv.window != nil else { return }
+        hideFormatBar()
         linkPopover?.close()
         let target = tv.linkTarget()
         let clipboard = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -121,6 +178,16 @@ final class EditorController: ObservableObject {
     func comment() {
         guard let tv = textView else { return }
         let sel = tv.selectedRange()
+        // On a comment, Insert Comment takes it off rather than putting one inside another.
+        if let c = tv.comment(holding: sel.location), NSMaxRange(sel) <= NSMaxRange(c) - 3 {
+            tv.uncomment(c, selection: sel)
+            return
+        }
+        let touched = tv.comments(touching: sel)
+        if !touched.isEmpty {
+            tv.uncomment(touched, selection: sel)
+            return
+        }
         if sel.length > 0 {
             let inner = (tv.string as NSString).substring(with: sel)
             tv.replace(sel, with: "<!-- \(inner) -->", caret: nil, select: NSRange(location: sel.location + 5, length: (inner as NSString).length))
@@ -175,21 +242,34 @@ final class EditorController: ObservableObject {
     // MARK: Navigation
 
     func reveal(_ item: OutlineItem) {
+        reveal(location: item.location, length: item.title.utf16.count + item.level + 1)
+    }
+
+    /// Puts the caret at `location`, scrolls it a quarter of the way down the window, and flashes `length` characters there.
+    func reveal(location: Int, length highlight: Int) {
         guard let tv = textView else { return }
-        let r = NSRange(location: item.location, length: 0)
-        tv.setSelectedRange(r)
+        // The outline can lag behind the text, so its offsets may be past the end.
+        let length = (tv.string as NSString).length
+        let location = min(max(0, location), length)
+        navigation.willReveal(location)
+        tv.revealOutline(NSRange(location: location, length: min(max(0, highlight), length - location)))
+        tv.setSelectedRange(NSRange(location: location, length: 0))
         tv.window?.makeFirstResponder(tv)
         if let clip = tv.enclosingScrollView?.contentView {
-            let caret = tv.caretRect(at: item.location)
+            let caret = tv.caretRect(at: location)
             let y = max(0, caret.minY - clip.bounds.height * 0.25)
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.3
-                ctx.allowsImplicitAnimation = true
-                clip.animator().setBoundsOrigin(NSPoint(x: 0, y: y))
+            if Motion.reduced {
+                clip.setBoundsOrigin(NSPoint(x: 0, y: y))
+            } else {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.3
+                    ctx.allowsImplicitAnimation = true
+                    clip.animator().setBoundsOrigin(NSPoint(x: 0, y: y))
+                }
             }
             tv.enclosingScrollView?.reflectScrolledClipView(clip)
         }
-        tv.showFindIndicator(for: NSRange(location: item.location, length: min(item.title.utf16.count + item.level + 1, (tv.string as NSString).length - item.location)))
+        tv.showFindIndicator(for: NSRange(location: location, length: min(max(0, highlight), length - location)))
     }
 
     func showFind(replace: Bool = false) {
@@ -214,7 +294,13 @@ final class EditorController: ObservableObject {
         SlashCommand(id: "table", title: "Table", subtitle: "3 × 3 grid", symbol: "tablecells", keywords: ["grid", "table"]) { c, r in
             c.applySlash(r, EditorController.tableSnippet, caret: 2)
         },
+        SlashCommand(id: "board", title: "Board", subtitle: "Columns of cards", symbol: "rectangle.split.3x1", keywords: ["board", "kanban", "columns", "cards"]) { c, r in c.insertBoard(r) },
         SlashCommand(id: "image", title: "Image…", subtitle: "Insert a picture", symbol: "photo", keywords: ["picture", "img", "photo"]) { c, r in c.applySlash(r, ""); c.insertImage() },
+        SlashCommand(id: "diagram", title: "Diagram", subtitle: "Flowcharts, sequences, mind maps", symbol: "point.3.connected.trianglepath.dotted",
+                     keywords: ["mermaid", "flowchart", "chart", "graph", "sequence", "diagram"]) { c, r in
+            c.applySlash(r, "")
+            c.newDiagram(at: r.location)
+        },
         SlashCommand(id: "hr", title: "Divider", subtitle: "Separate sections", symbol: "minus", keywords: ["rule", "hr", "line", "separator"]) { c, r in c.applySlash(r, "---\n") },
         SlashCommand(id: "comment", title: "Comment", subtitle: "Private note, not counted", symbol: "text.bubble", keywords: ["note", "comment"]) { c, r in c.applySlash(r, "<!--  -->", caret: 5) },
         SlashCommand(id: "date", title: "Today’s Date", subtitle: "Insert the current date", symbol: "calendar", keywords: ["date", "today", "time"]) { c, r in
@@ -224,14 +310,18 @@ final class EditorController: ObservableObject {
     ]
 
     var filteredSlashCommands: [SlashCommand] {
-        guard let q = slash?.query.lowercased(), !q.isEmpty else { return Self.slashCommands }
-        return Self.slashCommands.filter { cmd in
-            cmd.title.lowercased().contains(q) || cmd.keywords.contains { $0.hasPrefix(q) }
-        }
+        filteredCommands(slash?.format != nil ? Self.formatCommands : Self.slashCommands, query: slash?.query ?? "")
+    }
+
+    func filteredCommands(_ all: [SlashCommand], query: String) -> [SlashCommand] {
+        let q = query.lowercased()
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.title.lowercased().contains(q) || $0.keywords.contains { $0.hasPrefix(q) } }
     }
 
     func beginSlash(at location: Int) {
         guard let tv = textView, let scroll = tv.enclosingScrollView else { return }
+        hideFormatBar()
         var state = SlashState(anchor: location)
         state.rect = rectInEditor(tv.caretRect(at: location), tv: tv, scroll: scroll)
         withAnimation(.snappy(duration: 0.2)) { slash = state }
@@ -239,22 +329,20 @@ final class EditorController: ObservableObject {
 
     func updateSlash() {
         guard var state = slash, let tv = textView else { return }
+        if let selection = state.format {
+            if tv.selectedRange() != selection { cancelSlash() }
+            return
+        }
         let ns = tv.string as NSString
         let caret = tv.selectedRange().location
         guard state.anchor < ns.length, ns.character(at: state.anchor) == 47 /* "/" */, caret > state.anchor else { cancelSlash(); return }
         let query = ns.substring(with: NSRange(location: state.anchor + 1, length: caret - state.anchor - 1))
         if query.contains(where: { $0.isWhitespace }) || query.count > 20 { cancelSlash(); return }
         state.query = query
-        let count = filteredSlashCommandsFor(query).count
+        let count = filteredCommands(Self.slashCommands, query: query).count
         if count == 0 && query.count > 3 { cancelSlash(); return }
         state.selection = min(state.selection, max(0, count - 1))
         slash = state
-    }
-
-    private func filteredSlashCommandsFor(_ q: String) -> [SlashCommand] {
-        let q = q.lowercased()
-        guard !q.isEmpty else { return Self.slashCommands }
-        return Self.slashCommands.filter { $0.title.lowercased().contains(q) || $0.keywords.contains { $0.hasPrefix(q) } }
     }
 
     func cancelSlash() {
@@ -263,6 +351,7 @@ final class EditorController: ObservableObject {
 
     func handleSlashKey(_ selector: Selector) -> Bool {
         guard var state = slash else { return false }
+        if state.format != nil, NSStringFromSelector(selector).hasPrefix("delete") { return backspaceInFormatMenu() }
         let items = filteredSlashCommands
         switch selector {
         case #selector(NSResponder.moveDown(_:)):
@@ -274,6 +363,7 @@ final class EditorController: ObservableObject {
             slash = state
             return true
         case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertTab(_:)):
+            if state.format != nil, items.isEmpty { NSSound.beep(); return true }
             guard !items.isEmpty else { cancelSlash(); return false }
             runSlash(items[state.selection])
             return true
@@ -284,12 +374,20 @@ final class EditorController: ObservableObject {
             cancelSlash()
             return false
         default:
+            // Any other command (selection moves, ⌘A...) leaves the Format menu; the selection stays as the command leaves it.
+            if state.format != nil { cancelSlash() }
             return false
         }
     }
 
     func runSlash(_ command: SlashCommand) {
         guard let state = slash, let tv = textView else { return }
+        if state.format != nil {
+            slash = nil
+            tv.window?.makeFirstResponder(tv)
+            command.run(self, tv.selectedRange())
+            return
+        }
         let caret = tv.selectedRange().location
         let range = NSRange(location: state.anchor, length: max(1, caret - state.anchor))
         slash = nil
@@ -301,7 +399,7 @@ final class EditorController: ObservableObject {
         tv.replace(range, with: text, caret: range.location + (caret ?? (text as NSString).length))
     }
 
-    private func rectInEditor(_ r: NSRect, tv: NSTextView, scroll: NSScrollView) -> CGRect {
+    func rectInEditor(_ r: NSRect, tv: NSTextView, scroll: NSScrollView) -> CGRect {
         let inScroll = tv.convert(r, to: scroll)
         let y = scroll.isFlipped ? inScroll.minY : scroll.bounds.height - inScroll.maxY
         return CGRect(x: inScroll.minX, y: y, width: inScroll.width, height: inScroll.height)

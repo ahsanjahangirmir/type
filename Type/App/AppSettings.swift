@@ -52,38 +52,13 @@ enum AppearanceChoice: String, CaseIterable, Identifiable {
     }
 }
 
-enum PaperTheme: String, CaseIterable, Identifiable {
-    case plain, paper, sepia, slate
-    var id: String { rawValue }
-    var label: String { rawValue.capitalized }
-
-    var nsColor: NSColor {
-        func dynamic(_ light: NSColor, _ dark: NSColor) -> NSColor {
-            NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light }
-        }
-        switch self {
-        case .plain:
-            return .textBackgroundColor
-        case .paper:
-            return dynamic(NSColor(srgbRed: 0.985, green: 0.978, blue: 0.962, alpha: 1),
-                           NSColor(srgbRed: 0.105, green: 0.105, blue: 0.11, alpha: 1))
-        case .sepia:
-            return dynamic(NSColor(srgbRed: 0.968, green: 0.937, blue: 0.874, alpha: 1),
-                           NSColor(srgbRed: 0.16, green: 0.135, blue: 0.11, alpha: 1))
-        case .slate:
-            return dynamic(NSColor(srgbRed: 0.93, green: 0.945, blue: 0.96, alpha: 1),
-                           NSColor(srgbRed: 0.09, green: 0.11, blue: 0.14, alpha: 1))
-        }
-    }
-    var color: Color { Color(nsColor: nsColor) }
-}
-
 enum CaretColor: String, CaseIterable, Identifiable {
-    case accent, blue, purple, pink, orange, green, graphite
+    case theme, accent, blue, purple, pink, orange, green, graphite
     var id: String { rawValue }
     var label: String { rawValue.capitalized }
-    var nsColor: NSColor {
+    func nsColor(theme: PaperTheme) -> NSColor {
         switch self {
+        case .theme: theme.palette.caret
         case .accent: .controlAccentColor
         case .blue: .systemBlue
         case .purple: .systemPurple
@@ -97,13 +72,14 @@ enum CaretColor: String, CaseIterable, Identifiable {
 
 /// Background color of selected text.
 enum SelectionColor: String, CaseIterable, Identifiable {
-    case system, accent, blue, purple, pink, orange, yellow, green, graphite, custom
+    case theme, system, accent, blue, purple, pink, orange, yellow, green, graphite, custom
     var id: String { rawValue }
     var label: String { self == .system ? "System Highlight" : rawValue.capitalized }
 
     /// Swatch for pickers (the solid hue, before transparency).
-    var swatch: NSColor {
+    func swatch(theme: PaperTheme) -> NSColor {
         switch self {
+        case .theme: theme.palette.selection
         case .system: .selectedTextBackgroundColor
         case .accent: .controlAccentColor
         case .blue: .systemBlue
@@ -119,11 +95,12 @@ enum SelectionColor: String, CaseIterable, Identifiable {
 
     /// The selection background. Tints are translucent so the text stays readable;
     /// a custom color is used exactly as picked (including its opacity).
-    func nsColor(custom hex: String) -> NSColor {
+    func nsColor(custom hex: String, theme: PaperTheme) -> NSColor {
         switch self {
+        case .theme: theme.palette.selection
         case .system: .selectedTextBackgroundColor
         case .custom: NSColor(hex: hex) ?? .selectedTextBackgroundColor
-        default: swatch.dynamicAlpha(0.32)
+        default: swatch(theme: theme).dynamicAlpha(0.32)
         }
     }
 }
@@ -214,9 +191,15 @@ struct EditorConfig: Equatable {
     var continueLists: Bool
     var typingSounds: Bool
     var commentTint: CommentTint
-    var dimSyntax: Bool
-    var hideSyntax: Bool
     var smoothTyping: Bool
+    var theme: PaperTheme = .paper
+    /// Heading font token ("" = the body font).
+    var headingFamily = ""
+    /// Code font token ("" = SF Mono).
+    var codeFamily = ""
+    var bodyWeight: BodyWeight = .regular
+    /// Changes when the font catalogue is reread, so fonts that were missing are looked up again.
+    var fontCatalogueVersion = 0
 }
 
 // MARK: - Settings store
@@ -228,12 +211,28 @@ final class AppSettings: ObservableObject {
 
     // Appearance
     @Published var appearance: AppearanceChoice = .system { didSet { save(appearance.rawValue, "appearance") } }
-    @Published var theme: PaperTheme = .paper { didSet { save(theme.rawValue, "theme") } }
+    @Published var theme: PaperTheme = .paper {
+        willSet { if newValue != theme { MainActor.assumeIsolated { ThemeTransition.crossfade() } } }
+        didSet { save(theme.rawValue, "theme") }
+    }
     @Published var autoHideChrome = true { didSet { save(autoHideChrome, "autoHideChrome") } }
 
     // Typography
     @Published var fontChoice: FontChoice = .serif { didSet { save(fontChoice.rawValue, "fontChoice") } }
     @Published var customFontFamily = "Charter" { didSet { save(customFontFamily, "customFontFamily") } }
+    /// Heading font token: "" uses the body font (see `FontResolver`).
+    @Published var headingFontFamily = "" { didSet { save(headingFontFamily, "headingFontFamily") } }
+    /// Code font token: "" uses SF Mono.
+    @Published var codeFontFamily = "" { didSet { save(codeFontFamily, "codeFontFamily") } }
+    @Published var bodyWeight: BodyWeight = .regular { didSet { save(bodyWeight.rawValue, "bodyWeight") } }
+    /// Starred fonts (tokens), cycled with Next/Previous Favourite Font.
+    @Published var favoriteFonts: [String] = [] { didSet { save(favoriteFonts, "favoriteFonts") } }
+    /// The folder of font families Type offers alongside installed fonts. Only ever read.
+    @Published var fontCataloguePath = AppSettings.defaultCataloguePath { didSet { save(fontCataloguePath, "fontCataloguePath") } }
+    /// Bumped after the font catalogue is reread (not saved).
+    @Published var fontCatalogueVersion = 0
+    /// Bumped when a font is switched from the keyboard, so the editor can show its name briefly.
+    @Published var fontNotice: (name: String, id: Int)? = nil
     @Published var fontSize: Double = 18 { didSet { save(fontSize, "fontSize") } }
     @Published var zoom: Double = 1.0 { didSet { save(zoom, "zoom") } }
     @Published var lineHeight: Double = 1.5 { didSet { save(lineHeight, "lineHeight") } }
@@ -244,8 +243,6 @@ final class AppSettings: ObservableObject {
     @Published var hideCaret = false { didSet { save(hideCaret, "hideCaret") } }
     @Published var selectionColor: SelectionColor = .system { didSet { save(selectionColor.rawValue, "selectionColor") } }
     @Published var selectionCustomHex = "#FF9F0A59" { didSet { save(selectionCustomHex, "selectionCustomHex") } }
-    @Published var dimSyntax = true { didSet { save(dimSyntax, "dimSyntax") } }
-    @Published var hideSyntax = false { didSet { save(hideSyntax, "hideSyntax") } }
     @Published var smoothTyping = true { didSet { save(smoothTyping, "smoothTyping") } }
     @Published var commentTint: CommentTint = .green { didSet { save(commentTint.rawValue, "commentTint") } }
 
@@ -268,6 +265,13 @@ final class AppSettings: ObservableObject {
     // Library
     @Published var libraryPath: String = AppSettings.defaultLibraryPath { didSet { save(libraryPath, "libraryPath") } }
     @Published var pageSort: PageSort = .modified { didSet { save(pageSort.rawValue, "pageSort") } }
+    /// Hand-arranged notebook order (folder names). Kept in preferences, never in the library folder.
+    @Published var notebookOrder: [String] = [] { didSet { save(notebookOrder, "notebookOrder") } }
+
+    static var defaultCataloguePath: String {
+        isTestHost ? FileManager.default.temporaryDirectory.appendingPathComponent("TypeTestHostCatalogue").path
+            : ("~/Code/font-factory/Catalogue" as NSString).expandingTildeInPath
+    }
 
     static var defaultLibraryPath: String {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Type").path
@@ -295,6 +299,11 @@ final class AppSettings: ObservableObject {
         load("autoHideChrome", &autoHideChrome)
         load("fontChoice", &fontChoice)
         if let fam = store.string(forKey: "customFontFamily") { customFontFamily = fam }
+        if let fam = store.string(forKey: "headingFontFamily") { headingFontFamily = fam }
+        if let fam = store.string(forKey: "codeFontFamily") { codeFontFamily = fam }
+        load("bodyWeight", &bodyWeight)
+        if let favs = store.stringArray(forKey: "favoriteFonts") { favoriteFonts = favs }
+        if !Self.isTestHost, let path = store.string(forKey: "fontCataloguePath"), !path.isEmpty { fontCataloguePath = (path as NSString).expandingTildeInPath }
         load("fontSize", &fontSize)
         load("zoom", &zoom)
         load("lineHeight", &lineHeight)
@@ -305,8 +314,6 @@ final class AppSettings: ObservableObject {
         load("hideCaret", &hideCaret)
         load("selectionColor", &selectionColor)
         if let hex = store.string(forKey: "selectionCustomHex"), NSColor(hex: hex) != nil { selectionCustomHex = hex }
-        load("dimSyntax", &dimSyntax)
-        load("hideSyntax", &hideSyntax)
         load("smoothTyping", &smoothTyping)
         load("soundProfile", &soundProfile)
         if let path = store.string(forKey: "libraryPath"), !path.isEmpty { libraryPath = (path as NSString).expandingTildeInPath }
@@ -315,6 +322,7 @@ final class AppSettings: ObservableObject {
             libraryPath = FileManager.default.temporaryDirectory.appendingPathComponent("TypeTestHostLibrary").path
         }
         load("pageSort", &pageSort)
+        if let order = store.stringArray(forKey: "notebookOrder") { notebookOrder = order }
         load("commentTint", &commentTint)
         load("focusMode", &focusMode)
         load("focusOpacity", &focusOpacity)
@@ -373,10 +381,47 @@ final class AppSettings: ObservableObject {
             continueLists: continueLists,
             typingSounds: typingSounds,
             commentTint: commentTint,
-            dimSyntax: dimSyntax,
-            hideSyntax: hideSyntax,
-            smoothTyping: smoothTyping
+            smoothTyping: smoothTyping,
+            theme: theme,
+            headingFamily: headingFontFamily,
+            codeFamily: codeFontFamily,
+            bodyWeight: bodyWeight,
+            fontCatalogueVersion: fontCatalogueVersion
         )
+    }
+
+    // Notebook order
+
+    /// `notebooks` in the hand-arranged order; notebooks never arranged follow, alphabetically.
+    func ordered(_ notebooks: [Notebook]) -> [Notebook] {
+        Self.ordered(notebooks, by: notebookOrder)
+    }
+
+    static func ordered(_ notebooks: [Notebook], by order: [String]) -> [Notebook] {
+        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        return notebooks.enumerated().sorted { a, b in
+            switch (rank[a.element.name], rank[b.element.name]) {
+            case let (x?, y?): x < y
+            case (.some, nil): true
+            case (nil, .some): false
+            case (nil, nil): a.offset < b.offset
+            }
+        }.map(\.element)
+    }
+
+    /// Moves notebook `name` to `target`'s place (before it when moving up, after it when moving down).
+    func moveNotebook(_ name: String, to target: String, in notebooks: [Notebook]) {
+        var names = ordered(notebooks).map(\.name)
+        guard let from = names.firstIndex(of: name), let to = names.firstIndex(of: target), from != to else { return }
+        names.remove(at: from)
+        names.insert(name, at: to)
+        notebookOrder = names
+    }
+
+    /// Keeps a renamed notebook in its place.
+    func renameNotebookInOrder(from old: String, to new: String) {
+        guard let i = notebookOrder.firstIndex(of: old) else { return }
+        notebookOrder[i] = new
     }
 
     // Zoom (⌘+ / ⌘- / ⌘0)
@@ -390,4 +435,21 @@ private extension Double {
         let m = pow(10, Double(places))
         return (self * m).rounded() / m
     }
+}
+
+/// Debug launch options (`-TypeFold "Heading"`), read from this launch's command line only. Unlike
+/// `UserDefaults.standard`, saved preferences never answer, so a stray saved key can't set up a
+/// state (or change a page) on a later launch.
+struct LaunchArguments {
+    private let values = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+    func object(forKey key: String) -> Any? { values[key] }
+    func string(forKey key: String) -> String? {
+        switch values[key] {
+        case let s as String: s
+        case let n as NSNumber: n.stringValue
+        default: nil
+        }
+    }
+    func bool(forKey key: String) -> Bool { (values[key] as? NSString)?.boolValue ?? (values[key] as? NSNumber)?.boolValue ?? false }
+    func double(forKey key: String) -> Double { (values[key] as? NSString)?.doubleValue ?? (values[key] as? NSNumber)?.doubleValue ?? 0 }
 }

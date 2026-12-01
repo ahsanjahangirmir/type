@@ -1,0 +1,52 @@
+import AppKit
+
+/// A page's folds and zoom, kept per page while Type runs (never written to the file).
+struct OutlineViewState: Equatable {
+    /// Where each folded heading or list item starts.
+    var folds: [Int] = []
+    /// The section zoomed into.
+    var zoom: NSRange?
+    /// Where the page was scrolled before zooming in.
+    var zoomScrollY: CGFloat?
+}
+
+/// The text view's outlining state (see TypeTextView+Outline): what is folded, what is zoomed into,
+/// and the views that show it.
+@MainActor
+final class Outlining {
+    /// Where each folded heading or list item starts. The lines they hide are worked out again from
+    /// the text (BlockMap) after every edit.
+    var folds: Set<Int> = []
+    /// What each fold hid when last laid out, so an edit that reaches into one can drop it.
+    var hidden: [Int: NSRange] = [:]
+    /// The section zoomed into: its heading line through its last line. It follows edits inside it.
+    var zoom: NSRange?
+    var zoomScrollY: CGFloat?
+    /// Moves and undo apply their own mapping of the folds; edits made meanwhile leave them alone.
+    var suspended = 0
+    var refreshScheduled = false
+    var observer: NSObjectProtocol?
+    /// Counts edits, so the block map is worked out once per version of the text.
+    var version = 0
+    var cachedMap: (version: Int, map: BlockMap)?
+    /// The page's name, so the breadcrumbs needn't repeat a title heading that says the same.
+    var pageTitle: String?
+    /// Called when the zoom changes (the editor's breadcrumbs, outline and counts follow it).
+    var onZoomChange: (() -> Void)?
+    /// Called when lines fold or unfold (the scroll rail's heading marks move).
+    var onLayoutChange: (() -> Void)?
+
+    /// The chevron beside a hovered heading or list item.
+    let chevron = FoldChevronView()
+    /// The heading or list item the chevron is for.
+    var hoverAnchor: Int?
+    var hoverTracking: NSTrackingArea?
+    var hoverOwner: FoldHoverOwner?
+
+    /// The snapshot animation running over the text, if any.
+    var motion: OutlineMotionView?
+
+    var state: OutlineViewState {
+        OutlineViewState(folds: folds.sorted(), zoom: zoom, zoomScrollY: zoomScrollY)
+    }
+}

@@ -2,6 +2,8 @@ import SwiftUI
 import AppKit
 
 struct SettingsView: View {
+    @EnvironmentObject private var settings: AppSettings
+
     var body: some View {
         TabView {
             Tab("General", systemImage: "gearshape") { GeneralSettings() }
@@ -12,6 +14,7 @@ struct SettingsView: View {
         }
         .frame(width: 520)
         .scenePadding()
+        .preferredColorScheme(settings.appearance.colorScheme)
     }
 }
 
@@ -24,16 +27,7 @@ struct GeneralSettings: View {
                 ForEach(AppearanceChoice.allCases) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
-            Picker("Background", selection: $settings.theme) {
-                ForEach(PaperTheme.allCases) { theme in
-                    Label {
-                        Text(theme.label)
-                    } icon: {
-                        Image(systemName: "circle.fill").foregroundStyle(theme.color)
-                    }
-                    .tag(theme)
-                }
-            }
+            ThemePicker(selection: $settings.theme)
             Toggle("Hide toolbar while typing", isOn: $settings.autoHideChrome)
             Text("The toolbar fades away as you type and returns when you move the mouse.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -76,9 +70,10 @@ extension GeneralSettings {
     }
 }
 
-private struct TypographySettings: View {
+struct TypographySettings: View {
     @EnvironmentObject private var settings: AppSettings
-    private let families = NSFontManager.shared.availableFontFamilies
+    @ObservedObject private var library = FontLibrary.shared
+    @State private var showFonts = false
 
     private var customSelection: Binding<Color> {
         Binding {
@@ -91,12 +86,18 @@ private struct TypographySettings: View {
     var body: some View {
         Form {
             Section("Font") {
-                Picker("Typeface", selection: $settings.fontChoice) {
-                    ForEach(FontChoice.allCases) { Text($0.label).tag($0) }
-                }
-                if settings.fontChoice == .custom {
-                    Picker("Family", selection: $settings.customFontFamily) {
-                        ForEach(families, id: \.self) { Text($0).tag($0) }
+                LabeledContent("Fonts") {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(FontResolver.displayName(settings.fontToken(.body)))
+                            Text("Headings: \(settings.headingFontFamily.isEmpty ? "Same as body" : FontResolver.displayName(settings.headingFontFamily)) · Code: \(settings.codeFontFamily.isEmpty ? "SF Mono" : FontResolver.displayName(settings.codeFontFamily))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Choose…") { showFonts = true }
+                            .popover(isPresented: $showFonts, arrowEdge: .trailing) {
+                                FontPicker().environmentObject(settings)
+                            }
                     }
                 }
                 LabeledContent("Size") {
@@ -113,6 +114,25 @@ private struct TypographySettings: View {
                 }
                 Toggle("Space between paragraphs", isOn: $settings.paragraphSpacing)
             }
+            Section {
+                LabeledContent("Folder") {
+                    HStack {
+                        Text((settings.fontCataloguePath as NSString).abbreviatingWithTildeInPath)
+                            .lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                        Button("Choose…", action: chooseCatalogue)
+                        Button { library.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                            .help("Read the folder again")
+                            .disabled(library.isScanning)
+                    }
+                }
+                Text(catalogueStatus).font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Text("Font Catalogue")
+            } footer: {
+                Text("Type reads the fonts in this folder and offers them alongside the fonts installed on your Mac. The folder is never changed and nothing is installed.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Layout") {
                 Picker("Text width", selection: $settings.textWidth) {
                     ForEach(TextWidth.allCases) { Text($0.label).tag($0) }
@@ -121,12 +141,7 @@ private struct TypographySettings: View {
                     ForEach(WritingDirection.allCases) { Text($0.label).tag($0) }
                 }
             }
-            Section("Markup") {
-                Toggle("Hide Markdown syntax", isOn: $settings.hideSyntax)
-                Text("Shows formatting without the raw **, ## and > markers. Use the toolbar, menus or shortcuts to format.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Toggle("Dim Markdown syntax", isOn: $settings.dimSyntax)
-                    .disabled(settings.hideSyntax)
+            Section("Comments") {
                 Picker("Comment color", selection: $settings.commentTint) {
                     ForEach(CommentTint.allCases) { tint in
                         Label { Text(tint.label) } icon: { Image(systemName: "circle.fill").foregroundStyle(Color(nsColor: tint.nsColor)) }
@@ -137,7 +152,7 @@ private struct TypographySettings: View {
             Section("Cursor") {
                 Picker("Caret color", selection: $settings.caretColor) {
                     ForEach(CaretColor.allCases) { c in
-                        Label { Text(c.label) } icon: { Image(systemName: "circle.fill").foregroundStyle(Color(nsColor: c.nsColor)) }
+                        Label { Text(c.label) } icon: { Image(systemName: "circle.fill").foregroundStyle(Color(nsColor: c.nsColor(theme: settings.theme))) }
                             .tag(c)
                     }
                 }
@@ -150,7 +165,7 @@ private struct TypographySettings: View {
             Section("Selection") {
                 Picker("Selection color", selection: $settings.selectionColor) {
                     ForEach(SelectionColor.allCases.filter { $0 != .custom }) { c in
-                        Label { Text(c.label) } icon: { Image(systemName: "circle.fill").foregroundStyle(Color(nsColor: c.swatch)) }
+                        Label { Text(c.label) } icon: { Image(systemName: "circle.fill").foregroundStyle(Color(nsColor: c.swatch(theme: settings.theme))) }
                             .tag(c)
                     }
                     Divider()
@@ -159,10 +174,31 @@ private struct TypographySettings: View {
                 if settings.selectionColor == .custom {
                     ColorPicker("Custom color", selection: customSelection, supportsOpacity: true)
                 }
-                SelectionPreview(color: settings.selectionColor.nsColor(custom: settings.selectionCustomHex))
+                SelectionPreview(color: settings.selectionColor.nsColor(custom: settings.selectionCustomHex, theme: settings.theme))
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+extension TypographySettings {
+    var catalogueStatus: String {
+        if library.isScanning { return "Reading fonts…" }
+        if !library.folderFound { return "Folder not found. Fonts chosen from it fall back to the system font until it's back." }
+        return "\(library.families.count) families"
+    }
+
+    func chooseCatalogue() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Folder"
+        panel.message = "Choose the folder that holds your font families (one folder per family)."
+        panel.directoryURL = URL(fileURLWithPath: settings.fontCataloguePath)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        settings.fontCataloguePath = url.path
+        library.refresh(path: url.path)
     }
 }
 
@@ -214,7 +250,7 @@ private struct SoundSettings: View {
                         } label: {
                             Label("Preview", systemImage: "play.fill").labelStyle(.iconOnly)
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
                         .help("Preview \(profile.label)")
                     }
                     .contentShape(.rect)
@@ -269,5 +305,92 @@ private struct SelectionPreview: View {
             }
             .font(.system(.body, design: .serif))
         }
+    }
+}
+
+// MARK: - Theme picker
+
+/// Every theme as a small page, its Light half beside its Dark half, so you can see a theme before you pick it.
+struct ThemePicker: View {
+    @Binding var selection: PaperTheme
+
+    private let columns = [GridItem(.adaptive(minimum: 96, maximum: 120), spacing: 12)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Theme")
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+                ForEach(PaperTheme.allCases) { theme in
+                    ThemeTile(theme: theme, selected: theme == selection) {
+                        withAnimation(.easeOut(duration: 0.18)) { selection = theme }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct ThemeTile: View {
+    let theme: PaperTheme
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                HStack(spacing: 0) {
+                    ThemeSample(theme: theme, dark: false)
+                    ThemeSample(theme: theme, dark: true)
+                }
+                .frame(height: 58)
+                .clipShape(.rect(cornerRadius: 9, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(.separator, lineWidth: 0.5)
+                }
+                .padding(3)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: 2)
+                        .opacity(selected ? 1 : 0)
+                }
+                .scaleEffect(hovering && !selected && !Motion.reduced ? 1.03 : 1)
+                Text(theme.label)
+                    .font(.callout.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? .primary : .secondary)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hovering = h } }
+        .accessibilityLabel(theme.label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// One half of a theme tile: the page with a line of ink, a link and a checked box.
+private struct ThemeSample: View {
+    let theme: PaperTheme
+    let dark: Bool
+
+    private func color(_ c: NSColor) -> Color { Color(nsColor: c.resolved(dark: dark)) }
+
+    var body: some View {
+        let p = theme.palette
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Aa")
+                .font(.system(size: 15, weight: .semibold, design: .serif))
+                .foregroundStyle(color(p.ink))
+            Capsule().fill(color(p.muted).opacity(0.55)).frame(width: 26, height: 3)
+            HStack(spacing: 3) {
+                RoundedRectangle(cornerRadius: 2).fill(color(p.accent)).frame(width: 7, height: 7)
+                Capsule().fill(color(p.accent)).frame(width: 16, height: 3)
+            }
+        }
+        .padding(.leading, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(color(p.page))
     }
 }

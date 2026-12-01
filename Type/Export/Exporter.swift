@@ -77,25 +77,33 @@ enum Exporter {
         case .plainText:
             try Data(DocumentAnalysis.plainText(markdown).utf8).write(to: url, options: .atomic)
         case .html:
-            let html = embedImages(htmlDocument(markdown: markdown, title: title, fontChoice: fontChoice, customFamily: customFamily), baseURL: baseURL)
+            let diagrams = await DiagramExport.drawing(markdown, target: .screen, fontChoice: fontChoice, customFamily: customFamily)
+            let html = diagrams(embedImages(htmlDocument(markdown: markdown, title: title, fontChoice: fontChoice, customFamily: customFamily), baseURL: baseURL))
             try Data(html.utf8).write(to: url, options: .atomic)
         case .word, .rtf:
-            let attributed = try attributedString(markdown: markdown, title: title, baseURL: baseURL, fontChoice: fontChoice, customFamily: customFamily)
+            let diagrams = await DiagramExport.drawing(markdown, target: .richText, fontChoice: fontChoice, customFamily: customFamily)
+            let attributed = try attributedString(markdown: markdown, title: title, baseURL: baseURL, fontChoice: fontChoice, customFamily: customFamily,
+                                                  diagrams: diagrams)
             let type: NSAttributedString.DocumentType = format == .word ? .officeOpenXML : .rtf
-            let data = try attributed.data(from: NSRange(location: 0, length: attributed.length), documentAttributes: [
-                .documentType: type, .title: title,
+            // AppKit's writers drop pictures, so they go back in after writing.
+            let (marked, pictures) = RichTextPictures.mark(attributed)
+            let data = try marked.data(from: NSRange(location: 0, length: marked.length), documentAttributes: [
+                .documentType: type, .title: title, .paperSize: NSPrintInfo.shared.paperSize,
                 .topMargin: pageMargin, .bottomMargin: pageMargin, .leftMargin: pageMargin, .rightMargin: pageMargin,
             ])
-            try data.write(to: url, options: .atomic)
+            let withPictures = format == .word ? RichTextPictures.embed(pictures, inDocx: data) : RichTextPictures.embed(pictures, inRTF: data)
+            try withPictures.write(to: url, options: .atomic)
         case .pdf:
-            let html = embedImages(htmlDocument(markdown: markdown, title: title, fontChoice: fontChoice, customFamily: customFamily, target: .paged), baseURL: baseURL)
+            let diagrams = await DiagramExport.drawing(markdown, target: .paged, fontChoice: fontChoice, customFamily: customFamily)
+            let html = diagrams(embedImages(htmlDocument(markdown: markdown, title: title, fontChoice: fontChoice, customFamily: customFamily, target: .paged), baseURL: baseURL))
             try await PagedPrinter.run(html: html, title: title, destination: .file(url))
         }
     }
 
     static func print(markdown: String, title: String, baseURL: URL?, fontChoice: FontChoice, customFamily: String, window: NSWindow?) {
-        let html = embedImages(htmlDocument(markdown: markdown, title: title, fontChoice: fontChoice, customFamily: customFamily, target: .paged), baseURL: baseURL)
         Task { @MainActor in
+            let diagrams = await DiagramExport.drawing(markdown, target: .paged, fontChoice: fontChoice, customFamily: customFamily)
+            let html = diagrams(embedImages(htmlDocument(markdown: markdown, title: title, fontChoice: fontChoice, customFamily: customFamily, target: .paged), baseURL: baseURL))
             do {
                 try await PagedPrinter.run(html: html, title: title, destination: .printer(window))
             } catch {
@@ -113,7 +121,26 @@ enum Exporter {
     /// 0.75 in, a comfortable page margin that doesn't waste the page.
     static let pageMargin: CGFloat = 54
 
-    private static func cssFontStack(_ choice: FontChoice, _ family: String, target: HTMLTarget) -> String {
+    /// `@font-face` rules carrying the regular, bold and italic faces of catalogue families (installed and
+    /// built-in fonts need none). Each font file is embedded once.
+    static func embeddedFontCSS(_ tokens: [String]) -> String {
+        var rules = ""
+        var seen = Set<String>()
+        for token in tokens where !token.isEmpty && !seen.contains("family:" + token) {
+            seen.insert("family:" + token)
+            guard let family = FontCatalogue.family(named: token) else { continue }
+            for (weight, italic) in [(400, false), (700, false), (400, true), (700, true)] {
+                guard let face = family.face(weight: weight, italic: italic), !seen.contains(face.path),
+                      let data = FileManager.default.contents(atPath: face.path) else { continue }
+                seen.insert(face.path)
+                let otf = face.path.lowercased().hasSuffix(".otf")
+                rules += "@font-face { font-family: \"\(token)\"; src: url(data:\(otf ? "font/otf" : "font/ttf");base64,\(data.base64EncodedString())) format(\"\(otf ? "opentype" : "truetype")\"); font-weight: \(face.weight); font-style: \(face.italic ? "italic" : "normal"); }\n"
+            }
+        }
+        return rules
+    }
+
+    static func cssFontStack(_ choice: FontChoice, _ family: String, target: HTMLTarget) -> String {
         // System design fonts (New York, SF Rounded) aren't addressable by name
         // in AppKit's HTML importer, so rich text uses installed families.
         if target == .richText {
@@ -134,10 +161,24 @@ enum Exporter {
         }
     }
 
-    static func htmlDocument(markdown: String, title: String, fontChoice: FontChoice, customFamily: String, target: HTMLTarget = .screen) -> String {
+    static func htmlDocument(markdown: String, title: String, fontChoice: FontChoice, customFamily: String, target: HTMLTarget = .screen,
+                             headingFamily: String = AppSettings.shared.headingFontFamily,
+                             codeFamily: String = AppSettings.shared.codeFontFamily) -> String {
         let font = cssFontStack(fontChoice, customFamily, target: target)
-        let mono = target == .richText ? "Menlo, monospace" : "ui-monospace, \"SF Mono\", Menlo, monospace"
-        var body = MarkdownHTML.render(markdown)
+        var mono = target == .richText ? "Menlo, monospace" : "ui-monospace, \"SF Mono\", Menlo, monospace"
+        if !codeFamily.isEmpty { mono = "\"\(codeFamily)\", " + mono }
+        // Heading and code families, and catalogue fonts embedded so PDFs and web pages show them on any Mac.
+        var fontCSS = ""
+        if !headingFamily.isEmpty {
+            let stack = headingFamily.hasPrefix(FontResolver.systemPrefix)
+                ? cssFontStack(FontChoice(rawValue: String(headingFamily.dropFirst(FontResolver.systemPrefix.count))) ?? .serif, "", target: target)
+                : "\"\(headingFamily)\", \(font)"
+            fontCSS += "h1, h2, h3, h4, h5, h6 { font-family: \(stack); }\n"
+        }
+        if target != .richText {
+            fontCSS = embeddedFontCSS([fontChoice == .custom ? customFamily : "", headingFamily, codeFamily]) + fontCSS
+        }
+        var body = MarkdownHTML.render(markdown, boards: target != .richText)
         if target == .paged {
             // Disabled form controls print faintly; draw the boxes with CSS instead.
             body = body.replacingOccurrences(of: "<input type=\"checkbox\" disabled checked>", with: "<span class=\"box on\"></span>")
@@ -160,11 +201,13 @@ enum Exporter {
             """
         case .paged:
             css = """
-            @page { margin: 0; }
+            @page { margin: \(Int(pageMargin))pt; }
             html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
             body { margin: 0; font-family: \(font); font-size: 11.5pt; line-height: 1.55; color: #1d1d1f; -webkit-font-smoothing: antialiased; }
-            h1, h2, h3, h4, h5, h6, tr, img, pre, blockquote { break-inside: avoid; }
-            h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+            h1, h2, h3, h4, h5, h6, table, tr, img, pre, blockquote { break-inside: avoid; page-break-inside: avoid; }
+            h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; }
+            p { orphans: 2; widows: 2; }
+            img { max-height: 95vh; width: auto; object-fit: contain; }
             \(sharedCSS(mono: mono))
             body > :first-child { margin-top: 0; }
             """
@@ -193,6 +236,7 @@ enum Exporter {
         <title>\(MarkdownHTML.escape(title))</title>
         <style>
         \(css)
+        \(fontCSS)
         </style></head>
         <body>
         \(body)
@@ -222,6 +266,7 @@ enum Exporter {
         pre { background: #f2f2f4; padding: 0.8em 1em; border-radius: 8px; overflow-x: auto; line-height: 1.4; white-space: pre-wrap; }
         pre code { background: none; padding: 0; font-size: 0.86em; }
         img { max-width: 100%; height: auto; border-radius: 6px; }
+        \(MarkdownHTML.boardCSS)
         table { border-collapse: collapse; width: auto; max-width: 100%; }
         th, td { border: 1px solid #d1d1d6; padding: 0.4em 0.75em; text-align: left; vertical-align: top; }
         th { background: #f5f5f7; font-weight: 600; }
@@ -253,8 +298,9 @@ enum Exporter {
         return out + ns.substring(from: last)
     }
 
-    static func attributedString(markdown: String, title: String, baseURL: URL?, fontChoice: FontChoice, customFamily: String) throws -> NSAttributedString {
-        let html = htmlDocument(markdown: markdown, title: title, fontChoice: fontChoice, customFamily: customFamily, target: .richText)
+    static func attributedString(markdown: String, title: String, baseURL: URL?, fontChoice: FontChoice, customFamily: String,
+                                 diagrams: (String) -> String = { $0 }) throws -> NSAttributedString {
+        let html = diagrams(htmlDocument(markdown: markdown, title: title, fontChoice: fontChoice, customFamily: customFamily, target: .richText))
         var options: [NSAttributedString.DocumentReadingOptionKey: Any] = [
             .documentType: NSAttributedString.DocumentType.html,
             .characterEncoding: String.Encoding.utf8.rawValue,

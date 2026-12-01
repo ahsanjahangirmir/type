@@ -11,6 +11,9 @@ extension NSAttributedString.Key {
     static let typeHeading = NSAttributedString.Key("TypeHeading")
     /// Syntax characters that produce no glyphs ("Hide Markdown syntax").
     static let typeHidden = NSAttributedString.Key("TypeHidden")
+    /// Whole lines that take no room at all: the source of a block drawn by a view of its own
+    /// (a diagram, a board) after its first line. See `TypeTextView.isCollapsed(_:)`.
+    static let typeCollapsed = NSAttributedString.Key("TypeCollapsed")
     /// Hidden line prefixes (`## `, `> `, `- `); Backspace after one removes it whole.
     static let typeHiddenPrefix = NSAttributedString.Key("TypeHiddenPrefix")
     /// Replacement glyph (String) drawn instead of the character, e.g. "•" for "-".
@@ -30,10 +33,44 @@ extension NSAttributedString.Key {
     static let typeCodeBlock = NSAttributedString.Key("TypeCodeBlock")
     /// Table rows; value is an `NSValue` holding the whole table's range.
     static let typeTable = NSAttributedString.Key("TypeTable")
+    /// The column borders of a table (a `TableLayout`), over the whole table.
+    static let typeTableLayout = NSAttributedString.Key("TypeTableLayout")
+    /// Extra advance (CGFloat) a table cell's last character carries to fill the
+    /// cell when no whitespace follows it. The caret after it is drawn without it.
+    static let typeTableFill = NSAttributedString.Key("TypeTableFill")
+}
+
+/// Where a table's column borders are, measured from the start of each row's line.
+final class TableLayout: NSObject {
+    let borders: [CGFloat]
+    init(borders: [CGFloat]) { self.borders = borders }
+    override func isEqual(_ object: Any?) -> Bool { (object as? TableLayout)?.borders == borders }
+    override var hash: Int { borders.count }
+}
+
+/// One cell of a table row, as offsets into the row's text.
+struct TableCell: Equatable {
+    /// The cell's left border.
+    var pipe: Int
+    /// Between this border and the next one (or the end of the row).
+    var segment: NSRange
+    /// Whitespace before the text (in an empty cell: before its caret position).
+    var lead: NSRange
+    /// The trimmed text. In an empty cell, zero-length at the one place the caret goes.
+    var content: NSRange
+    /// Whitespace after the text.
+    var trail: NSRange
+    /// Whether a border closes the cell.
+    var closed: Bool
+
+    func offset(by delta: Int) -> TableCell {
+        func o(_ r: NSRange) -> NSRange { NSRange(location: r.location + delta, length: r.length) }
+        return TableCell(pipe: pipe + delta, segment: o(segment), lead: o(lead), content: o(content), trail: o(trail), closed: closed)
+    }
 }
 
 enum AtomicKind: String {
-    case image, rule, fence, tableDivider
+    case image, rule, fence, tableDivider, board, diagram
 }
 
 /// A Markdown image that sits alone on its line and is rendered as a block.
@@ -77,11 +114,28 @@ struct BlockRanges: Equatable {
         return code.contains { NSIntersectionRange($0, probe).length > 0 }
             || comments.contains { NSIntersectionRange($0, probe).length > 0 }
     }
+
+    /// Whether these blocks (after an edit at `edit` that changed the length by `delta`) are
+    /// `old`'s blocks: those before the edit as they were, those after it moved by `delta`,
+    /// and any holding the edit grown or shrunk by `delta` from the same start.
+    func sameBlocks(as old: BlockRanges, afterEditing edit: NSRange, delta: Int) -> Bool {
+        func same(_ new: [NSRange], _ old: [NSRange]) -> Bool {
+            guard new.count == old.count else { return false }
+            return zip(new, old).allSatisfy { n, o in
+                if NSMaxRange(n) < edit.location { return n == o }
+                if n.location > NSMaxRange(edit) { return n == o.offset(by: delta) }
+                // The block being typed in: same start (its opening line untouched), new length.
+                return n.location == o.location && n.length == o.length + delta && n.location < edit.location && NSMaxRange(edit) <= NSMaxRange(n)
+            }
+        }
+        // Tables are restyled whole by the styler whenever an edit touches one.
+        return same(code, old.code) && same(comments, old.comments)
+    }
 }
 
 /// Live Markdown styling: headings, emphasis, lists, quotes, code, links,
 /// comments and tables are styled in place. Syntax is either shown quietly
-/// or hidden entirely (`hideSyntax`).
+/// hidden entirely.
 final class MarkdownStyler {
     private(set) var config: EditorConfig
     private var fontCache: [String: NSFont] = [:]
@@ -90,63 +144,71 @@ final class MarkdownStyler {
     var columnWidth: CGFloat = 700
     /// Resolves an image path from the Markdown source to a loaded image.
     var imageProvider: ((String) -> NSImage?)?
+    /// Whether a page link finds its page (see MarkdownStyler+PageLinks); nil treats every link as found.
+    var pageLinkExists: ((PageLink) -> Bool)?
+    /// The room a board takes, from its place among the page's boards and its source (see MarkdownStyler+Board).
+    var boardHeightProvider: ((Int, String) -> CGFloat)?
+    /// The size a diagram's code is drawn at on the page (see MarkdownStyler+Diagrams); nil draws no diagrams.
+    var diagramSize: ((String) -> CGSize)?
+    /// Whether the diagram fenced at this location shows its code instead.
+    var diagramShowsCode: ((Int) -> Bool)?
 
     init(config: EditorConfig) { self.config = config }
 
     func update(config: EditorConfig) {
-        if config.fontChoice != self.config.fontChoice || config.customFontFamily != self.config.customFontFamily || config.fontSize != self.config.fontSize {
+        if config.fontChoice != self.config.fontChoice || config.customFontFamily != self.config.customFontFamily || config.fontSize != self.config.fontSize
+            || config.headingFamily != self.config.headingFamily || config.codeFamily != self.config.codeFamily || config.bodyWeight != self.config.bodyWeight
+            || config.fontCatalogueVersion != self.config.fontCatalogueVersion {
             fontCache.removeAll()
         }
         self.config = config
     }
 
-    private var hide: Bool { config.hideSyntax }
-
     // MARK: Fonts
 
-    func font(scale: CGFloat = 1, bold: Bool = false, italic: Bool = false, mono: Bool = false) -> NSFont {
+    func font(scale: CGFloat = 1, bold: Bool = false, italic: Bool = false, mono: Bool = false, heading: Bool = false) -> NSFont {
         let size = (config.fontSize * scale).rounded()
-        let key = "\(size)-\(bold)-\(italic)-\(mono)"
+        let key = "\(size)-\(bold)-\(italic)-\(mono)-\(heading)"
         if let f = fontCache[key] { return f }
+        // A chosen heading or code family: bold and italic come from the family's own faces.
+        if mono, !config.codeFamily.isEmpty, let code = FontResolver.font(config.codeFamily, size: size * 0.9) {
+            let f = FontResolver.convert(code, bold: bold, italic: italic)
+            fontCache[key] = f
+            return f
+        }
+        if heading, !config.headingFamily.isEmpty, let head = FontResolver.font(config.headingFamily, size: size) {
+            let f = FontResolver.convert(head, bold: bold, italic: italic)
+            fontCache[key] = f
+            return f
+        }
         var base: NSFont
         if mono {
             base = .monospacedSystemFont(ofSize: size * 0.9, weight: bold ? .semibold : .regular)
         } else {
-            base = Self.baseFont(choice: config.fontChoice, family: config.customFontFamily, size: size)
+            base = Self.baseFont(choice: config.fontChoice, family: config.customFontFamily, weight: config.bodyWeight, size: size)
         }
-        var traits = base.fontDescriptor.symbolicTraits
-        if bold { traits.insert(.bold) }
-        if italic { traits.insert(.italic) }
-        if traits != base.fontDescriptor.symbolicTraits {
-            let desc = base.fontDescriptor.withSymbolicTraits(traits)
-            base = NSFont(descriptor: desc, size: base.pointSize) ?? base
-        }
+        base = FontResolver.adding(bold: bold, italic: italic, to: base)
         fontCache[key] = base
         return base
     }
 
-    static func baseFont(choice: FontChoice, family: String, size: CGFloat) -> NSFont {
-        let system = NSFont.systemFont(ofSize: size)
-        switch choice {
-        case .serif:
-            return system.fontDescriptor.withDesign(.serif).flatMap { NSFont(descriptor: $0, size: size) } ?? system
-        case .rounded:
-            return system.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? system
-        case .sans:
-            return system
-        case .mono:
-            return .monospacedSystemFont(ofSize: size, weight: .regular)
-        case .custom:
-            return NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: size) ?? system
+    /// The body font. A family that can't be found (a catalogue font whose folder moved, say)
+    /// falls back to the system font; the choice is kept for when it is back.
+    static func baseFont(choice: FontChoice, family: String, weight: BodyWeight = .regular, size: CGFloat) -> NSFont {
+        if choice == .custom {
+            return FontResolver.font(family, weight: weight, size: size) ?? .systemFont(ofSize: size, weight: weight.system)
         }
+        return FontResolver.systemFont(choice, weight: weight, size: size)
     }
 
     // MARK: Colors
 
-    var textColor: NSColor { .labelColor }
-    var syntaxColor: NSColor { config.dimSyntax ? .tertiaryLabelColor : .secondaryLabelColor }
-    var accentColor: NSColor { .controlAccentColor }
-    var codeBackground: NSColor { NSColor.labelColor.dynamicAlpha(0.06) }
+    var palette: ThemePalette { config.theme.palette }
+    var textColor: NSColor { palette.ink }
+    var syntaxColor: NSColor { palette.syntax }
+    var mutedColor: NSColor { palette.muted }
+    var accentColor: NSColor { palette.accent }
+    var codeBackground: NSColor { palette.code }
     var commentColor: NSColor { config.commentTint.nsColor }
 
     // MARK: Paragraph style
@@ -180,14 +242,23 @@ final class MarkdownStyler {
     private static let fenceRegex = try! NSRegularExpression(
         pattern: #"^[ \t]*(`{3,}|~{3,})[^\n]*(?:\n(?:[\s\S]*?\n)?[ \t]*\1[ \t]*(?=\n|\z)|[\s\S]*\z)"#,
         options: [.anchorsMatchLines])
-    private static let commentRegex = try! NSRegularExpression(pattern: #"<!--[\s\S]*?(?:-->|\z)"#)
+    private static let commentRegex = try! NSRegularExpression(pattern: #"(?<!\\)<!--[\s\S]*?(?:-->|\z)"#)
 
     static func scanBlocks(_ ns: NSString) -> BlockRanges {
         let all = NSRange(location: 0, length: ns.length)
-        let code = fenceRegex.matches(in: ns as String, range: all).map(\.range)
-        let comments = commentRegex.matches(in: ns as String, range: all).map(\.range)
-            .filter { c in !code.contains { NSIntersectionRange($0, c).length > 0 } }
-        let tables = tableRegex.matches(in: ns as String, range: all).map(\.range).filter { t in
+        // Regex scans of a long document cost milliseconds per keystroke. One pass over
+        // the characters rules out fences and comments, and finds table lines directly.
+        var chars = [unichar](repeating: 0, count: ns.length)
+        ns.getCharacters(&chars, range: all)
+        var hasFence = false, hasComment = false
+        for (i, c) in chars.enumerated() {
+            if c == 0x60 || c == 0x7E { hasFence = true }  // ` ~
+            else if c == 0x3C, i + 3 < chars.count, chars[i + 1] == 0x21, chars[i + 2] == 0x2D, chars[i + 3] == 0x2D { hasComment = true }
+        }
+        let code = hasFence ? fenceRegex.matches(in: ns as String, range: all).map(\.range) : []
+        let comments = hasComment ? commentRegex.matches(in: ns as String, range: all).map(\.range)
+            .filter { c in !code.contains { NSIntersectionRange($0, c).length > 0 } } : []
+        let tables = pipeLineBlocks(chars).filter { t in
             guard !code.contains(where: { NSIntersectionRange($0, t).length > 0 }) else { return false }
             let lines = ns.substring(with: t).components(separatedBy: "\n")
             return lines.count >= 2 && MDPattern.tableDivider.firstMatch(in: lines[1], range: NSRange(location: 0, length: (lines[1] as NSString).length)) != nil
@@ -195,7 +266,29 @@ final class MarkdownStyler {
         return BlockRanges(code: code, comments: comments, tables: tables)
     }
 
-    private static let tableRegex = try! NSRegularExpression(pattern: #"^[ \t]*\|[^\n]*(?:\n[ \t]*\|[^\n]*)*"#, options: [.anchorsMatchLines])
+    /// Runs of consecutive lines whose first non-blank character is `|`
+    /// (without the final newline): the candidates for tables.
+    private static func pipeLineBlocks(_ chars: [unichar]) -> [NSRange] {
+        var blocks: [NSRange] = []
+        var start: Int?, end = 0
+        var i = 0
+        while i < chars.count {
+            var j = i
+            while j < chars.count, chars[j] == 0x20 || chars[j] == 0x09 { j += 1 }
+            var lineEnd = j
+            while lineEnd < chars.count, chars[lineEnd] != 0x0A { lineEnd += 1 }
+            if j < chars.count, chars[j] == 0x7C {
+                if start == nil { start = i }
+                end = lineEnd
+            } else if let s = start {
+                blocks.append(NSRange(location: s, length: end - s))
+                start = nil
+            }
+            i = lineEnd + 1
+        }
+        if let s = start { blocks.append(NSRange(location: s, length: end - s)) }
+        return blocks
+    }
 
     // MARK: Styling
 
@@ -203,12 +296,21 @@ final class MarkdownStyler {
     func style(_ storage: NSTextStorage, range requested: NSRange? = nil, blocks: BlockRanges) {
         let ns = storage.string as NSString
         let full = NSRange(location: 0, length: ns.length)
-        var range = requested.map { ns.paragraphRange(for: NSIntersectionRange($0, full)) } ?? full
+        // Clamped by hand: NSIntersectionRange makes an empty range at the very end (a deletion there)
+        // {0, 0}, which restyled the first line instead of the last and so laid the whole page out again.
+        var range = requested.map { r -> NSRange in
+            let location = min(max(0, r.location), full.length)
+            return ns.paragraphRange(for: NSRange(location: location, length: min(max(0, r.length), full.length - location)))
+        } ?? full
         if range.location == NSNotFound { range = full }
+        // A list item's spacing depends on the line after it, so restyle the line above too.
+        if range.location > 0 { range = NSUnionRange(range, ns.paragraphRange(for: NSRange(location: range.location - 1, length: 0))) }
         // Column widths depend on every row, so a table is always restyled whole.
         let probe = NSRange(location: max(0, range.location - 1), length: min(full.length - max(0, range.location - 1), range.length + 2))
         let tables = blocks.tables.filter { NSIntersectionRange($0, probe).length > 0 || NSLocationInRange(range.location, $0) }
         for t in tables { range = NSUnionRange(range, ns.paragraphRange(for: t)) }
+        let boards = BoardScanner.blocks(in: ns, comments: blocks.comments)
+        range = expandedOverBoards(range, boards: boards, in: ns)
 
         storage.beginEditing()
         storage.setAttributes(baseAttributes, range: range)
@@ -217,29 +319,46 @@ final class MarkdownStyler {
             self.styleLine(storage, ns: ns, line: line, enclosing: enclosing, blocks: blocks)
         }
         for t in tables { alignTable(storage, ns: ns, table: t) }
+        spaceAfterCodeBlocks(storage, ns: ns, range: range, blocks: blocks)
 
         for comment in blocks.comments where NSIntersectionRange(comment, range).length > 0 {
             let r = NSIntersectionRange(comment, range)
             storage.addAttributes([
-                .foregroundColor: commentColor.dynamicBlend(0.25, with: .labelColor),
+                .foregroundColor: commentColor.dynamicBlend(0.25, with: textColor),
                 .backgroundColor: commentColor.dynamicAlpha(0.12),
                 .typeComment: true,
             ], range: r)
             addTraits(storage, r, italic: true)
-            if hide {
-                if NSLocationInRange(comment.location, range) { hideRange(storage, NSRange(location: comment.location, length: 4)) }
-                let end = NSMaxRange(comment)
-                if comment.length >= 7, ns.substring(with: NSRange(location: end - 3, length: 3)) == "-->", NSLocationInRange(end - 1, range) {
-                    hideRange(storage, NSRange(location: end - 3, length: 3))
-                }
+            if NSLocationInRange(comment.location, range) { hideRange(storage, NSRange(location: comment.location, length: 4)) }
+            let end = NSMaxRange(comment)
+            if comment.length >= 7, ns.substring(with: NSRange(location: end - 3, length: 3)) == "-->", NSLocationInRange(end - 1, range) {
+                hideRange(storage, NSRange(location: end - 3, length: 3))
             }
         }
+        styleBoards(storage, ns: ns, range: range, boards: boards)
         storage.endEditing()
+    }
+
+    /// The line after a code block keeps the gap a paragraph leaves after itself: the block's
+    /// hidden closing fence has none, so without this the next line sits right under the block.
+    private func spaceAfterCodeBlocks(_ s: NSTextStorage, ns: NSString, range: NSRange, blocks: BlockRanges) {
+        guard config.paragraphSpacing else { return }
+        let gap = config.fontSize * 0.5
+        for block in blocks.code where s.attribute(.typeCodeBlock, at: block.location, effectiveRange: nil) != nil {
+            let end = NSMaxRange(block)
+            let next = end + 1
+            guard end < ns.length, ns.character(at: end) == 10, next < ns.length, NSLocationInRange(next, range) else { continue }
+            let current = (s.attribute(.paragraphStyle, at: next, effectiveRange: nil) as? NSParagraphStyle) ?? paragraphStyle()
+            guard current.paragraphSpacingBefore < gap, let p = current.mutableCopy() as? NSMutableParagraphStyle else { continue }
+            p.paragraphSpacingBefore = gap
+            s.addAttribute(.paragraphStyle, value: p, range: NSIntersectionRange(ns.paragraphRange(for: NSRange(location: next, length: 0)), range))
+        }
     }
 
     private func styleLine(_ s: NSTextStorage, ns: NSString, line: NSRange, enclosing: NSRange, blocks: BlockRanges) {
         // Fenced code blocks
         if let block = blocks.code.first(where: { NSIntersectionRange($0, enclosing).length > 0 || NSLocationInRange(line.location, $0) }) {
+            if styleDiagramLine(s, ns: ns, line: line, enclosing: enclosing, block: block) { return }
             s.addAttributes([.font: font(mono: true), .backgroundColor: codeBackground, .typeCode: true,
                              .typeCodeBlock: true, .paragraphStyle: tightParagraphStyle], range: enclosing)
             let text = ns.substring(with: line)
@@ -247,30 +366,22 @@ final class MarkdownStyler {
             let isFence = line.location == block.location || ((trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")) && NSMaxRange(line) >= NSMaxRange(block) - 1)
             if isFence {
                 s.addAttribute(.foregroundColor, value: syntaxColor, range: line)
-                if hide {
-                    hideRange(s, line)
-                    if line.length > 0 { s.addAttribute(.typeAtomic, value: AtomicKind.fence.rawValue, range: line) }
-                    let p = NSMutableParagraphStyle()
-                    p.lineHeightMultiple = 0.45
-                    s.addAttribute(.paragraphStyle, value: p, range: enclosing)
-                }
+                hideRange(s, line)
+                if line.length > 0 { s.addAttribute(.typeAtomic, value: AtomicKind.fence.rawValue, range: line) }
+                let p = NSMutableParagraphStyle()
+                p.lineHeightMultiple = 0.45
+                s.addAttribute(.paragraphStyle, value: p, range: enclosing)
             }
             return
         }
-        guard line.length > 0 else {
-            // Blank separator lines: keep them short so Markdown's blank lines
-            // plus paragraph spacing don't produce oversized gaps.
-            let p = NSMutableParagraphStyle()
-            p.lineHeightMultiple = 0.55
-            p.baseWritingDirection = config.direction.nsDirection
-            s.addAttribute(.paragraphStyle, value: p, range: enclosing)
-            return
-        }
+        // A blank line is a full body line (base attributes), so the caret sits
+        // exactly where the first character typed on it will appear.
+        guard line.length > 0 else { return }
         let text = ns.substring(with: line)
         let textRange = NSRange(location: 0, length: (text as NSString).length)
         var contentStart = line.location
 
-        // Block images (always rendered, regardless of hideSyntax)
+        // Block images
         if let m = MDPattern.blockImage.firstMatch(in: text, range: textRange), styleImageLine(s, text: text as NSString, match: m, line: line, enclosing: enclosing) {
             return
         }
@@ -281,7 +392,7 @@ final class MarkdownStyler {
             let scales: [CGFloat] = [1.85, 1.5, 1.28, 1.14, 1.05, 1.0]
             let scale = scales[level - 1]
             s.addAttributes([
-                .font: font(scale: scale, bold: true),
+                .font: font(scale: scale, bold: true, heading: true),
                 .paragraphStyle: paragraphStyle(spacingBefore: config.fontSize * (level <= 2 ? 0.9 : 0.5), scale: scale),
                 .typeHeading: level,
             ], range: line)
@@ -293,10 +404,8 @@ final class MarkdownStyler {
         // Horizontal rule
         if MDPattern.rule.firstMatch(in: text, range: textRange) != nil {
             s.addAttributes([.foregroundColor: syntaxColor, .kern: config.fontSize * 0.4], range: line)
-            if hide {
-                hideRange(s, line)
-                s.addAttributes([.typeRule: true, .typeAtomic: AtomicKind.rule.rawValue], range: line)
-            }
+            hideRange(s, line)
+            s.addAttributes([.typeRule: true, .typeAtomic: AtomicKind.rule.rawValue], range: line)
             return
         }
 
@@ -321,18 +430,12 @@ final class MarkdownStyler {
         // Block quotes
         if let m = MDPattern.quote.firstMatch(in: text, range: textRange) {
             let markerRange = NSRange(location: line.location, length: m.range.length)
-            s.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: line)
+            s.addAttribute(.foregroundColor, value: mutedColor, range: line)
             addTraits(s, line, italic: true)
-            if hide {
-                marker(s, markerRange, prefix: true)
-                s.addAttribute(.typeQuoteBar, value: true, range: enclosing)
-                let indent = config.fontSize * 1.1
-                s.addAttribute(.paragraphStyle, value: paragraphStyle(headIndent: indent, firstLineIndent: indent), range: enclosing)
-            } else {
-                s.addAttribute(.foregroundColor, value: accentColor.dynamicAlpha(0.7), range: markerRange)
-                let indent = (ns.substring(with: markerRange) as NSString).size(withAttributes: [.font: font()]).width
-                s.addAttribute(.paragraphStyle, value: paragraphStyle(headIndent: indent), range: enclosing)
-            }
+            marker(s, markerRange, prefix: true)
+            s.addAttribute(.typeQuoteBar, value: true, range: enclosing)
+            let indent = config.fontSize * 1.1
+            s.addAttribute(.paragraphStyle, value: paragraphStyle(headIndent: indent, firstLineIndent: indent), range: enclosing)
             contentStart = NSMaxRange(markerRange)
         }
         // Lists & tasks
@@ -349,32 +452,31 @@ final class MarkdownStyler {
                 let done = (text as NSString).substring(with: m.range(at: 3)).lowercased().contains("x")
                 if done {
                     let rest = NSRange(location: NSMaxRange(markerRange), length: NSMaxRange(line) - NSMaxRange(markerRange))
-                    s.addAttributes([.foregroundColor: NSColor.secondaryLabelColor, .strikethroughStyle: NSUnderlineStyle.single.rawValue], range: rest)
+                    s.addAttributes([.foregroundColor: mutedColor, .strikethroughStyle: NSUnderlineStyle.single.rawValue], range: rest)
                 }
-                if hide {
-                    // "- [ ] " → checkbox glyph: hide the bullet and brackets, draw the box over the middle char.
-                    let indentLen = m.range(at: 1).length
-                    hideRange(s, NSRange(location: line.location + indentLen, length: box.location - line.location - indentLen), prefix: true)
-                    hideRange(s, NSRange(location: box.location, length: 1), prefix: true)
-                    hideRange(s, NSRange(location: box.location + 2, length: 1), prefix: true)
-                    let mid = NSRange(location: box.location + 1, length: 1)
-                    let boxWidth = config.fontSize * 1.25
-                    let charWidth = (ns.substring(with: mid) as NSString).size(withAttributes: [.font: font()]).width
-                    s.addAttributes([.foregroundColor: NSColor.clear, .typeTaskBox: done, .kern: boxWidth - charWidth, .typeHiddenPrefix: true], range: mid)
-                    // The whitespace after "]" belongs to the prefix (caret never lands before it).
-                    let trailing = NSRange(location: box.location + 3, length: max(0, box.length - 3))
-                    s.addAttribute(.typeHiddenPrefix, value: true, range: trailing)
-                    let markerWidth = boxWidth + (ns.substring(with: trailing) as NSString).size(withAttributes: [.font: font()]).width
-                    indentList(s, indent: NSRange(location: line.location, length: m.range(at: 1).length), markerWidth: markerWidth, enclosing: enclosing)
-                    styleInline(s, ns: ns, range: NSRange(location: NSMaxRange(markerRange), length: NSMaxRange(line) - NSMaxRange(markerRange)))
-                    return
-                }
-            } else if hide, "-*+".contains(ns.substring(with: bullet)) {
+                // "- [ ] " → checkbox glyph: hide the bullet and brackets, draw the box over the middle char.
+                let indentLen = m.range(at: 1).length
+                hideRange(s, NSRange(location: line.location + indentLen, length: box.location - line.location - indentLen), prefix: true)
+                hideRange(s, NSRange(location: box.location, length: 1), prefix: true)
+                hideRange(s, NSRange(location: box.location + 2, length: 1), prefix: true)
+                let mid = NSRange(location: box.location + 1, length: 1)
+                let boxWidth = config.fontSize * 1.25
+                let charWidth = (ns.substring(with: mid) as NSString).size(withAttributes: [.font: font()]).width
+                s.addAttributes([.foregroundColor: NSColor.clear, .typeTaskBox: done, .kern: boxWidth - charWidth, .typeHiddenPrefix: true], range: mid)
+                // The whitespace after "]" belongs to the prefix (caret never lands before it).
+                let trailing = NSRange(location: box.location + 3, length: max(0, box.length - 3))
+                s.addAttribute(.typeHiddenPrefix, value: true, range: trailing)
+                let markerWidth = boxWidth + (ns.substring(with: trailing) as NSString).size(withAttributes: [.font: font()]).width
+                indentList(s, indent: NSRange(location: line.location, length: m.range(at: 1).length), markerWidth: markerWidth, enclosing: enclosing)
+                styleInline(s, ns: ns, range: NSRange(location: NSMaxRange(markerRange), length: NSMaxRange(line) - NSMaxRange(markerRange)))
+                return
+            } else if "-*+".contains(ns.substring(with: bullet)) {
                 s.addAttribute(.typeGlyph, value: "•", range: bullet)
                 visiblePrefix = visiblePrefix.replacingOccurrences(of: ns.substring(with: bullet), with: "•")
-                // Give "• " the same width as a checkbox so bullet and task text line up.
+                // Give "• " the width of "1. " so bulleted and numbered text start together, a word-gap
+                // from the bullet (the old checkbox-wide gap read as an extra space).
                 let natural = ((visiblePrefix as NSString).substring(from: m.range(at: 1).length) as NSString).size(withAttributes: [.font: font()]).width
-                let target = config.fontSize * 1.25 + (" " as NSString).size(withAttributes: [.font: font()]).width
+                let target = ("1. " as NSString).size(withAttributes: [.font: font()]).width
                 if target > natural { s.addAttribute(.kern, value: target - natural, range: bullet) }
             }
             let indentLength = m.range(at: 1).length
@@ -408,6 +510,14 @@ final class MarkdownStyler {
         let p = paragraphStyle(headIndent: base + leading + markerWidth, firstLineIndent: base).mutableCopy() as! NSMutableParagraphStyle
         p.tabStops = (1...12).map { NSTextTab(textAlignment: .natural, location: base + CGFloat($0) * level) }
         p.defaultTabInterval = level
+        // Items of one list sit close together, like Word and Notes; the gap comes after the list.
+        let next = NSMaxRange(enclosing)
+        if next < ns.length {
+            let nextLine = ns.lineRange(for: NSRange(location: next, length: 0))
+            if MDPattern.list.firstMatch(in: ns.substring(with: nextLine), range: NSRange(location: 0, length: nextLine.length)) != nil {
+                p.paragraphSpacing = (config.fontSize * 0.2).rounded()
+            }
+        }
         s.addAttribute(.paragraphStyle, value: p, range: enclosing)
     }
 
@@ -440,12 +550,19 @@ final class MarkdownStyler {
     /// Cell padding on each side of a table cell.
     var tableCellPadding: CGFloat { (config.fontSize * 0.6).rounded() }
 
-    private func tableFont(header: Bool) -> NSFont {
-        hide ? font(bold: header) : font(scale: 0.95, bold: header, mono: true)
+    /// Vertical padding above and below the text of each table row.
+    static func tableRowPadding(fontSize: CGFloat) -> CGFloat { (fontSize * 0.42).rounded() }
+
+    private static func width(of text: String, in font: NSFont) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: font]).width
     }
 
-    /// A table row: an even grid when syntax is hidden (pipes become cell
-    /// borders, the `---` row a hairline), aligned columns when it's shown.
+    private func tableFont(header: Bool) -> NSFont {
+        font(bold: header)
+    }
+
+    /// A table row: an even grid (pipes become cell
+    /// borders, the `---` row a hairline).
     private func styleTableRow(_ s: NSTextStorage, ns: NSString, text: String, line: NSRange, enclosing: NSRange, table: NSRange) {
         let isHeader = line.location == table.location
         let isDivider = !isHeader && MDPattern.tableDivider.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
@@ -453,7 +570,7 @@ final class MarkdownStyler {
         let p = NSMutableParagraphStyle()
         p.baseWritingDirection = config.direction.nsDirection
         p.lineBreakMode = .byClipping
-        if isDivider && hide {
+        if isDivider {
             p.minimumLineHeight = 1
             p.maximumLineHeight = 1
             s.addAttribute(.paragraphStyle, value: p, range: enclosing)
@@ -461,19 +578,21 @@ final class MarkdownStyler {
             s.addAttribute(.typeAtomic, value: AtomicKind.tableDivider.rawValue, range: line)
             return
         }
-        if hide {
-            let pad = (config.fontSize * 0.42).rounded()
-            p.paragraphSpacingBefore = pad
-            p.paragraphSpacing = pad
-            p.lineHeightMultiple = 1.05
-        } else {
-            p.lineHeightMultiple = max(1.0, config.lineHeight * 0.9)
-        }
+        let pad = Self.tableRowPadding(fontSize: config.fontSize)
+        p.paragraphSpacingBefore = pad
+        p.paragraphSpacing = pad
+        p.lineHeightMultiple = 1.05
         s.addAttribute(.paragraphStyle, value: p, range: enclosing)
+        let pipeFont = tableFont(header: false)
+        // A hidden pipe is drawn as a space with the pipe's advance: the grid
+        // owns the borders, and no temporary colour (focus dimming, typing
+        // fades) can bring the glyph back.
+        let pipeKern = Self.width(of: "|", in: pipeFont) - Self.width(of: " ", in: pipeFont)
         for i in Self.pipes(in: text) {
             // Same pipe width in every row (a bold header pipe is wider), so borders line up.
-            s.addAttributes([.foregroundColor: hide ? NSColor.clear : syntaxColor, .font: tableFont(header: false)],
-                            range: NSRange(location: line.location + i, length: 1))
+            var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.clear, .font: pipeFont]
+            attributes[.typeGlyph] = " "; attributes[.kern] = pipeKern
+            s.addAttributes(attributes, range: NSRange(location: line.location + i, length: 1))
         }
         if isDivider {
             s.addAttribute(.foregroundColor, value: syntaxColor, range: line)
@@ -485,68 +604,91 @@ final class MarkdownStyler {
     /// Offsets of the cell-border pipes in a table row (escaped `\|` and pipes in code are skipped).
     static func pipes(in row: String) -> [Int] {
         let ns = row as NSString
-        var code: [NSRange] = MDPattern.codeSpan.matches(in: row, range: NSRange(location: 0, length: ns.length)).map(\.range)
-        code = code.filter { $0.length > 0 }
-        var result: [Int] = []
-        for i in 0..<ns.length where ns.character(at: i) == 124 {
-            if i > 0 && ns.character(at: i - 1) == 92 { continue }
-            if code.contains(where: { NSLocationInRange(i, $0) }) { continue }
-            result.append(i)
+        let (escapes, code) = MarkdownEscapes.scan(ns)
+        let escaped = Set(escapes.map { $0 + 1 })
+        return (0..<ns.length).filter { i in
+            ns.character(at: i) == 124 && !escaped.contains(i) && !code.contains { NSLocationInRange(i, $0) }
         }
-        return result
     }
 
-    /// Pads every cell with kerning so the columns line up.
+    /// The cells of a table row (offsets into `row`). Whitespace after the last
+    /// border is not a cell.
+    static func tableCells(inRow row: NSString) -> [TableCell] {
+        let pipes = pipes(in: row as String)
+        var cells: [TableCell] = []
+        for (n, p) in pipes.enumerated() {
+            let closed = n + 1 < pipes.count
+            let end = closed ? pipes[n + 1] : row.length
+            var a = p + 1, b = end
+            while a < b, isBlank(row.character(at: a)) { a += 1 }
+            while b > a, isBlank(row.character(at: b - 1)) { b -= 1 }
+            guard closed || a < b else { continue }
+            let segment = NSRange(location: p + 1, length: end - p - 1)
+            if a == b {
+                // An empty cell: the caret goes after its first space, where typed text starts.
+                let c = segment.location + min(1, segment.length)
+                cells.append(TableCell(pipe: p, segment: segment, lead: NSRange(location: p + 1, length: c - p - 1),
+                                       content: NSRange(location: c, length: 0), trail: NSRange(location: c, length: end - c), closed: closed))
+            } else {
+                cells.append(TableCell(pipe: p, segment: segment, lead: NSRange(location: p + 1, length: a - p - 1),
+                                       content: NSRange(location: a, length: b - a), trail: NSRange(location: b, length: end - b), closed: closed))
+            }
+        }
+        return cells
+    }
+
+    /// Pads every cell with kerning so the columns line up: text starts one
+    /// padding after its left border, and the cell is filled out to its column
+    /// width after the text (on its trailing whitespace when it has some).
     private func alignTable(_ s: NSTextStorage, ns: NSString, table: NSRange) {
         guard NSMaxRange(table) <= ns.length else { return }
-        struct Cell { var lead: NSRange; var content: NSRange; var trail: NSRange; var pipe: Int; var closed: Bool }
-        var rows: [(line: NSRange, divider: Bool, cells: [Cell])] = []
+        var rows: [(line: NSRange, cells: [TableCell])] = []
         var loc = table.location
+        var divider = false
         while loc < NSMaxRange(table) {
             var line = ns.lineRange(for: NSRange(location: loc, length: 0))
             loc = NSMaxRange(line)
             if line.length > 0, ns.character(at: NSMaxRange(line) - 1) == 10 { line.length -= 1 }
-            let text = ns.substring(with: line)
-            let divider = rows.count == 1 && MDPattern.tableDivider.firstMatch(in: text, range: NSRange(location: 0, length: line.length)) != nil
-            let pipes = Self.pipes(in: text)
-            guard !pipes.isEmpty else { rows.append((line, divider, [])); continue }
-            var cells: [Cell] = []
-            for (n, p) in pipes.enumerated() {
-                let end = n + 1 < pipes.count ? pipes[n + 1] : line.length
-                guard end > p + 1 || n + 1 < pipes.count else { continue }
-                var a = p + 1, b = end
-                while a < b, Self.isBlank(ns.character(at: line.location + a)) { a += 1 }
-                while b > a, Self.isBlank(ns.character(at: line.location + b - 1)) { b -= 1 }
-                cells.append(Cell(lead: NSRange(location: line.location + p + 1, length: a - p - 1),
-                                  content: NSRange(location: line.location + a, length: b - a),
-                                  trail: NSRange(location: line.location + b, length: end - b),
-                                  pipe: line.location + p, closed: n + 1 < pipes.count))
+            let text = ns.substring(with: line) as NSString
+            if rows.count == 1, !divider, MDPattern.tableDivider.firstMatch(in: text as String, range: NSRange(location: 0, length: text.length)) != nil {
+                divider = true
+                continue
             }
-            rows.append((line, divider, cells))
+            rows.append((line, Self.tableCells(inRow: text).map { $0.offset(by: line.location) }))
         }
         let columns = rows.map { $0.cells.count }.max() ?? 0
         guard columns > 0 else { return }
         var widths = [CGFloat](repeating: (config.fontSize * 3).rounded(), count: columns)
-        for row in rows where !(row.divider && hide) {
-            for (c, cell) in row.cells.enumerated() where !row.divider || !hide {
+        for row in rows {
+            for (c, cell) in row.cells.enumerated() {
                 widths[c] = max(widths[c], visibleWidth(s, cell.content).rounded(.up))
             }
         }
         let pad = tableCellPadding
-        for row in rows where !(row.divider && hide) {
-            for (c, cell) in row.cells.enumerated() where cell.closed {
-                // Space after the left border, then fill the cell out to its column width.
+        for row in rows {
+            // Indentation before the first border takes no room, so every row starts at the margin.
+            if let first = row.cells.first, first.pipe > row.line.location {
+                for i in row.line.location..<first.pipe { addKern(s, at: i, -visibleWidth(s, NSRange(location: i, length: 1))) }
+            }
+            for (c, cell) in row.cells.enumerated() {
                 addKern(s, at: cell.pipe, pad - visibleWidth(s, cell.lead))
-                let used = visibleWidth(s, cell.content) + visibleWidth(s, cell.trail)
-                let fill = widths[c] + pad - used
-                let tail = NSUnionRange(cell.content, cell.trail)
-                if let last = lastVisibleCharacter(s, in: tail.length > 0 ? tail : cell.lead) {
+                guard cell.closed else { continue }
+                let fill = widths[c] + pad - visibleWidth(s, cell.content) - visibleWidth(s, cell.trail)
+                if let last = lastVisibleCharacter(s, in: cell.trail) {
                     addKern(s, at: last, fill)
                 } else {
-                    addKern(s, at: cell.pipe, fill)
+                    // Nothing between the text (or an empty cell's caret position) and the border: the
+                    // character before carries the fill, and the caret after it is drawn without it.
+                    let carrier = lastVisibleCharacter(s, in: cell.content) ?? lastVisibleCharacter(s, in: cell.lead) ?? cell.pipe
+                    addKern(s, at: carrier, fill)
+                    s.addAttribute(.typeTableFill, value: fill, range: NSRange(location: carrier, length: 1))
                 }
             }
         }
+        let pipeWidth = Self.width(of: "|", in: tableFont(header: false))
+        var borders: [CGFloat] = [(pipeWidth / 2).rounded()]
+        for w in widths { borders.append(borders[borders.count - 1] + pipeWidth + 2 * pad + w) }
+        s.addAttribute(.typeTableLayout, value: TableLayout(borders: borders.map { $0.rounded() }), range: table)
     }
 
     private static func isBlank(_ c: unichar) -> Bool { c == 32 || c == 9 }
@@ -578,84 +720,120 @@ final class MarkdownStyler {
 
     private func styleInline(_ s: NSTextStorage, ns: NSString, range: NSRange) {
         guard range.length > 0 else { return }
-        let str = ns as String
+        let source = ns.substring(with: range)
+        // Escaped characters are hidden behind placeholders so no pattern can use them as syntax.
+        // Page links too: they are styled on their own (MarkdownStyler+PageLinks).
+        let pageLinks = PageLinks.links(inLine: source)
+        let str = Self.masking(pageLinks, in: MarkdownEscapes.masked(source))
+        let base = range.location
+        let all = NSRange(location: 0, length: (str as NSString).length)
+        func at(_ r: NSRange) -> NSRange { NSRange(location: r.location + base, length: r.length) }
+        for e in MarkdownEscapes.scan(source as NSString).escapes {
+            let r = NSRange(location: base + e, length: 1)
+            hideRange(s, r)
+            s.addAttribute(.typeEscape, value: true, range: r)
+        }
         var codeSpans: [NSRange] = []
 
-        for m in MDPattern.codeSpan.matches(in: str, range: range) {
-            codeSpans.append(m.range)
-            s.addAttributes([.font: font(mono: true), .backgroundColor: codeBackground, .typeCode: true], range: m.range)
+        for m in MDPattern.codeSpan.matches(in: str, range: all) {
+            let r = at(m.range)
+            codeSpans.append(r)
+            s.addAttributes([.font: font(mono: true), .backgroundColor: codeBackground, .typeCode: true], range: r)
             let tick = m.range(at: 1).length
-            marker(s, NSRange(location: m.range.location, length: tick))
-            marker(s, NSRange(location: NSMaxRange(m.range) - tick, length: tick))
+            marker(s, NSRange(location: r.location, length: tick))
+            marker(s, NSRange(location: NSMaxRange(r) - tick, length: tick))
         }
         func outsideCode(_ r: NSRange) -> Bool { !codeSpans.contains { NSIntersectionRange($0, r).length > 0 } }
 
-        for m in MDPattern.boldItalic.matches(in: str, range: range) where outsideCode(m.range) {
-            addTraits(s, m.range, bold: true, italic: true)
-            marker(s, NSRange(location: m.range.location, length: 3))
-            marker(s, NSRange(location: NSMaxRange(m.range) - 3, length: 3))
+        for m in MDPattern.boldItalic.matches(in: str, range: all) where outsideCode(at(m.range)) {
+            let r = at(m.range)
+            addTraits(s, r, bold: true, italic: true)
+            marker(s, NSRange(location: r.location, length: 3))
+            marker(s, NSRange(location: NSMaxRange(r) - 3, length: 3))
         }
         for regex in [MDPattern.boldStar, MDPattern.boldUnderscore] {
-            for m in regex.matches(in: str, range: range) where outsideCode(m.range) {
-                addTraits(s, m.range, bold: true)
-                marker(s, NSRange(location: m.range.location, length: 2))
-                marker(s, NSRange(location: NSMaxRange(m.range) - 2, length: 2))
+            for m in regex.matches(in: str, range: all) where outsideCode(at(m.range)) {
+                let r = at(m.range)
+                addTraits(s, r, bold: true)
+                marker(s, NSRange(location: r.location, length: 2))
+                marker(s, NSRange(location: NSMaxRange(r) - 2, length: 2))
             }
         }
         for regex in [MDPattern.italicStar, MDPattern.italicUnderscore] {
-            for m in regex.matches(in: str, range: range) where outsideCode(m.range) {
-                addTraits(s, m.range, italic: true)
-                marker(s, NSRange(location: m.range.location, length: 1))
-                marker(s, NSRange(location: NSMaxRange(m.range) - 1, length: 1))
+            for m in regex.matches(in: str, range: all) where outsideCode(at(m.range)) {
+                let r = at(m.range)
+                addTraits(s, r, italic: true)
+                marker(s, NSRange(location: r.location, length: 1))
+                marker(s, NSRange(location: NSMaxRange(r) - 1, length: 1))
             }
         }
-        for m in MDPattern.strike.matches(in: str, range: range) where outsideCode(m.range) {
-            s.addAttributes([.strikethroughStyle: NSUnderlineStyle.single.rawValue, .foregroundColor: NSColor.secondaryLabelColor], range: m.range)
-            marker(s, NSRange(location: m.range.location, length: 2))
-            marker(s, NSRange(location: NSMaxRange(m.range) - 2, length: 2))
+        for m in MDPattern.strike.matches(in: str, range: all) where outsideCode(at(m.range)) {
+            let r = at(m.range)
+            s.addAttributes([.strikethroughStyle: NSUnderlineStyle.single.rawValue, .foregroundColor: mutedColor], range: r)
+            marker(s, NSRange(location: r.location, length: 2))
+            marker(s, NSRange(location: NSMaxRange(r) - 2, length: 2))
         }
-        for m in MDPattern.highlight.matches(in: str, range: range) where outsideCode(m.range) {
-            s.addAttribute(.backgroundColor, value: NSColor.systemYellow.dynamicAlpha(0.35), range: m.range)
-            marker(s, NSRange(location: m.range.location, length: 2))
-            marker(s, NSRange(location: NSMaxRange(m.range) - 2, length: 2))
+        for m in MDPattern.highlight.matches(in: str, range: all) where outsideCode(at(m.range)) {
+            let r = at(m.range)
+            s.addAttribute(.backgroundColor, value: palette.highlight, range: r)
+            marker(s, NSRange(location: r.location, length: 2))
+            marker(s, NSRange(location: NSMaxRange(r) - 2, length: 2))
         }
         var linkRanges: [NSRange] = []
-        for m in MDPattern.link.matches(in: str, range: range) where outsideCode(m.range) {
-            linkRanges.append(m.range)
+        // A link's syntax is outside code; code inside its label is fine.
+        func linkOutsideCode(_ m: NSTextCheckingResult) -> Bool {
+            let whole = at(m.range), label = at(m.range(at: 2))
+            return !codeSpans.contains { NSIntersectionRange($0, whole).length > 0 && !($0.location >= label.location && NSMaxRange($0) <= NSMaxRange(label)) }
+        }
+        for m in MDPattern.link.matches(in: str, range: all) where linkOutsideCode(m) {
+            let whole = at(m.range)
+            linkRanges.append(whole)
             let isImage = m.range(at: 1).length > 0
-            let label = m.range(at: 2)
-            dim(s, m.range)
-            s.addAttribute(.foregroundColor, value: isImage ? NSColor.secondaryLabelColor : accentColor, range: label)
+            let label = at(m.range(at: 2))
+            dim(s, whole)
+            s.addAttribute(.foregroundColor, value: isImage ? mutedColor : accentColor, range: label)
             if !isImage {
                 s.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: label)
                 s.addAttribute(.underlineColor, value: accentColor.dynamicAlpha(0.35), range: label)
             }
-            if hide {
-                hideRange(s, NSRange(location: m.range.location, length: label.location - m.range.location))
-                hideRange(s, NSRange(location: NSMaxRange(label), length: NSMaxRange(m.range) - NSMaxRange(label)))
+            let urlRange = at(m.range(at: 3))
+            let url = MarkdownEscapes.unescaped(ns.substring(with: urlRange))
+            let scheme = LinkDisplay.schemeLength(url)
+            if label.length == 0, !isImage, scheme < urlRange.length {
+                // No label: the address (without its scheme) stands in for it.
+                let shown = NSRange(location: urlRange.location + scheme, length: urlRange.length - scheme)
+                hideRange(s, NSRange(location: whole.location, length: shown.location - whole.location))
+                hideRange(s, NSRange(location: NSMaxRange(shown), length: NSMaxRange(whole) - NSMaxRange(shown)))
+                s.addAttributes([.foregroundColor: accentColor, .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                 .underlineColor: accentColor.dynamicAlpha(0.35)], range: shown)
+                s.addAttribute(.typeLink, value: url, range: whole)
+                s.addAttribute(.toolTip, value: url, range: shown)
+                continue
             }
-            let url = ns.substring(with: m.range(at: 3))
-            s.addAttribute(.typeLink, value: url, range: m.range)
+            hideRange(s, NSRange(location: whole.location, length: label.location - whole.location))
+            hideRange(s, NSRange(location: NSMaxRange(label), length: NSMaxRange(whole) - NSMaxRange(label)))
+            s.addAttribute(.typeLink, value: url, range: whole)
             s.addAttribute(.toolTip, value: url, range: label)
         }
-        for m in MDPattern.bareURL.matches(in: str, range: range) where outsideCode(m.range) && !linkRanges.contains(where: { NSIntersectionRange($0, m.range).length > 0 }) {
-            s.addAttributes([.foregroundColor: accentColor, .typeLink: ns.substring(with: m.range)], range: m.range)
+        for m in MDPattern.bareURL.matches(in: str, range: all) where outsideCode(at(m.range)) && !linkRanges.contains(where: { NSIntersectionRange($0, at(m.range)).length > 0 }) {
+            s.addAttributes([.foregroundColor: accentColor, .typeLink: MarkdownEscapes.unescaped(ns.substring(with: at(m.range)))], range: at(m.range))
         }
+        stylePageLinks(s, pageLinks, base: base)
     }
 
-    /// A syntax marker: dimmed, or hidden when `hideSyntax` is on.
+    /// A syntax marker: dimmed and hidden.
     private func marker(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
         dim(s, r)
-        if hide { hideRange(s, r, prefix: prefix) }
+        hideRange(s, r, prefix: prefix)
     }
 
-    private func hideRange(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
+    func hideRange(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
         guard r.length > 0 else { return }
         s.addAttribute(.typeHidden, value: true, range: r)
         if prefix { s.addAttribute(.typeHiddenPrefix, value: true, range: r) }
     }
 
-    private func dim(_ s: NSTextStorage, _ r: NSRange) {
+    func dim(_ s: NSTextStorage, _ r: NSRange) {
         s.addAttribute(.foregroundColor, value: syntaxColor, range: r)
     }
 
@@ -663,11 +841,7 @@ final class MarkdownStyler {
     func addTraits(_ s: NSTextStorage, _ range: NSRange, bold: Bool = false, italic: Bool = false) {
         s.enumerateAttribute(.font, in: range) { value, sub, _ in
             guard let f = value as? NSFont else { return }
-            var traits = f.fontDescriptor.symbolicTraits
-            if bold { traits.insert(.bold) }
-            if italic { traits.insert(.italic) }
-            let desc = f.fontDescriptor.withSymbolicTraits(traits)
-            if let nf = NSFont(descriptor: desc, size: f.pointSize) { s.addAttribute(.font, value: nf, range: sub) }
+            s.addAttribute(.font, value: FontResolver.adding(bold: bold, italic: italic, to: f), range: sub)
         }
     }
 }

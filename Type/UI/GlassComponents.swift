@@ -20,7 +20,7 @@ struct StatusPill: View {
                         Circle().trim(from: 0, to: progress)
                             .stroke(progress >= 1 ? Color.green : Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                             .rotationEffect(.degrees(-90))
-                            .animation(.smooth, value: progress)
+                            .animation(Motion.animation(.smooth), value: progress)
                     }
                     .frame(width: 14, height: 14)
                 }
@@ -28,14 +28,14 @@ struct StatusPill: View {
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .contentTransition(.numericText())
-                    .animation(.snappy, value: stats.words)
+                    .animation(Motion.animation(.snappy), value: stats.words)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 9)
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassEffect(settings.theme.palette.chromeGlass.interactive(), in: .capsule)
         .popover(isPresented: $showDetails, arrowEdge: .top) {
             StatsDetails(controller: controller, goal: $goal)
                 .environmentObject(settings)
@@ -44,16 +44,8 @@ struct StatusPill: View {
     }
 
     private var summary: String {
-        var parts = ["\(stats.words.formatted()) \(stats.words == 1 ? "word" : "words")"]
-        if goal > 0 { parts[0] = "\(stats.words.formatted()) / \(goal.formatted())" }
-        if settings.showCharacters {
-            let chars = settings.countSpaces ? stats.characters : stats.charactersNoSpaces
-            parts.append("\(chars.formatted()) characters")
-        }
-        if settings.showReadingTime, stats.words > 0 {
-            parts.append("\(stats.readingMinutes(wordsPerMinute: settings.wordsPerMinute)) min read")
-        }
-        return parts.joined(separator: "  ·  ")
+        stats.summary(goal: goal, showCharacters: settings.showCharacters, countSpaces: settings.countSpaces,
+                      showReadingTime: settings.showReadingTime, wordsPerMinute: settings.wordsPerMinute)
     }
 }
 
@@ -84,15 +76,15 @@ struct StatsDetails: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 90)
                     .onSubmit(applyGoal)
-                Button("Set", action: applyGoal).buttonStyle(.glass)
+                Button("Set", action: applyGoal).buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
                 if goal > 0 {
-                    Button("Clear") { goal = 0; goalText = "" }.buttonStyle(.glass)
+                    Button("Clear") { goal = 0; goalText = "" }.buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
                 }
             }
             HStack(spacing: 6) {
                 ForEach([250, 500, 1000, 2000], id: \.self) { preset in
                     Button(preset.formatted()) { goal = preset; goalText = "\(preset)" }
-                        .buttonStyle(.glass)
+                        .buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
                         .controlSize(.small)
                 }
             }
@@ -123,7 +115,7 @@ struct GoalToast: View {
     @State private var bounce = false
 
     var body: some View {
-        Label("Goal reached — \(goal.formatted()) words", systemImage: "checkmark.seal.fill")
+        Label("Goal reached — \(DocumentStats.count(goal, "word"))", systemImage: "checkmark.seal.fill")
             .font(.callout.weight(.medium))
             .symbolEffect(.bounce, value: bounce)
             .padding(.horizontal, 16)
@@ -162,6 +154,15 @@ struct SlashMenu: View {
                                         Text(item.subtitle).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer(minLength: 0)
+                                    if let shortcut = item.shortcut {
+                                        Text(shortcut).font(.caption).foregroundStyle(.tertiary)
+                                    }
+                                    if controller.slash?.format != nil {
+                                        // A fixed slot keeps the shortcuts aligned whether or not a row is checked.
+                                        Image(systemName: "checkmark").font(.callout.weight(.semibold)).foregroundStyle(Color.accentColor)
+                                            .opacity(controller.isActive(item) ? 1 : 0)
+                                            .frame(width: 14)
+                                    }
                                 }
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
@@ -178,6 +179,7 @@ struct SlashMenu: View {
                     }
                     .padding(6)
                 }
+                .hairlineScroll(ink: .secondary, hitWidth: 9)
                 .onChange(of: state.selection) { _, sel in
                     if sel < items.count { withAnimation { proxy.scrollTo(items[sel].id, anchor: .center) } }
                 }
@@ -191,31 +193,103 @@ struct SlashMenu: View {
 
 // MARK: - Outline
 
-struct OutlineSidebar: View {
+/// Where the outline card sits, and how much the page makes room for it.
+enum OutlineLayout {
+    static let cardWidth: CGFloat = 248
+    /// From the window's right edge to the card.
+    static let edge: CGFloat = 12
+    /// Between the text column and the card.
+    static let gap: CGFloat = 20
+    /// Below the window's top edge (under the toolbar).
+    static let top: CGFloat = 60
+    static var space: CGFloat { cardWidth + edge + gap }
+
+    /// How much narrower the page must be for its text column to end clear of the card: nothing
+    /// on a wide window, where the card sits in the margin. The page never gets narrower than 320 points.
+    static func trailingReserve(width: CGFloat, textWidth: CGFloat?) -> CGFloat {
+        func rightEdge(_ w: CGFloat) -> CGFloat {
+            let layout = TypeTextView.columnLayout(width: w, textWidth: textWidth)
+            return layout.side + layout.column
+        }
+        guard width > 0, rightEdge(width) > width - space else { return 0 }
+        var lo: CGFloat = 0, hi = width
+        for _ in 0..<32 {
+            let mid = (lo + hi) / 2
+            if rightEdge(width - mid) <= width - space { hi = mid } else { lo = mid }
+        }
+        // Whole points: the smallest that clears the card.
+        var reserve = hi.rounded(.down)
+        if rightEdge(width - reserve) > width - space { reserve += 1 }
+        return min(reserve, max(0, width - 320))
+    }
+}
+
+/// The page's headings in a glass card floating at the right. Click one to go there; the
+/// heading you're in is highlighted.
+struct OutlineCard: View {
     @ObservedObject var controller: EditorController
+    var maxHeight: CGFloat
+    @EnvironmentObject private var settings: AppSettings
+    @ObservedObject private var navigation: EditorNavigation
+    @State private var listHeight: CGFloat = 0
+
+    init(controller: EditorController, maxHeight: CGFloat) {
+        self.controller = controller
+        self.maxHeight = maxHeight
+        navigation = controller.navigation
+    }
+
+    /// Room the "Linked from" section may take (see BacklinksSection).
+    private var backlinksHeight: CGFloat { navigation.backlinks.isEmpty ? 0 : min(260, maxHeight * 0.42) }
+
+    private static let header: CGFloat = 34
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Outline")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .frame(height: Self.header, alignment: .bottomLeading)
+                .padding(.bottom, 4)
             if controller.outline.isEmpty {
-                ContentUnavailableView("No Headings", systemImage: "list.bullet.indent",
-                                       description: Text("Start a line with # to add a heading."))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("No headings yet")
+                    Text("Headings you add to this page appear here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 2)
+                .padding(.bottom, 14)
             } else {
-                List(selection: Binding(
-                    get: { controller.currentHeading },
-                    set: { if let item = $0 { controller.reveal(item) } }
-                )) {
-                    ForEach(controller.outline) { item in
-                        Text(item.title)
-                            .font(item.level == 1 ? .body.weight(.semibold) : .body)
-                            .foregroundStyle(item.level <= 2 ? .primary : .secondary)
-                            .lineLimit(2)
-                            .padding(.leading, CGFloat(item.level - 1) * 12)
-                            .tag(item)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(controller.outline) { item in row(item).id(item.id) }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 8)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+                    }
+                    .frame(height: max(30, min(listHeight, maxHeight - Self.header - 4 - (backlinksHeight > 0 ? backlinksHeight + 34 : 0))))
+                    .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted), hitWidth: 9)
+                    .onChange(of: controller.currentHeading) { _, heading in
+                        guard let heading else { return }
+                        withAnimation(Motion.animation(.easeOut(duration: 0.2))) { proxy.scrollTo(heading.id) }
                     }
                 }
-                .listStyle(.sidebar)
             }
+            BacklinksSection(navigation: navigation, maxHeight: backlinksHeight)
         }
+        .animation(Motion.animation(.easeOut(duration: 0.2)), value: navigation.backlinks.isEmpty)
+        .frame(width: OutlineLayout.cardWidth, alignment: .leading)
+        .glassEffect(settings.theme.palette.chromeGlass, in: .rect(cornerRadius: 18, style: .continuous))
+        .shadow(color: .black.opacity(0.08), radius: 18, y: 6)
+    }
+
+    private func row(_ item: OutlineItem) -> some View {
+        OutlineRow(controller: controller, item: item, current: item == controller.currentHeading)
     }
 }
 

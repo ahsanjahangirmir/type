@@ -1,9 +1,20 @@
 import SwiftUI
 
+/// The focused window's outline-inspector state, so View ▸ Outline works
+/// even while the toolbar (and its toggle) is hidden.
+private struct ShowOutlineKey: FocusedValueKey { typealias Value = Binding<Bool> }
+extension FocusedValues {
+    var showOutline: Binding<Bool>? {
+        get { self[ShowOutlineKey.self] }
+        set { self[ShowOutlineKey.self] = newValue }
+    }
+}
+
 struct TypeCommands: Commands {
     @ObservedObject var settings: AppSettings
     @FocusedObject private var editor: EditorController?
     @FocusedObject private var library: LibraryWindowState?
+    @FocusedValue(\.showOutline) private var showOutline
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -47,9 +58,12 @@ struct TypeCommands: Commands {
         CommandGroup(after: .textEditing) {
             Section {
                 Button("Find…") { editor?.showFind() }.keyboardShortcut("f")
-                Button("Find and Replace…") { editor?.showFind(replace: true) }.keyboardShortcut("f", modifiers: [.command, .option])
+                Button("Find and Replace…") { editor?.showFind(replace: true) }.keyboardShortcut("f", modifiers: [.command, .option, .shift])
             }
             .disabled(editor == nil)
+            Button("Search All Pages…") { library?.focusSearch() }
+                .keyboardShortcut("f", modifiers: [.command, .option])
+                .disabled(library == nil)
         }
 
         CommandMenu("Format") {
@@ -59,7 +73,7 @@ struct TypeCommands: Commands {
                 Button("Italic") { editor?.italic() }.keyboardShortcut("i")
                 Button("Strikethrough") { editor?.strikethrough() }.keyboardShortcut("x", modifiers: [.command, .shift])
                 Button("Highlight") { editor?.highlight() }.keyboardShortcut("h", modifiers: [.command, .shift])
-                Button("Inline Code") { editor?.inlineCode() }.keyboardShortcut("e")
+                Button("Inline Code") { editor?.inlineCode() }.keyboardShortcut("e", modifiers: [.command, .shift])
                 Button("Link") { editor?.link() }.keyboardShortcut("k")
             }
             Divider()
@@ -83,6 +97,7 @@ struct TypeCommands: Commands {
                 Button("Insert Code Block") { editor?.codeBlock() }.keyboardShortcut("c", modifiers: [.command, .option])
                 Button("Insert Comment") { editor?.comment() }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Insert Divider") { editor?.divider() }
+                Button("Insert Today’s Date") { editor?.insertDate() }
             }
             }
             .disabled(editor == nil)
@@ -90,13 +105,15 @@ struct TypeCommands: Commands {
 
         CommandGroup(before: .toolbar) {
             Toggle("Focus Mode", isOn: $settings.focusMode).keyboardShortcut("f", modifiers: [.command, .shift])
-            Toggle("Typewriter Scrolling", isOn: $settings.typewriterScrolling).keyboardShortcut("t", modifiers: [.command, .option])
+            Toggle("Typewriter Scrolling", isOn: $settings.typewriterScrolling).keyboardShortcut("t", modifiers: [.command, .control])
             Toggle("Typing Sounds", isOn: $settings.typingSounds).keyboardShortcut("s", modifiers: [.command, .option])
             Picker("Typing Sound", selection: $settings.soundProfile) {
                 ForEach(SoundProfile.allCases) { Text($0.label).tag($0) }
             }
-            Toggle("Hide Markdown Syntax", isOn: $settings.hideSyntax).keyboardShortcut("h", modifiers: [.command, .control])
-            Toggle("Show Statistics", isOn: $settings.showStats).keyboardShortcut("w", modifiers: [.command, .option])
+            Toggle("Show Statistics", isOn: $settings.showStats).keyboardShortcut("w", modifiers: [.command, .control])
+            Toggle("Show Outline", isOn: showOutline ?? .constant(false))
+                .keyboardShortcut("o", modifiers: [.command, .option])
+                .disabled(showOutline == nil)
             Toggle("Hide Toolbar While Typing", isOn: $settings.autoHideChrome)
             Divider()
             Button("Zoom In") { settings.zoomIn() }.keyboardShortcut("=")
@@ -112,6 +129,11 @@ struct TypeCommands: Commands {
             Picker("Theme", selection: $settings.theme) {
                 ForEach(PaperTheme.allCases) { Text($0.label).tag($0) }
             }
+            Divider()
+            Button("Next Font") { settings.cycleBodyFont(by: 1) }
+                .keyboardShortcut(.rightArrow, modifiers: [.control, .option])
+            Button("Previous Font") { settings.cycleBodyFont(by: -1) }
+                .keyboardShortcut(.leftArrow, modifiers: [.control, .option])
             Divider()
         }
     }

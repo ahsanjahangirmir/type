@@ -4,7 +4,12 @@ import Foundation
 /// headings, paragraphs, emphasis, strike, highlight, code, links, images,
 /// block quotes, nested lists, checklists, tables and rules. Comments are dropped.
 enum MarkdownHTML {
-    static func render(_ markdown: String) -> String {
+    /// `boards` draws boards as columns (see MarkdownHTML+Board); otherwise they stay lists.
+    static func render(_ markdown: String, boards: Bool = false) -> String {
+        if boards {
+            let (rest, html) = extractBoards(markdown.replacingOccurrences(of: "\r\n", with: "\n"))
+            if !html.isEmpty { return insertBoards(render(rest), html) }
+        }
         let cleaned = stripComments(markdown.replacingOccurrences(of: "\r\n", with: "\n"))
         let lines = cleaned.components(separatedBy: "\n")
         var html = ""
@@ -146,7 +151,7 @@ enum MarkdownHTML {
 
     private static func table(_ rows: [String]) -> String {
         func cells(_ row: String) -> [String] {
-            var r = row.trimmingCharacters(in: .whitespaces)
+            var r = MarkdownEscapes.protect(row).trimmingCharacters(in: .whitespaces)
             if r.hasPrefix("|") { r.removeFirst() }
             if r.hasSuffix("|") { r.removeLast() }
             return r.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
@@ -172,9 +177,12 @@ enum MarkdownHTML {
 
     private static let codeSpan = try! NSRegularExpression(pattern: #"(`+)(.+?)\1"#)
 
-    static func inline(_ text: String) -> String {
-        // Protect code spans first.
+    static func inline(_ source: String) -> String {
+        // Page links (`[[Page|shown]]`) read as their shown text, without brackets.
         var placeholders: [String] = []
+        let source = pageLinks(in: source, placeholders: &placeholders)
+        let text = MarkdownEscapes.protect(source)
+        // Protect code spans first.
         let ns = text as NSString
         var protected = ""
         var last = 0
@@ -186,7 +194,7 @@ enum MarkdownHTML {
         }
         protected += ns.substring(from: last)
 
-        var s = images(in: escape(protected), placeholders: &placeholders)
+        var s = emptyLinks(in: images(in: escape(protected), placeholders: &placeholders), placeholders: &placeholders)
         let rules: [(String, String)] = [
             (#"\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;([^&]*)&quot;)?\)"#, "<a href=\"$2\">$1</a>"),
             (#"(?<![\"=>])\b(https?://[^\s<]+[^\s<.,;:!?)])"#, "<a href=\"$1\">$1</a>"),
@@ -204,7 +212,40 @@ enum MarkdownHTML {
         for (n, p) in placeholders.enumerated() {
             s = s.replacingOccurrences(of: "\u{E000}\(n)\u{E001}", with: p)
         }
-        return s
+        // Escaped characters come back literal (and HTML-escaped).
+        return s.unicodeScalars.reduce(into: "") { out, u in
+            if (0xE121...0xE17E).contains(u.value), let c = UnicodeScalar(u.value - 0xE100) { out += escape(String(c)) } else { out.unicodeScalars.append(u) }
+        }
+    }
+
+    /// Each page link in `line` swapped for a placeholder holding its shown text.
+    private static func pageLinks(in line: String, placeholders: inout [String]) -> String {
+        let links = PageLinks.links(inLine: line)
+        guard !links.isEmpty else { return line }
+        let out = NSMutableString(string: line)
+        for link in links.reversed() {
+            placeholders.append(escape(link.shownText))
+            out.replaceCharacters(in: link.range, with: "\u{E000}\(placeholders.count - 1)\u{E001}")
+        }
+        return out as String
+    }
+
+    private static let emptyLinkRegex = try! NSRegularExpression(pattern: #"(?<!!)\[\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)"#)
+
+    /// `[](url)` has no label to show, so the address (without its scheme) stands in.
+    private static func emptyLinks(in s: String, placeholders: inout [String]) -> String {
+        let ns = s as NSString
+        var out = ""
+        var last = 0
+        for m in emptyLinkRegex.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            let url = ns.substring(with: m.range(at: 1))
+            let shown = LinkDisplay.text(for: url)
+            placeholders.append("<a href=\"\(url)\">\(shown.isEmpty ? url : shown)</a>")
+            out += "\u{E000}\(placeholders.count - 1)\u{E001}"
+            last = NSMaxRange(m.range)
+        }
+        return out + ns.substring(from: last)
     }
 
     private static let imageRegex = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;(.*?)&quot;)?\)"#)
@@ -245,6 +286,6 @@ enum MarkdownHTML {
     }
 
     private static func stripComments(_ s: String) -> String {
-        s.replacingOccurrences(of: #"<!--[\s\S]*?(?:-->|\z)"#, with: "", options: .regularExpression)
+        s.replacingOccurrences(of: #"(?<!\\)<!--[\s\S]*?(?:-->|\z)"#, with: "", options: .regularExpression)
     }
 }

@@ -110,15 +110,60 @@ enum ImageStore {
 }
 
 /// Small image cache keyed by file URL, invalidated by modification date.
+/// Also decodes images for display off the main thread, so an image never
+/// stalls scrolling the first time it comes into view. Used on the main thread.
 final class ImageCache {
     static let shared = ImageCache()
     private var store: [URL: (Date, NSImage)] = [:]
+    private var decodedStore: [URL: (Date, CGImage)] = [:]
+    private var waiting: [URL: [(CGImage?) -> Void]] = [:]
+    private let decodeQueue = DispatchQueue(label: "Type.ImageDecode", qos: .userInitiated)
+
+    private func modificationDate(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+    }
 
     func image(at url: URL) -> NSImage? {
-        let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+        let mod = modificationDate(url)
         if let (date, img) = store[url], date == mod { return img }
         guard let img = NSImage(contentsOf: url) else { return nil }
         store[url] = (mod, img)
         return img
+    }
+
+    /// The display-ready bitmap for `url`, if it has been decoded (and the file hasn't changed since).
+    func decodedImage(at url: URL) -> CGImage? {
+        guard let (date, img) = decodedStore[url], date == modificationDate(url) else { return nil }
+        return img
+    }
+
+    /// Decodes `url` in the background and calls `completion` on the main thread
+    /// (with nil when the file can't be read). Concurrent requests share one decode.
+    func decode(at url: URL, completion: @escaping (CGImage?) -> Void) {
+        if waiting[url] != nil {
+            waiting[url]?.append(completion)
+            return
+        }
+        waiting[url] = [completion]
+        let mod = modificationDate(url)
+        decodeQueue.async {
+            let image = Self.decodeForDisplay(url)
+            DispatchQueue.main.async {
+                if let image { self.decodedStore[url] = (mod, image) }
+                for done in self.waiting.removeValue(forKey: url) ?? [] { done(image) }
+            }
+        }
+    }
+
+    /// A fully decoded bitmap (upright, at most 4096 px on its long side).
+    private static func decodeForDisplay(_ url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 4096,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

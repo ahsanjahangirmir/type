@@ -9,6 +9,10 @@ struct TypeApp: App {
         #if DEBUG
         DebugSnapshot.scheduleIfRequested()
         #endif
+        if !AppSettings.isTestHost {
+            // Read the font catalogue in the background; the cached index serves until it finishes.
+            Task { @MainActor in FontLibrary.shared.refresh() }
+        }
     }
 
     var body: some Scene {
@@ -22,6 +26,8 @@ struct TypeApp: App {
             SidebarCommands()
             ToolbarCommands()
             TypeCommands(settings: settings)
+            NavigationCommands()
+            OutlineCommands()
         }
 
         // Standalone Markdown / text files opened from Finder.

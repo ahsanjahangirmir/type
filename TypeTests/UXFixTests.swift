@@ -14,7 +14,8 @@ final class LiveEditor {
         var config = AppSettings.shared.editorConfig
         config.fontChoice = .sans
         config.fontSize = 16
-        config.hideSyntax = true
+        // The test host reads the app's stored display settings: a light body weight makes bold not `.bold`.
+        config.bodyWeight = .regular
         config.focusMode = false
         config.typewriterScrolling = false
         config.smartQuotes = false; config.smartDashes = false; config.smartArrows = false
@@ -298,13 +299,14 @@ final class TableTests: XCTestCase {
         XCTAssertTrue(e.text.hasPrefix("|     | b   |"), e.text)
     }
 
-    func testBackspaceStepsOverPipes() {
+    func testBackspaceNeverEatsAPipe() {
         let e = LiveEditor("| a | b |\n| --- | --- |\n| 1 | 2 |")
         defer { e.close() }
-        e.caret(at: 5)  // just after the middle pipe
+        e.caret(at: 5)  // just after the middle pipe: the caret settles at the start of "b"
+        XCTAssertEqual(e.tv.selectedRange().location, 6)
         e.tv.deleteBackward(nil)
         XCTAssertEqual(e.text, "| a | b |\n| --- | --- |\n| 1 | 2 |")
-        XCTAssertEqual(e.tv.selectedRange().location, 4)
+        XCTAssertEqual(e.tv.selectedRange().location, 6, "Backspace at the start of a cell stays put")
     }
 }
 

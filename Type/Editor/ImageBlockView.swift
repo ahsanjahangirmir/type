@@ -13,6 +13,8 @@ final class ImageBlockView: NSView {
     private let edgeHandle = ImageBlockView.makeHandle()
     private let cornerHandle = ImageBlockView.makeHandle()
     private let sizeBadge = ImageBlockView.makeBadge()
+    private let placeholder = NSView()
+    private let placeholderLabel = NSTextField(labelWithString: "")
     private var tracking: NSTrackingArea?
     private var hovering = false { didSet { updateChrome() } }
     var isSelected = false { didSet { if isSelected != oldValue { updateChrome() } } }
@@ -45,26 +47,79 @@ final class ImageBlockView: NSView {
         ringLayer.cornerRadius = Self.radius + 3
         ringLayer.cornerCurve = .continuous
         ringLayer.borderWidth = 3
-        ringLayer.isHidden = true
+        ringLayer.opacity = 0
         layer?.addSublayer(ringLayer)
 
+        configurePlaceholder()
+        addSubview(placeholder)
         for v in [edgeHandle, cornerHandle, sizeBadge] {
             v.isHidden = true
             addSubview(v)
         }
         toolTip = nil
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// False until `configure` runs again after `invalidateConfiguration`.
+    private(set) var isConfigured = false
+    func invalidateConfiguration() { isConfigured = false }
+
     func configure(image: NSImage?, spec: ImageSpec, range: NSRange) {
+        isConfigured = true
         self.spec = spec
         sourceRange = range
-        if let image, imageLayer.contents as? NSImage !== image {
-            imageLayer.contents = image
-            aspect = image.size.width > 0 ? image.size.height / image.size.width : 1
+        let fileName = ((spec.path.removingPercentEncoding ?? spec.path) as NSString).lastPathComponent
+        if let image {
+            if shownImage !== image {
+                shownImage = image
+                aspect = image.size.width > 0 ? image.size.height / image.size.width : 1
+                show(image, from: textView?.resolveImageURL(spec.path))
+            }
+        } else {
+            // Views are reused for different images: never keep showing a previous one.
+            shownImage = nil
+            setContents(nil)
+            placeholderLabel.stringValue = fileName
         }
+        placeholder.isHidden = image != nil
+        updateChrome()
         toolTip = spec.alt.isEmpty ? nil : spec.alt
+        let label = spec.alt.isEmpty ? fileName : spec.alt
+        setAccessibilityLabel(image == nil ? "Missing image: \(label)" : label)
+    }
+
+    /// The image this view shows (or is decoding to show).
+    private var shownImage: NSImage?
+
+    /// Shows the decoded bitmap for `url` when it's ready, else a soft tint that the
+    /// image fades into once decoded in the background (never decoding while scrolling).
+    private func show(_ image: NSImage, from url: URL?) {
+        guard let url else { return setContents(image) }
+        if let decoded = ImageCache.shared.decodedImage(at: url) { return setContents(decoded) }
+        setContents(nil)
+        ImageCache.shared.decode(at: url) { [weak self] decoded in
+            guard let self, self.shownImage === image else { return }
+            if !Motion.reduced {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0
+                fade.toValue = 1
+                fade.duration = 0.2
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.imageLayer.add(fade, forKey: "appear")
+            }
+            self.setContents(decoded ?? image)
+        }
+    }
+
+    private func setContents(_ contents: Any?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.contents = contents
+        CATransaction.commit()
+        updateChrome()
     }
 
     override func layout() {
@@ -72,6 +127,7 @@ final class ImageBlockView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.frame = bounds
+        placeholder.frame = bounds
         ringLayer.frame = bounds.insetBy(dx: -4, dy: -4)
         layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: Self.radius, cornerHeight: Self.radius, transform: nil)
         CATransaction.commit()
@@ -86,16 +142,66 @@ final class ImageBlockView: NSView {
         updateChrome()
     }
 
-    private func updateChrome() {
+    /// Redraws the outline and selection ring (after a hover, selection, appearance or theme change).
+    func updateChrome() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            imageLayer.borderColor = NSColor.separatorColor.cgColor
-            ringLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+            let palette = AppSettings.shared.theme.palette
+            imageLayer.borderColor = palette.rule.cgColor
+            imageLayer.backgroundColor = imageLayer.contents == nil ? NSColor.secondaryLabelColor.withAlphaComponent(0.08).cgColor : nil
+            ringLayer.borderColor = palette.accent.dynamicAlpha(0.85).cgColor
         }
-        ringLayer.isHidden = !isSelected
+        fade(ringLayer, visible: isSelected)
         let showHandles = (hovering || isSelected) && drag == .none || drag != .none
-        edgeHandle.isHidden = !showHandles
-        cornerHandle.isHidden = !showHandles
-        sizeBadge.isHidden = drag == .none
+        fade(edgeHandle, visible: showHandles)
+        fade(cornerHandle, visible: showHandles)
+        fade(sizeBadge, visible: drag != .none)
+    }
+
+    // MARK: Chrome motion
+
+    /// Fades the selection ring in or out (a quick fade, also with Reduce Motion).
+    private func fade(_ layer: CALayer, visible: Bool) {
+        let target: Float = visible ? 1 : 0
+        guard layer.opacity != target else { return }
+        let from = layer.presentation()?.opacity ?? layer.opacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = target
+        CATransaction.commit()
+        guard window != nil else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = target
+        fade.duration = visible ? 0.16 : 0.12
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(fade, forKey: "fade")
+    }
+
+    /// Fades hover chrome in or out, hiding it once gone so it never takes a click.
+    private func fade(_ view: NSView, visible: Bool) {
+        if visible {
+            guard view.isHidden || view.alphaValue < 1 else { return }
+            if view.isHidden {
+                view.alphaValue = 0
+                view.isHidden = false
+            }
+            guard window != nil else { view.alphaValue = 1; return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                view.animator().alphaValue = 1
+            }
+        } else {
+            guard !view.isHidden else { return }
+            guard window != nil else { view.isHidden = true; return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.12
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                view.animator().alphaValue = 0
+            }, completionHandler: { [weak view] in
+                if let view, view.alphaValue == 0 { view.isHidden = true }
+            })
+        }
     }
 
     // MARK: Hover & cursor
@@ -186,6 +292,28 @@ final class ImageBlockView: NSView {
     }
 
     // MARK: Chrome factories
+
+    /// What stands in for an image whose file can't be found: a symbol and the file name.
+    private func configurePlaceholder() {
+        let icon = NSImageView(image: NSImage(systemSymbolName: "photo", accessibilityDescription: nil) ?? NSImage())
+        icon.symbolConfiguration = .init(pointSize: 28, weight: .light)
+        icon.contentTintColor = .secondaryLabelColor
+        placeholderLabel.font = .systemFont(ofSize: 12)
+        placeholderLabel.textColor = .secondaryLabelColor
+        placeholderLabel.lineBreakMode = .byTruncatingMiddle
+        let stack = NSStackView(views: [icon, placeholderLabel])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        placeholder.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: placeholder.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: placeholder.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: placeholder.leadingAnchor, constant: 12),
+        ])
+        placeholder.isHidden = true
+    }
 
     private static func makeHandle() -> NSGlassEffectView {
         let v = NSGlassEffectView()
