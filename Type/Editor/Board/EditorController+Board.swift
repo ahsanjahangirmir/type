@@ -16,7 +16,8 @@ extension EditorController {
         let text = (before ? "\n" : "") + Board.template + String(repeating: "\n", count: 2 - breaks)
         let start = range.location + (before ? 1 : 0)
         let end = start + (Board.template as NSString).length
-        tv.replace(range, with: text, caret: min(end + 1, (tv.string as NSString).length + (text as NSString).length - range.length))
+        // The caret waits past the blank line, where writing goes on when the board is left.
+        tv.replace(range, with: text, caret: min(end + 2, (tv.string as NSString).length + (text as NSString).length - range.length))
         tv.undoManager?.setActionName("Insert Board")
         DispatchQueue.main.async { [weak tv] in
             tv?.focusBoard(at: start, line: Board.templateFirstCard)

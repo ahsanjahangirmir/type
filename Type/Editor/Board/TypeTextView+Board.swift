@@ -185,7 +185,9 @@ extension TypeTextView {
         window?.makeFirstResponder(self)
         let ns = string as NSString
         let end = NSMaxRange(view.sourceRange)
-        let caret = end < ns.length ? end + 1 : max(0, view.sourceRange.location - 1)
+        var caret = end < ns.length ? end + 1 : max(0, view.sourceRange.location - 1)
+        // Past the blank line that keeps what's written below out of the board.
+        if end < ns.length, caret < ns.length, ns.character(at: caret) == 10 { caret += 1 }
         setSelectedRange(NSRange(location: min(caret, ns.length), length: 0))
         scrollRangeToVisible(selectedRange())
     }

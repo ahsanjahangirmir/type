@@ -451,6 +451,9 @@ final class BoardTests: XCTestCase {
         e.controller.insertBoard(NSRange(location: end, length: 0))
         e.spin(0.4)
         XCTAssertEqual(e.text, "Plans\n" + Board.template + "\n\n")
+        // Leaving the board, the caret goes past the blank line under it.
+        e.tv.returnFromBoard(e.tv.boardViews.first!)
+        XCTAssertEqual(e.tv.selectedRange(), NSRange(location: (e.text as NSString).length, length: 0))
         e.window.makeFirstResponder(e.tv)
         e.tv.setSelectedRange(NSRange(location: 0, length: 0))
         e.tv.moveToEndOfDocument(nil)
