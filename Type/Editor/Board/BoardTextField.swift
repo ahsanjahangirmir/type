@@ -16,6 +16,12 @@ struct BoardTextField: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    /// Where the field's first line sits, from its top. The field is an AppKit view, so SwiftUI
+    /// can't find its text baseline; rows give it this one, so a checkbox beside a card being
+    /// edited stays level with its text, as it is when the card isn't being edited.
+    static func firstBaseline(for font: NSFont) -> CGFloat { baselineMeasurer.defaultBaselineOffset(for: font) }
+    private static let baselineMeasurer = NSLayoutManager()
+
     func makeNSView(context: Context) -> BoardFieldTextView {
         let tv = BoardFieldTextView(frame: .zero)
         tv.isRichText = false

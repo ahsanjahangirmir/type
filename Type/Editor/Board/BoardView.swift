@@ -254,6 +254,7 @@ struct BoardColumnView: View {
                 BoardTextField(controller: controller, id: id, text: column.title.text, font: style.titleFont,
                                color: style.palette.ink, placeholder: "Untitled", height: $titleHeight)
                     .frame(height: titleHeight)
+                    .alignmentGuide(.firstTextBaseline) { _ in BoardTextField.firstBaseline(for: style.titleFont) }
             } else {
                 Text(column.title.text.isEmpty ? "Untitled" : BoardInline.attributed(column.title.text, font: style.titleFont, style: style))
                     .font(Font(style.titleFont))
@@ -450,6 +451,7 @@ struct BoardCardView: View {
             BoardTextField(controller: controller, id: controller.id(ofLine: item.line), text: item.text, font: font,
                            color: style.palette.ink, placeholder: "Card", height: height)
                 .frame(height: height.wrappedValue)
+                .alignmentGuide(.firstTextBaseline) { _ in BoardTextField.firstBaseline(for: font) }
         } else {
             Text(item.text.isEmpty ? AttributedString(" ") : BoardInline.attributed(item.text, font: font, style: style, muted: muted))
                 .font(Font(font))
