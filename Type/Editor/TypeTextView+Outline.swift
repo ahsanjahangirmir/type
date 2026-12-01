@@ -113,6 +113,15 @@ extension TypeTextView {
         setSelectedRange(NSRange(location: end, length: 0))
     }
 
+    /// An edit that put the caret's line under a fold (Tab on the item below a folded one) opens
+    /// that fold: the caret never rests in hidden text, where typing would change what doesn't show.
+    private func openFoldsHoldingTheCaret() {
+        let at = selectedRange().location
+        let holding = outlining.hidden.filter { NSLocationInRange(at, $0.value) }.map(\.key)
+        guard !holding.isEmpty else { return }
+        setFolds(outlining.folds.subtracting(holding), focus: holding.min(), animated: true)
+    }
+
     /// Works the folded and zoomed-away lines out again from the text and lays them out.
     func refreshOutline() {
         outlining.refreshScheduled = false
@@ -347,6 +356,7 @@ extension TypeTextView {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.outlining.refreshScheduled else { return }
             self.refreshOutline()
+            self.openFoldsHoldingTheCaret()
         }
     }
 

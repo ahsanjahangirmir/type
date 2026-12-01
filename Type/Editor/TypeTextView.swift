@@ -79,6 +79,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Programmatic edits (toolbar, slash menu, paste of Markdown) may create structure; typing and deleting may not.
     var programmaticDepth = 0
     var userEditDepth = 0
+    /// Set while paste, cut, Delete, a drop or an input method changes the text: like typing, they
+    /// may not change part of what a fold, the zoom or a drawn block hides (see TypeTextView+Collapse).
+    var hiddenTextGuardDepth = 0
     /// Whether the edited line began with block syntax before the edit.
     var blockBaseline: Bool?
     private var stepDepth = 0
@@ -1316,6 +1319,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if sel.length == 0, removeLinePrefix(at: sel.location) { return }
         if sel.length == 0, backspaceAfterBoard(at: sel.location) { return }
         if sel.length == 0, backspaceAfterDiagram(at: sel.location) { return }
+        if sel.length == 0, backspaceOnBlankLineBelowHiddenLines(at: sel.location) { return }
         if sel.length == 0, backspaceAfterAtomicLine(at: sel.location) { return }
         if sel.length == 0, backspaceAtTableStart(sel.location) { return }
         if sel.length == 0, isAtTableCellEdge(sel.location, backward: true) { return }
@@ -1615,6 +1619,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func paste(_ sender: Any?) {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
         let pb = NSPasteboard.general
         if ImageStore.hasImage(pb), let saved = imagePasteHandler?(pb), !saved.isEmpty {
             insertImages(saved)
@@ -1624,6 +1630,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func cut(_ sender: Any?) {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
         let sel = selectedRange()
         if tableSafeDeletion(of: sel) != nil {
             copy(sender)
@@ -1636,6 +1644,19 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         } else {
             super.cut(sender)
         }
+    }
+
+    /// Edit ▸ Delete.
+    override func delete(_ sender: Any?) {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
+        super.delete(sender)
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
     }
 
     override func pasteAsPlainText(_ sender: Any?) { paste(sender) }
@@ -1655,6 +1676,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     /// Text from other apps is literal; text copied in Type keeps its formatting.
     override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
         let raw = pboard.string(forType: Self.markdownType)
         guard config != nil, let text = raw ?? pboard.string(forType: .string) else {
             return super.readSelection(from: pboard, type: type)
@@ -1693,6 +1716,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        hiddenTextGuardDepth += 1
+        defer { hiddenTextGuardDepth -= 1 }
         let pb = sender.draggingPasteboard
         if ImageStore.hasImage(pb), let saved = imagePasteHandler?(pb), !saved.isEmpty {
             let point = convert(sender.draggingLocation, from: nil)
@@ -1850,7 +1875,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
-        guard userEditKeepsCollapsedTextWhole(affectedCharRange) else { return false }
+        guard userEditKeepsCollapsedTextWhole(affectedCharRange, replacement: replacementString) else { return false }
         let ok = super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {
@@ -1863,7 +1888,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func shouldChangeText(inRanges affectedRanges: [NSValue], replacementStrings: [String]?) -> Bool {
-        guard affectedRanges.allSatisfy({ userEditKeepsCollapsedTextWhole($0.rangeValue) }) else { return false }
+        guard affectedRanges.enumerated().allSatisfy({ i, range in
+            let replacement = replacementStrings.flatMap { i < $0.count ? $0[i] : nil }
+            return userEditKeepsCollapsedTextWhole(range.rangeValue, replacement: replacement)
+        }) else { return false }
         let ok = super.shouldChangeText(inRanges: affectedRanges, replacementStrings: replacementStrings)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, affectedRanges.count == 1, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {

@@ -210,6 +210,26 @@ final class DiagramTests: XCTestCase {
         e.controller.cancelDiagram()
     }
 
+    func testANewDiagramGoesWhereItWasAskedForAfterAnEditAboveIt() {
+        let e = LiveEditor("Intro line\n\nSecond\n")
+        defer { e.close() }
+        e.controller.newDiagram(at: (e.text as NSString).range(of: "Second").location)
+        // The page changes while the editor is open (another window, Update Links).
+        e.tv.replace(NSRange(location: 0, length: 0), with: "Hello\n", caret: nil)
+        XCTAssertTrue(e.controller.finishDiagram(code: "graph TD\n  a --> b"))
+        XCTAssertEqual(e.text, "Hello\nIntro line\n\n```mermaid\ngraph TD\n  a --> b\n```\nSecond\n")
+
+        // An edit across where it goes: the editor stays open rather than guess.
+        e.controller.newDiagram(at: (e.text as NSString).range(of: "Second").location)
+        let r = (e.text as NSString).range(of: "```\nSecond")
+        e.tv.replace(NSRange(location: r.location, length: r.length), with: "```Other", caret: nil)
+        let before = e.text
+        XCTAssertFalse(e.controller.finishDiagram(code: "graph TD\n  c --> d"))
+        XCTAssertEqual(e.text, before)
+        XCTAssertNotNil(e.controller.diagramEditor)
+        e.controller.cancelDiagram()
+    }
+
     func testTheEditorStaysWithItsPageWhenTheWindowShowsAnother() {
         let controller = EditorController()
         let config = AppSettings.shared.editorConfig

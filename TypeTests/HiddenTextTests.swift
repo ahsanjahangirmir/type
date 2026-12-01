@@ -124,6 +124,86 @@ final class HiddenTextTests: XCTestCase {
         XCTAssertFalse(e.tv.isFolded(anchor))
     }
 
+    func testPasteDeleteAndInputMethodsCantChangePartOfAFold() {
+        let md = "## A\nsecret\n## B\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        let anchor = at("## A", in: e)
+        func cutIntoTheFold() {
+            if !e.tv.isFolded(anchor) { e.tv.fold(anchor, animated: false); e.spin() }
+            // From the end of the heading into the hidden line (as Shift-Right there can leave it).
+            e.tv.setSelectedRange(NSRange(location: 4, length: 7))
+        }
+        // A private pasteboard: the person's clipboard is never touched.
+        let pb = NSPasteboard(name: NSPasteboard.Name("TypeHiddenTextTests-\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        pb.setString("Z", forType: .string)
+        let attempts: [(String, () -> Void)] = [
+            ("Edit ▸ Delete", { e.tv.delete(nil) }),
+            ("paste", { _ = e.tv.readSelection(from: pb, type: .string) }),
+            ("an input method", { e.tv.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0)) }),
+        ]
+        for (name, attempt) in attempts {
+            cutIntoTheFold()
+            attempt()
+            if e.tv.hasMarkedText() { e.tv.unmarkText() }
+            e.spin(0.6)
+            XCTAssertEqual(e.text, md, name)
+            XCTAssertFalse(e.tv.isFolded(anchor), "\(name): the fold opens instead")
+        }
+    }
+
+    func testASelectedBlockAtTheEndOfAZoomStillDeletes() {
+        let cases = [
+            ("***\n", "# A\ntext\n\n***\n# B\nsecret\n"),
+            ("```mermaid\ngraph TD\n  a --> b\n```\n", "# A\ntext\n\n```mermaid\ngraph TD\n  a --> b\n```\n# B\nsecret\n"),
+            ("<!-- board -->\n* To do\n    * a\n* Done\n", "# A\ntext\n\n<!-- board -->\n* To do\n    * a\n* Done\n# B\nsecret\n"),
+        ]
+        for (block, md) in cases {
+            let e = zoomed(md, into: "text")
+            defer { e.close() }
+            e.spin(0.3)
+            let r = (e.text as NSString).range(of: block)
+            e.tv.setSelectedRange(NSRange(location: r.location, length: r.length - 1))
+            e.tv.deleteBackward(nil)
+            if e.text == md { e.tv.deleteBackward(nil) } // a first Backspace may only select it
+            XCTAssertEqual(e.text, md.replacingOccurrences(of: block, with: ""), block)
+        }
+    }
+
+    func testBackspaceOnTheBlankLineBelowAFoldLeavesTheFoldClosed() {
+        let md = "## A\n\nsecret\n\n## B\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        let anchor = at("## A", in: e)
+        e.tv.fold(anchor, animated: false)
+        e.spin()
+        e.caret(at: at("\n## B", in: e))
+        e.tv.deleteBackward(nil)
+        e.spin(0.6)
+        XCTAssertEqual(e.text, "## A\n\nsecret\n## B\n")
+        XCTAssertTrue(e.tv.isFolded(anchor))
+        XCTAssertEqual(e.tv.selectedRange().location, 4, "the caret goes to the end of the folded heading")
+    }
+
+    func testTabUnderAFoldedItemOpensItSoTypingShows() {
+        let md = "1. a\n2. b\n    1. x\n    2. y\n3. c\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        let anchor = at("2. b", in: e)
+        e.tv.fold(anchor, animated: false)
+        e.spin()
+        XCTAssertTrue(e.tv.isFolded(anchor))
+        e.caret(at: at("c\n", in: e) + 1)
+        e.tv.doCommand(by: #selector(NSResponder.insertTab(_:)))
+        e.spin(0.6)
+        XCTAssertFalse(e.tv.isFolded(anchor), "the item went under the fold, so the fold opens")
+        XCTAssertFalse(e.tv.isCollapsed(e.tv.selectedRange().location))
+        e.type("Z")
+        XCTAssertTrue(e.text.contains("cZ\n"), e.text)
+    }
+
     func testASelectionOverAWholeFoldedSectionStillDeletes() {
         let md = "intro\n\n## A\n\nsecret\n\n## B\n"
         let e = LiveEditor(md)

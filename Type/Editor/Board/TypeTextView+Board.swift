@@ -242,8 +242,9 @@ extension TypeTextView {
         guard !boardSpecs.isEmpty else { return false }
         guard sel.length > 0, let block = boardBlock(containing: sel.location), sel.location == block.location,
               NSMaxRange(sel) <= NSMaxRange(block) + 1, NSMaxRange(sel) >= NSMaxRange(block) else { return false }
+        let length = (string as NSString).length
         deleteLine(containing: block)
-        undoManager?.setActionName("Delete Board")
+        if (string as NSString).length != length { undoManager?.setActionName("Delete Board") }
         return true
     }
 

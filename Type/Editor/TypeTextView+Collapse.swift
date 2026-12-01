@@ -123,26 +123,31 @@ extension TypeTextView {
 
     // MARK: Edits keep collapsed text whole
 
-    /// Whether deleting or typing over `range` leaves every collapsed run whole. It may remove a run
-    /// whole (a selection over a folded section), but not change part of one or join its first line
-    /// onto a shown line (a Delete at the end of a folded heading, a Backspace just below a fold).
+    /// Whether deleting or typing over `range` (by a key, paste, cut, Delete, a drop or an input
+    /// method) leaves every hidden range whole: a fold's lines, the page outside the zoom, a drawn
+    /// block's source. It may remove one whole (a selection over a folded section), but not change
+    /// part of one or join its first line onto a shown line (a Delete at the end of a folded heading).
     /// When it would, the fold opens instead, so the next press acts on text that shows; outside the
     /// zoom, or in a drawn block's source, it beeps. (Typing into one can't happen: the caret never
     /// rests there.)
-    func userEditKeepsCollapsedTextWhole(_ range: NSRange) -> Bool {
-        guard range.length > 0, userEditDepth > 0, undoManager?.isUndoing != true, undoManager?.isRedoing != true else { return true }
+    func userEditKeepsCollapsedTextWhole(_ range: NSRange, replacement: String?) -> Bool {
+        guard range.length > 0, userEditDepth > 0 || hiddenTextGuardDepth > 0,
+              undoManager?.isUndoing != true, undoManager?.isRedoing != true else { return true }
         let ns = string as NSString
         let length = ns.length
-        guard NSMaxRange(range) <= length else { return true }
-        var cut: [NSRange] = []
-        func check(_ i: Int) {
-            guard i >= 0, i < length, let run = collapsedRun(containing: i) else { return }
-            if !(range.location <= run.location && NSMaxRange(run) <= NSMaxRange(range)) { cut.append(run) }
-        }
-        check(range.location)
-        check(NSMaxRange(range) - 1)
         let end = NSMaxRange(range)
-        if end < length, ns.character(at: end - 1) == 10 { check(end) }
+        guard end <= length else { return true }
+        var positions = [range.location, end - 1]
+        // Taking away the newline just before hidden lines joins their first line onto a shown one,
+        // unless whole lines go (from a line's start) and nothing takes their place.
+        let wholeLines = (replacement ?? "").isEmpty && (range.location == 0 || ns.character(at: range.location - 1) == 10)
+        if end < length, ns.character(at: end - 1) == 10, !wholeLines { positions.append(end) }
+        var cut: [NSRange] = []
+        for i in positions {
+            for hidden in hiddenRanges(containing: i) where !(range.location <= hidden.location && NSMaxRange(hidden) <= end) {
+                cut.append(hidden)
+            }
+        }
         guard !cut.isEmpty else { return true }
         let folds = outlining.hidden.filter { _, hidden in cut.contains { NSIntersectionRange($0, hidden).length > 0 } }.map(\.key)
         if folds.isEmpty {
@@ -155,6 +160,40 @@ extension TypeTextView {
             }
         }
         return false
+    }
+
+    /// The hidden ranges holding `i`, each whole on its own: a fold's lines, the page before or after
+    /// the zoom, a drawn block's source.
+    private func hiddenRanges(containing i: Int) -> [NSRange] {
+        guard let s = textStorage, i >= 0, i < s.length else { return [] }
+        var out: [NSRange] = []
+        let o = outlining
+        if o.folds.isEmpty && o.zoom == nil {
+            if let span = collapsedSpan(containing: i) { out.append(span) }
+        } else {
+            out += o.hidden.values.filter { NSLocationInRange(i, $0) }
+            if let zoom = o.zoom, NSMaxRange(zoom) <= s.length {
+                let before = NSRange(location: 0, length: zoom.location)
+                let after = NSRange(location: NSMaxRange(zoom), length: s.length - NSMaxRange(zoom))
+                out += [before, after].filter { NSLocationInRange(i, $0) }
+            }
+        }
+        var run = NSRange()
+        if s.attribute(.typeCollapsed, at: i, longestEffectiveRange: &run, in: NSRange(location: 0, length: s.length)) != nil {
+            out.append(run)
+        }
+        return out
+    }
+
+    /// Backspace on an empty line just below hidden lines (the blank line under a folded section):
+    /// the empty line goes, rather than the hidden lines' last newline. The text comes out the same,
+    /// and nothing hidden changes.
+    func backspaceOnBlankLineBelowHiddenLines(at location: Int) -> Bool {
+        let ns = string as NSString
+        guard location > 0, location < ns.length, ns.character(at: location) == 10, ns.character(at: location - 1) == 10,
+              isCollapsed(location - 1), !isCollapsed(location) else { return false }
+        replace(NSRange(location: location, length: 1), with: "", caret: snapOutOfCollapsedLines(location - 1, forward: false))
+        return true
     }
 
     /// Keeps the view-state spans in step with edits: spans after an edit move with it, and a
