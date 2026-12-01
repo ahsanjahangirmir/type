@@ -57,13 +57,11 @@ struct BoardTextField: NSViewRepresentable {
             // Focused again, or handed another line (SwiftUI can reuse the view after an undo or a
             // move): the field shows that line's text, not what it held for the last one.
             c.lastFocus = controller.focusToken
-            if tv.string != text { tv.string = text }
-            c.base = (id, text)
+            c.load(text, for: id, into: tv)
             if refocus { DispatchQueue.main.async { c.focus(tv) } }
         } else if text != c.base.text, tv.string == c.base.text {
             // The line changed under a field nobody has typed in: show it as it is now.
-            tv.string = text
-            c.base.text = text
+            c.load(text, for: id, into: tv)
         }
         c.measure(tv)
     }
@@ -105,6 +103,16 @@ struct BoardTextField: NSViewRepresentable {
         /// Whether the field's text still belongs to the line it edits (see `base`).
         private func isCurrent(_ line: Int) -> Bool {
             base.id == parent.id && controller.board?.item(atLine: line)?.text == base.text
+        }
+
+        /// Shows `text` for the line `id`, with no undo left from what the field held before (undoing
+        /// that typing here would apply it to this line's text).
+        func load(_ text: String, for id: Int, into tv: NSTextView) {
+            if tv.string != text {
+                tv.string = text
+                undo.removeAllActions()
+            }
+            base = (id, text)
         }
 
         /// After a command that wrote the text and kept the field, the line holds what it shows.
@@ -156,11 +164,8 @@ struct BoardTextField: NSViewRepresentable {
         func textView(_ tv: NSTextView, doCommandBy selector: Selector) -> Bool {
             guard let line else { return false }
             guard isCurrent(line) else {
-                // Showing another line's text: show this one's instead, and let the key go.
-                if let item = controller.board?.item(atLine: line) {
-                    tv.string = item.text
-                    base = (parent.id, item.text)
-                }
+                // Showing another line's text: show this one's instead; the key goes on that.
+                if let item = controller.board?.item(atLine: line) { load(item.text, for: parent.id, into: tv) }
                 NSSound.beep()
                 return true
             }

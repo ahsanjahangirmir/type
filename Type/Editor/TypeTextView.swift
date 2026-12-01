@@ -392,16 +392,19 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let target = replacementRange.location != NSNotFound ? replacementRange : selectedRange()
         // Each types again only once the selection has gone: a deletion that was refused (it would
         // break a fold's hidden lines; the fold opens instead) leaves it, and trying again would never end.
+        let before = (self.string as NSString).length, selected = selectedRange()
         if target.length > 0, deleteKeepingTables(target) {
-            if selectedRange().length == 0 { insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+            // Only where the deletion went, or the selection it replaced.
+            if selectedRange().length == 0, (self.string as NSString).length != before || target == selected {
+                insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
             return
         }
         // Typing over a selection that cuts through formatting or a line prefix keeps the Markdown whole.
         if target.length > 0, needsVisibleDeletion(target) {
             // Over only hidden syntax (a code block's closing fence, say) nothing can go: typing there would break it.
-            let length = (self.string as NSString).length
             guard deleteVisible(target) else { return NSSound.beep() }
-            if (self.string as NSString).length < length, selectedRange().length == 0 {
+            if (self.string as NSString).length < before, selectedRange().length == 0 {
                 insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
             }
             return

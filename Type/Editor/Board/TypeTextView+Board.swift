@@ -186,8 +186,9 @@ extension TypeTextView {
         let ns = string as NSString
         let end = NSMaxRange(view.sourceRange)
         var caret = end < ns.length ? end + 1 : max(0, view.sourceRange.location - 1)
-        // Past the blank line that keeps what's written below out of the board.
-        if end < ns.length, caret < ns.length, ns.character(at: caret) == 10 { caret += 1 }
+        // At the end of the page, past the blank line that keeps what's written below out of the
+        // board, onto the last line (mid-page the blank line is where a new paragraph goes in).
+        if end < ns.length, caret + 1 == ns.length, ns.character(at: caret) == 10 { caret += 1 }
         setSelectedRange(NSRange(location: min(caret, ns.length), length: 0))
         scrollRangeToVisible(selectedRange())
     }
