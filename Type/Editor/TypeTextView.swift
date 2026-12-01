@@ -338,6 +338,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if selector == #selector(insertNewline(_:)), newlineBeforeHeading() { return }
         if selector == #selector(insertNewline(_:)), newlineInLinkLabel() { return }
         if selector == #selector(insertTab(_:)), moveToTableCell(forward: true) { return }
+        if selector == #selector(insertNewline(_:)), newlineInComment() { return }
         if selector == #selector(insertBacktab(_:)), moveToTableCell(forward: false) { return }
         if selector == #selector(insertNewline(_:)), breakLineOutsideSpans(continuingList: { [self] closers, openers in
             config?.continueLists == true && continueListOnNewline(closers: closers, openers: openers)
@@ -1323,6 +1324,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if sel.length == 0, backspaceAfterAtomicLine(at: sel.location) { return }
         if sel.length == 0, backspaceAtTableStart(sel.location) { return }
         if sel.length == 0, isAtTableCellEdge(sel.location, backward: true) { return }
+        if sel.length == 0, backspaceInComment(at: sel.location) { return }
         if sel.length == 0, backspaceAfterTable(at: sel.location) { return }
         if sel.length == 0, stepOverTablePipe(backward: true, at: sel.location) { return }
         if sel.length == 0, sel.location >= 2, isEscapeBackslash(sel.location - 2) {

@@ -175,6 +175,11 @@ final class EditorController: ObservableObject {
     func comment() {
         guard let tv = textView else { return }
         let sel = tv.selectedRange()
+        // Inside a comment, Insert Comment takes it off rather than putting one inside another.
+        if let c = tv.comment(holding: sel.location), NSMaxRange(sel) <= NSMaxRange(c) - 3 {
+            tv.uncomment(c, selection: sel)
+            return
+        }
         if sel.length > 0 {
             let inner = (tv.string as NSString).substring(with: sel)
             tv.replace(sel, with: "<!-- \(inner) -->", caret: nil, select: NSRange(location: sel.location + 5, length: (inner as NSString).length))
