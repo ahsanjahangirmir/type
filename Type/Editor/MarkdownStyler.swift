@@ -11,6 +11,9 @@ extension NSAttributedString.Key {
     static let typeHeading = NSAttributedString.Key("TypeHeading")
     /// Syntax characters that produce no glyphs ("Hide Markdown syntax").
     static let typeHidden = NSAttributedString.Key("TypeHidden")
+    /// Whole lines that take no room at all: the source of a block drawn by a view of its own
+    /// (a diagram, a board) after its first line. See `TypeTextView.isCollapsed(_:)`.
+    static let typeCollapsed = NSAttributedString.Key("TypeCollapsed")
     /// Hidden line prefixes (`## `, `> `, `- `); Backspace after one removes it whole.
     static let typeHiddenPrefix = NSAttributedString.Key("TypeHiddenPrefix")
     /// Replacement glyph (String) drawn instead of the character, e.g. "•" for "-".

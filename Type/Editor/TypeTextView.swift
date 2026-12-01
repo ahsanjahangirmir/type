@@ -83,6 +83,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Body text attributes (set by the editor). The empty last line is laid
     /// out with them, so typing its first character moves nothing.
     var bodyAttributes: [NSAttributedString.Key: Any] = [:]
+    /// Whole lines that take no room on screen though they stay in the text: folded sections,
+    /// the page outside a zoomed section (see TypeTextView+Collapse). Sorted, never overlapping.
+    var collapsedSpans: [NSRange] = []
+    var collapseObserver: NSObjectProtocol?
 
     override var typingAttributes: [NSAttributedString.Key: Any] {
         get {
@@ -111,7 +115,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             return
         }
         var attributes = s.attributes(at: source, effectiveRange: nil)
-        for key: NSAttributedString.Key in [.typeHidden, .typeHiddenPrefix, .typeAtomic, .typeGlyph, .typeTaskBox, .typeTableFill,
+        for key: NSAttributedString.Key in [.typeHidden, .typeCollapsed, .typeHiddenPrefix, .typeAtomic, .typeGlyph, .typeTaskBox, .typeTableFill,
                                             .kern, .link, .typeLink, .toolTip, .attachment, .spellingState] {
             attributes[key] = nil
         }
@@ -267,7 +271,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        for (range, _) in attributeRuns(.typeTaskBox, in: visibleCharacterRange()) {
+        for (range, _) in attributeRuns(.typeTaskBox, in: visibleCharacterRange()) where !isCollapsed(range.location) {
             addCursorRect(checkboxRect(forCharacterAt: range.location).insetBy(dx: -4, dy: -4), cursor: .pointingHand)
         }
     }
@@ -894,7 +898,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         for i in 0..<count {
             let ci = charIndexes[i]
             guard ci < storage.length else { continue }
-            if storage.attribute(.typeHidden, at: ci, effectiveRange: nil) != nil {
+            if storage.attribute(.typeHidden, at: ci, effectiveRange: nil) != nil || isCollapsed(ci) {
                 // Zero-width control glyphs (not .null) so leading hidden syntax stays on its own line.
                 if newProps == nil { newProps = Array(UnsafeBufferPointer(start: props, count: count)) }
                 newProps![i] = .controlCharacter
@@ -918,11 +922,25 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     func layoutManager(_ layoutManager: NSLayoutManager, shouldUse action: NSLayoutManager.ControlCharacterAction,
                        forControlCharacterAt charIndex: Int) -> NSLayoutManager.ControlCharacterAction {
         if let s = layoutManager.textStorage, charIndex < s.length,
-           s.attribute(.typeHidden, at: charIndex, effectiveRange: nil) != nil,
+           s.attribute(.typeHidden, at: charIndex, effectiveRange: nil) != nil || isCollapsed(charIndex),
            (s.string as NSString).character(at: charIndex) != 10 {
             return .zeroAdvancement
         }
         return action
+    }
+
+    /// A collapsed line (see TypeTextView+Collapse) takes no room.
+    func layoutManager(_ layoutManager: NSLayoutManager, shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
+                       lineFragmentUsedRect: UnsafeMutablePointer<NSRect>, baselineOffset: UnsafeMutablePointer<CGFloat>,
+                       in textContainer: NSTextContainer, forGlyphRange glyphRange: NSRange) -> Bool {
+        guard glyphRange.length > 0 else { return false }
+        let chars = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        guard chars.length > 0, isCollapsed(chars.location), isCollapsed(NSMaxRange(chars) - 1) else { return false }
+        lineFragmentRect.pointee.size.height = 0
+        lineFragmentUsedRect.pointee.size.height = 0
+        lineFragmentUsedRect.pointee.size.width = 0
+        baselineOffset.pointee = 0
+        return true
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, didCompleteLayoutFor textContainer: NSTextContainer?, atEnd layoutFinishedFlag: Bool) {
@@ -950,7 +968,14 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if ranges.count == 1, let r = ranges.first?.rangeValue, r.length == 0, r.location <= (string as NSString).length {
             let old = selectedRange().location
             // Staying put at the very start keeps the caret above a top image (Left or Up there).
-            let loc = snapOutOfAtomicLines(r.location, forward: r.location > old || (r.location == old && r.location > 0))
+            let forward = r.location > old || (r.location == old && r.location > 0)
+            var loc = snapOutOfAtomicLines(r.location, forward: forward)
+            // Never on a collapsed line (a fold, a zoom, a drawn block's source): past it, or to the line above.
+            for _ in 0..<4 {
+                let next = snapOutOfAtomicLines(snapOutOfCollapsedLines(loc, forward: forward), forward: forward)
+                if next == loc { break }
+                loc = next
+            }
             if loc != r.location { ranges = [NSValue(range: NSRange(location: loc, length: 0))] }
         }
         if ranges.count == 1, let r = ranges.first?.rangeValue, r.length == 0 {
@@ -1387,7 +1412,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
         // Quote bars
         palette.accent.dynamicAlpha(0.55).setFill()
-        for (range, _) in attributeRuns(.typeQuoteBar, in: visible, whole: true) {
+        for (range, _) in attributeRuns(.typeQuoteBar, in: visible, whole: true) where !isCollapsed(range.location) {
             let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             var union = NSRect.null
             lm.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in union = union.union(used) }
@@ -1398,7 +1423,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
         // Horizontal rules (accent-colored while selected, before Backspace deletes them)
         let selection = selectedRange()
-        for (range, _) in attributeRuns(.typeRule, in: visible) {
+        for (range, _) in attributeRuns(.typeRule, in: visible) where !isCollapsed(range.location) {
             let g = lm.glyphIndexForCharacter(at: range.location)
             let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
             let y = frag.midY + textContainerOrigin.y
@@ -1410,12 +1435,12 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         // Tables
         var drawnTables = Set<Int>()
         for (_, value) in attributeRuns(.typeTable, in: visible) {
-            guard let table = (value as? NSValue)?.rangeValue, drawnTables.insert(table.location).inserted else { continue }
+            guard let table = (value as? NSValue)?.rangeValue, !isCollapsed(table.location), drawnTables.insert(table.location).inserted else { continue }
             drawTableGrid(table)
         }
 
         // Checkboxes
-        for (range, value) in attributeRuns(.typeTaskBox, in: visible) {
+        for (range, value) in attributeRuns(.typeTaskBox, in: visible) where !isCollapsed(range.location) {
             let checked = (value as? Bool) == true
             let r = checkboxRect(forCharacterAt: range.location)
             guard r.intersects(rect) else { continue }
@@ -1474,6 +1499,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 : textContainerOrigin.x + frag.minX
             let frame = NSRect(x: x.rounded(), y: (textContainerOrigin.y + frag.minY + 8).rounded(), width: size.width, height: size.height)
             if view.frame != frame { view.frame = frame }
+            let collapsed = isCollapsed(range.location)
+            if view.isHidden != collapsed { view.isHidden = collapsed }
         }
         updateImageSelection()
     }
