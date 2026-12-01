@@ -261,11 +261,13 @@ struct BoardColumnView: View {
         DragGesture(minimumDistance: 5, coordinateSpace: .named(BoardView.space))
             .onChanged { value in
                 guard controller.editingID != id else { return }
-                if controller.drag == nil {
+                let begins = controller.drag == nil
+                if begins {
                     guard !controller.dragSpent else { return }
                     controller.beginColumnDrag(column, at: value.startLocation)
                 }
-                controller.moveDrag(to: value.location)
+                // Once the mouse monitor has the drag, it moves the copy (once per move, not twice).
+                if begins || controller.dragAnchor == nil { controller.moveDrag(to: value.location) }
                 controller.noteDragPointer(value.location)
             }
             .onEnded { _ in
@@ -444,11 +446,13 @@ struct BoardCardView: View {
         DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardView.space))
             .onChanged { value in
                 guard !isEditing, !lifted else { return }
-                if controller.drag == nil {
+                let begins = controller.drag == nil
+                if begins {
                     guard !controller.dragSpent else { return }
                     controller.beginCardDrag(card, at: value.startLocation)
                 }
-                controller.moveDrag(to: value.location)
+                // Once the mouse monitor has the drag, it moves the copy (once per move, not twice).
+                if begins || controller.dragAnchor == nil { controller.moveDrag(to: value.location) }
                 controller.noteDragPointer(value.location)
             }
             .onEnded { _ in

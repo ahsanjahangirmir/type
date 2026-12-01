@@ -54,16 +54,16 @@ final class BoardController: ObservableObject {
     @Published var justDropped: Int?
     /// Esc cancelled the drag while the pointer is still down: ignore the rest of that gesture.
     var dragSpent = false
-    var escMonitor: Any?
+    /// What a drag installs: the mouse and Esc monitors, the edge-scroll timer and the closed hand.
+    let dragSupport = DragSupport()
     /// Follows the mouse while a drag is on (see BoardController+Drag): the pointer moves the lifted
     /// copy, and the release drops it, even when the gesture that began it went with its card's view.
-    var dragMouseMonitor: Any?
+    var dragMouseMonitor: Any? { dragSupport.mouse }
     /// Where the drag's pointer was, in the board and in the window, when it was last known.
     var dragAnchor: (board: CGPoint, window: CGPoint)?
     /// A card shown as hovered (DEBUG launch arguments only).
     @Published var debugHover: Int?
     var debugApplied = false
-    var edgeTimer: Timer?
 
     // MARK: Source
 

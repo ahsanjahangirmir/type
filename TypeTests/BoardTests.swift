@@ -419,7 +419,7 @@ final class BoardTests: XCTestCase {
         let e = LiveEditor("Plan\n/")
         defer { e.close() }
         e.controller.insertBoard(NSRange(location: 5, length: 1))
-        XCTAssertEqual(e.text, "Plan\n" + Board.template + "\n", "with an empty line under it to write on")
+        XCTAssertEqual(e.text, "Plan\n" + Board.template + "\n\n", "with a blank line under it, then one to write on")
         e.spin(0.4)
         let c = e.tv.boardViews.first!.controller
         XCTAssertEqual(c.editingID.flatMap(c.line(ofID:)), Board.templateFirstCard)
@@ -450,12 +450,26 @@ final class BoardTests: XCTestCase {
         let end = (e.text as NSString).length
         e.controller.insertBoard(NSRange(location: end, length: 0))
         e.spin(0.4)
-        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\n")
+        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\n\n")
         e.window.makeFirstResponder(e.tv)
         e.tv.setSelectedRange(NSRange(location: 0, length: 0))
         e.tv.moveToEndOfDocument(nil)
         XCTAssertEqual(e.tv.selectedRange().location, (e.text as NSString).length)
-        e.type("After")
-        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\nAfter")
+        e.type("- After")
+        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\n\n- After")
+        XCTAssertEqual(BoardScanner.blocks(in: e.text).first.map { NSMaxRange($0) }, ("Plans\n" + Board.template as NSString).length,
+                       "a list written under the board isn't part of it")
+    }
+
+    /// A board put in above other text keeps a blank line between them.
+    func testABoardAboveTextKeepsABlankLineUnderIt() {
+        let e = LiveEditor("Plans\n\n- Next\n")
+        defer { e.close() }
+        e.controller.insertBoard(NSRange(location: 6, length: 0))
+        XCTAssertEqual(e.text, "Plans\n" + Board.template + "\n\n- Next\n")
+        let f = LiveEditor("Plans\n\n\nNext\n")
+        defer { f.close() }
+        f.controller.insertBoard(NSRange(location: 6, length: 0))
+        XCTAssertEqual(f.text, "Plans\n" + Board.template + "\n\nNext\n", "a blank line already there is enough")
     }
 }

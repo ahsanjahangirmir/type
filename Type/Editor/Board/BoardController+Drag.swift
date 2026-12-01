@@ -159,8 +159,7 @@ extension BoardController {
             guard let d = drag, !d.settling, let a = dragAnchor else { return }
             moveDrag(to: CGPoint(x: a.board.x + windowLocation.x - a.window.x, y: a.board.y - (windowLocation.y - a.window.y)))
         case .leftMouseUp:
-            if let monitor = dragMouseMonitor { NSEvent.removeMonitor(monitor) }
-            dragMouseMonitor = nil
+            dragSupport.removeMouse()
             dragAnchor = nil
             dragSpent = false
             if let d = drag, !d.settling { endDrag() }
@@ -176,29 +175,35 @@ extension BoardController {
     }
 
     private func startDragSupport() {
-        if let monitor = dragMouseMonitor { NSEvent.removeMonitor(monitor) }
-        dragMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
-            MainActor.assumeIsolated { self?.handleDragMouse(event.type, windowLocation: event.locationInWindow) }
+        let support = dragSupport
+        support.tearDown()
+        // Each holds the controller weakly; one that finds it gone takes everything down.
+        support.mouse = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { return support.tearDown() }
+                self.handleDragMouse(event.type, windowLocation: event.locationInWindow)
+            }
             return event
         }
         NSCursor.closedHand.push()
-        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 53, let self, self.drag != nil else { return event }
-            self.cancelDrag()
-            return nil
+        support.cursorPushed = true
+        support.esc = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { support.tearDown(); return event }
+                guard event.keyCode == 53, self.drag != nil else { return event }
+                self.cancelDrag()
+                return nil
+            }
         }
-        edgeTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.edgeScroll() }
+        support.timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return support.tearDown() }
+                self.edgeScroll()
+            }
         }
     }
 
-    private func stopDragSupport() {
-        NSCursor.pop()
-        if let escMonitor { NSEvent.removeMonitor(escMonitor) }
-        escMonitor = nil
-        edgeTimer?.invalidate()
-        edgeTimer = nil
-    }
+    private func stopDragSupport() { dragSupport.stop() }
 
     /// Near the board's left or right edge, scroll toward it: faster the closer the pointer is.
     private func edgeScroll() {
@@ -218,5 +223,35 @@ extension BoardController {
 
     private func commitEditingIfNeeded() {
         if editingID != nil { NSApp.keyWindow?.makeFirstResponder(host?.textView) }
+    }
+}
+
+/// What a board drag installs, held apart from its controller so that a controller freed mid-drag
+/// (its board deleted, the page closed) still has it all taken down by the next event or tick.
+@MainActor
+final class DragSupport {
+    var mouse: Any?
+    var esc: Any?
+    var timer: Timer?
+    var cursorPushed = false
+
+    func removeMouse() {
+        if let mouse { NSEvent.removeMonitor(mouse) }
+        mouse = nil
+    }
+
+    /// Everything but the mouse monitor, which stays until the release.
+    func stop() {
+        if cursorPushed { NSCursor.pop() }
+        cursorPushed = false
+        if let esc { NSEvent.removeMonitor(esc) }
+        esc = nil
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func tearDown() {
+        removeMouse()
+        stop()
     }
 }

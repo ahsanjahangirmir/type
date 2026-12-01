@@ -9,10 +9,11 @@ extension EditorController {
         let line = ns.lineRange(for: NSRange(location: range.location, length: 0))
         let before = range.location > line.location
         let afterEnd = NSMaxRange(range)
-        // A line break after it, unless one follows already: at the end of the page that leaves
-        // an empty line under the board, where writing goes on.
-        let after = afterEnd >= ns.length || ns.character(at: afterEnd) != 10
-        let text = (before ? "\n" : "") + Board.template + (after ? "\n" : "")
+        // A blank line under it (keeping any that's there): what's written below is then a
+        // paragraph of its own, not more cards for the board (or, elsewhere, part of its last card).
+        var breaks = 0
+        while breaks < 2, afterEnd + breaks < ns.length, ns.character(at: afterEnd + breaks) == 10 { breaks += 1 }
+        let text = (before ? "\n" : "") + Board.template + String(repeating: "\n", count: 2 - breaks)
         let start = range.location + (before ? 1 : 0)
         let end = start + (Board.template as NSString).length
         tv.replace(range, with: text, caret: min(end + 1, (tv.string as NSString).length + (text as NSString).length - range.length))
