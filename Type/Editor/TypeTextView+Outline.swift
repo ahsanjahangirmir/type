@@ -390,7 +390,11 @@ extension TypeTextView {
         refreshOutline()
         setSelectedRange(selection)
         let changed = NSRange(location: range.location, length: (text as NSString).length)
-        um?.registerUndo(withTarget: self) { tv in
+        um?.registerUndo(withTarget: self) { [weak um] tv in
+            // Only while this view still edits the page the move was made on, and holds what it wrote
+            // (the window may show another page by now, with this page's undo reached from elsewhere).
+            let ns = tv.string as NSString
+            guard tv.undoManager === um, NSMaxRange(changed) <= ns.length, ns.substring(with: changed) == text else { return }
             tv.applyOutlineEdit(changed, with: old, selection: oldSelection, folds: oldFolds, actionName: actionName)
         }
         um?.setActionName(actionName)

@@ -9,7 +9,7 @@ extension BoardController {
     func applyDebugPreview() {
         guard !debugApplied, let board else { return }
         debugApplied = true
-        let defaults = UserDefaults.standard
+        let defaults = LaunchArguments()
         func line(_ key: String) -> Int? {
             guard let text = defaults.string(forKey: key) else { return nil }
             return board.items.first { $0.text.hasPrefix(text) }?.line

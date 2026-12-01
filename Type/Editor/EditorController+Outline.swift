@@ -102,7 +102,7 @@ extension EditorController {
     /// `-TypeZoom <text>` zooms into that heading, `-TypeFoldHover <text>` shows the chevron beside it,
     /// `-TypeMoveWash <text>` moves that block down (for the wash).
     func applyOutlineDebugPreview() {
-        let defaults = UserDefaults.standard
+        let defaults = LaunchArguments()
         guard let tv = textView else { return }
         let ns = tv.string as NSString
         func lineStart(_ text: String) -> Int? {

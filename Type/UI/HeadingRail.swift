@@ -97,7 +97,7 @@ struct HeadingRail: View {
             }
             #if DEBUG
             .onAppear {
-                if let i = UserDefaults.standard.string(forKey: "TypeRailHover").flatMap(Int.init), i < marks.count {
+                if let i = LaunchArguments().string(forKey: "TypeRailHover").flatMap(Int.init), i < marks.count {
                     hoverY = Self.padding + pitch * (CGFloat(i) + 0.5)
                 }
             }

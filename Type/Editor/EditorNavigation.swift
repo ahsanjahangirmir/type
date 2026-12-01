@@ -392,7 +392,7 @@ extension EditorNavigation {
     /// hover card for a link to Title, `-TypeLinkCreate Title` the create prompt, `-TypeRenameFrom "Old"`
     /// the rename prompt as if the open page had been called Old).
     func applyDebugPreview() {
-        let defaults = UserDefaults.standard
+        let defaults = LaunchArguments()
         guard let tv = textView else { return }
         let links = PageLinks.links(in: tv.string)
         if let q = defaults.string(forKey: "TypeLinkSuggest"), let link = links.first(where: { $0.page == q }) {

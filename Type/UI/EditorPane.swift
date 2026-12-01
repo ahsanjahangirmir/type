@@ -242,7 +242,7 @@ struct EditorPane: View {
     /// (`-TypeOutline YES`, `-TypeScroll 0.4`, `-TypeSelect "some text"`).
     private func applyDebugPreview() {
         #if DEBUG
-        let defaults = UserDefaults.standard
+        let defaults = LaunchArguments()
         if defaults.bool(forKey: "TypeOutline") { showOutline = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             if defaults.object(forKey: "TypeScroll") != nil {

@@ -50,6 +50,8 @@ struct BlockMap {
     let lines: [NSRange]
     let sections: [Section]
     let items: [Item]
+    /// Each item's index by where its line starts (a long list is looked up, not searched).
+    private let itemAtLine: [Int: Int]
     /// The page's blocks, in order (nested list items are part of their top item).
     let blocks: [Block]
 
@@ -161,6 +163,9 @@ struct BlockMap {
             i += 1
         }
         self.items = items
+        var itemAtLine: [Int: Int] = [:]
+        for (index, item) in items.enumerated() { itemAtLine[item.line.location] = index }
+        self.itemAtLine = itemAtLine
 
         // Blocks.
         var blocks: [Block] = []
@@ -185,7 +190,7 @@ struct BlockMap {
                 i = span.upperBound
             case .board:
                 // The board's list is the one directly under its marker line.
-                if i + 1 < lines.count, case .list = kinds[i + 1], let first = items.firstIndex(where: { $0.line.location == lines[i + 1].location }) {
+                if i + 1 < lines.count, case .list = kinds[i + 1], let first = itemAtLine[lines[i + 1].location] {
                     let list = items[first].list
                     let end = items.filter { $0.list == list }.map { NSMaxRange($0.range) }.max() ?? NSMaxRange(lines[i])
                     blocks.append(Block(range: NSRange(location: lines[i].location, length: end - lines[i].location), kind: .board))
@@ -198,7 +203,7 @@ struct BlockMap {
                 add(i, i, .heading(level))
                 i += 1
             case .list:
-                let item = items.first { $0.line.location == lines[i].location }
+                let item = itemAtLine[lines[i].location].map { items[$0] }
                 let end = item.map { NSMaxRange($0.range) } ?? NSMaxRange(lines[i])
                 blocks.append(Block(range: NSRange(location: lines[i].location, length: end - lines[i].location), kind: .listItem))
                 i = lineIndex(end - 1) + 1
@@ -262,7 +267,7 @@ struct BlockMap {
 
     /// The list item whose line starts at `location`.
     func itemIndex(at location: Int) -> Int? {
-        items.firstIndex { $0.line.location == location }
+        itemAtLine[location]
     }
 
     /// The items of the same list at the same level as `index`, in order.
