@@ -33,6 +33,7 @@ extension EditorController {
 
     /// The editor is showing another page (or was just built): a search result waiting to be opened goes to its match.
     func documentLoaded() {
+        navigation.window?.documentLoaded()
         guard revealSearchPending else { return }
         revealSearchPending = false
         DispatchQueue.main.async { [weak self] in self?.revealSearchMatch() }

@@ -67,6 +67,11 @@ struct EditorTextView: NSViewRepresentable {
         scroll.documentView = tv
         controller.textView = tv
         controller.rail.attach(scroll)
+        controller.navigation.attach(tv, styler: coordinator.styler)
+        tv.restyleAll = { [weak tv, weak coordinator] in
+            guard let tv, let coordinator else { return }
+            coordinator.restyle(tv, range: nil)
+        }
         tv.onSearchMatchesChange = { [weak controller] ranges in
             MainActor.assumeIsolated { controller?.searchMatchesChanged(ranges) }
         }

@@ -87,6 +87,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// the page outside a zoomed section (see TypeTextView+Collapse). Sorted, never overlapping.
     var collapsedSpans: [NSRange] = []
     var collapseObserver: NSObjectProtocol?
+    /// Typing, clicking and hovering page links (see TypeTextView+PageLinks).
+    weak var pageLinks: PageLinkHandling?
+    /// Restyles the whole page (after pages were added or renamed, so links find them).
+    var restyleAll: (() -> Void)?
 
     override var typingAttributes: [NSAttributedString.Key: Any] {
         get {
@@ -262,6 +266,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         super.mouseMoved(with: event)
         // The chrome decides on screen coordinates, so forward every move.
         events?.textViewMouseMoved(self)
+        pageLinkMouseMoved(event)
         let point = convert(event.locationInWindow, from: nil)
         if (event.modifierFlags.contains(.command) && link(at: point) != nil)
             || taskBox(at: point) != nil {
@@ -297,6 +302,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     override func doCommand(by selector: Selector) {
         if events?.textView(self, handleSlashCommand: selector) == true { return }
+        if pageLinks?.handlePageLinkKey(selector) == true { return }
         if selector == #selector(insertNewline(_:)), newlineAfterSelectedAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), newlineBeforeAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), insertTableRowOnNewline() { return }
@@ -353,6 +359,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let fromKeyboard = NSApp.currentEvent?.type == .keyDown
         let plain = replacementRange.location == NSNotFound || replacementRange == selectedRange()
         if plain, typed == " ", pendingFormats.isEmpty, convertListShortcut() { return }
+        if plain, handlePageLinkTyping(typed) { return }
         if !(plain && (typeBesideAtomicLine(literal) || insertWithPendingFormats(literal, typed: typed))) {
             insertSmart(typed: typed, literal: literal, replacementRange: replacementRange)
         }
@@ -853,6 +860,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     override func mouseDown(with event: NSEvent) {
         events?.textViewWillMouseDown(self)
         let point = convert(event.locationInWindow, from: nil)
+        if followPageLinkOnClick(event) { return }
         if event.modifierFlags.contains(.command), let url = link(at: point) {
             NSWorkspace.shared.open(url)
             return

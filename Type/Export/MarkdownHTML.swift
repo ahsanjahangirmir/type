@@ -173,9 +173,11 @@ enum MarkdownHTML {
     private static let codeSpan = try! NSRegularExpression(pattern: #"(`+)(.+?)\1"#)
 
     static func inline(_ source: String) -> String {
+        // Page links (`[[Page|shown]]`) read as their shown text, without brackets.
+        var placeholders: [String] = []
+        let source = pageLinks(in: source, placeholders: &placeholders)
         let text = MarkdownEscapes.protect(source)
         // Protect code spans first.
-        var placeholders: [String] = []
         let ns = text as NSString
         var protected = ""
         var last = 0
@@ -209,6 +211,18 @@ enum MarkdownHTML {
         return s.unicodeScalars.reduce(into: "") { out, u in
             if (0xE121...0xE17E).contains(u.value), let c = UnicodeScalar(u.value - 0xE100) { out += escape(String(c)) } else { out.unicodeScalars.append(u) }
         }
+    }
+
+    /// Each page link in `line` swapped for a placeholder holding its shown text.
+    private static func pageLinks(in line: String, placeholders: inout [String]) -> String {
+        let links = PageLinks.links(inLine: line)
+        guard !links.isEmpty else { return line }
+        let out = NSMutableString(string: line)
+        for link in links.reversed() {
+            placeholders.append(escape(link.shownText))
+            out.replaceCharacters(in: link.range, with: "\u{E000}\(placeholders.count - 1)\u{E001}")
+        }
+        return out as String
     }
 
     private static let emptyLinkRegex = try! NSRegularExpression(pattern: #"(?<!!)\[\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)"#)

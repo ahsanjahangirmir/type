@@ -230,7 +230,17 @@ struct OutlineCard: View {
     @ObservedObject var controller: EditorController
     var maxHeight: CGFloat
     @EnvironmentObject private var settings: AppSettings
+    @ObservedObject private var navigation: EditorNavigation
     @State private var listHeight: CGFloat = 0
+
+    init(controller: EditorController, maxHeight: CGFloat) {
+        self.controller = controller
+        self.maxHeight = maxHeight
+        navigation = controller.navigation
+    }
+
+    /// Room the "Linked from" section may take (see BacklinksSection).
+    private var backlinksHeight: CGFloat { navigation.backlinks.isEmpty ? 0 : min(260, maxHeight * 0.42) }
 
     private static let header: CGFloat = 34
 
@@ -262,7 +272,7 @@ struct OutlineCard: View {
                         .padding(.bottom, 8)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
                     }
-                    .frame(height: max(30, min(listHeight, maxHeight - Self.header - 4)))
+                    .frame(height: max(30, min(listHeight, maxHeight - Self.header - 4 - (backlinksHeight > 0 ? backlinksHeight + 34 : 0))))
                     .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted), hitWidth: 9)
                     .onChange(of: controller.currentHeading) { _, heading in
                         guard let heading else { return }
@@ -270,7 +280,9 @@ struct OutlineCard: View {
                     }
                 }
             }
+            BacklinksSection(navigation: navigation, maxHeight: backlinksHeight)
         }
+        .animation(Motion.animation(.easeOut(duration: 0.2)), value: navigation.backlinks.isEmpty)
         .frame(width: OutlineLayout.cardWidth, alignment: .leading)
         .glassEffect(settings.theme.palette.chromeGlass, in: .rect(cornerRadius: 18, style: .continuous))
         .shadow(color: .black.opacity(0.08), radius: 18, y: 6)

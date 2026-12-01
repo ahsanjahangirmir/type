@@ -122,6 +122,10 @@ struct EditorPane: View {
             .overlay(alignment: .trailing) { headingRail }
             .overlay(alignment: .topLeading) { formatBarOverlay }
             .overlay(alignment: .topLeading) { slashOverlay }
+            .overlay(alignment: .topLeading) {
+                PageLinkOverlays(navigation: controller.navigation, size: editorSize,
+                                 bottomInset: settings.showStats ? 64 : 16, chromeShown: chromeShown)
+            }
             .overlay(alignment: .bottom) {
                 VStack(spacing: 10) {
                     if let notice = settings.fontNotice, showFontNotice {
@@ -216,6 +220,7 @@ struct EditorPane: View {
                 tv.scrollRangeToVisible(range)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { controller.showFormatBar() }
             }
+            controller.navigation.applyDebugPreview()
         }
         #endif
     }

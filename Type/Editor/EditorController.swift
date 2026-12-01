@@ -50,6 +50,8 @@ final class EditorController: ObservableObject {
 
     /// The hairline scroll rail beside the page.
     let rail = EditorScrollRail()
+    /// Page links, backlinks and Back/Forward for this editor (see EditorNavigation).
+    lazy var navigation = EditorNavigation(controller: self)
     var formatBarTask: Task<Void, Never>?
     var formatBarActing = false
     var findQuery = ""
@@ -223,6 +225,7 @@ final class EditorController: ObservableObject {
         // The outline can lag behind the text, so its offsets may be past the end.
         let length = (tv.string as NSString).length
         let location = min(max(0, location), length)
+        navigation.willReveal(location)
         tv.setSelectedRange(NSRange(location: location, length: 0))
         tv.window?.makeFirstResponder(tv)
         if let clip = tv.enclosingScrollView?.contentView {

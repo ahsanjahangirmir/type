@@ -144,6 +144,8 @@ final class MarkdownStyler {
     var columnWidth: CGFloat = 700
     /// Resolves an image path from the Markdown source to a loaded image.
     var imageProvider: ((String) -> NSImage?)?
+    /// Whether a page link finds its page (see MarkdownStyler+PageLinks); nil treats every link as found.
+    var pageLinkExists: ((PageLink) -> Bool)?
 
     init(config: EditorConfig) { self.config = config }
 
@@ -694,7 +696,9 @@ final class MarkdownStyler {
         guard range.length > 0 else { return }
         let source = ns.substring(with: range)
         // Escaped characters are hidden behind placeholders so no pattern can use them as syntax.
-        let str = MarkdownEscapes.masked(source)
+        // Page links too: they are styled on their own (MarkdownStyler+PageLinks).
+        let pageLinks = PageLinks.links(inLine: source)
+        let str = Self.masking(pageLinks, in: MarkdownEscapes.masked(source))
         let base = range.location
         let all = NSRange(location: 0, length: (str as NSString).length)
         func at(_ r: NSRange) -> NSRange { NSRange(location: r.location + base, length: r.length) }
@@ -788,6 +792,7 @@ final class MarkdownStyler {
         for m in MDPattern.bareURL.matches(in: str, range: all) where outsideCode(at(m.range)) && !linkRanges.contains(where: { NSIntersectionRange($0, at(m.range)).length > 0 }) {
             s.addAttributes([.foregroundColor: accentColor, .typeLink: MarkdownEscapes.unescaped(ns.substring(with: at(m.range)))], range: at(m.range))
         }
+        stylePageLinks(s, pageLinks, base: base)
     }
 
     /// A syntax marker: dimmed and hidden.
@@ -796,13 +801,13 @@ final class MarkdownStyler {
         hideRange(s, r, prefix: prefix)
     }
 
-    private func hideRange(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
+    func hideRange(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
         guard r.length > 0 else { return }
         s.addAttribute(.typeHidden, value: true, range: r)
         if prefix { s.addAttribute(.typeHiddenPrefix, value: true, range: r) }
     }
 
-    private func dim(_ s: NSTextStorage, _ r: NSRange) {
+    func dim(_ s: NSTextStorage, _ r: NSRange) {
         s.addAttribute(.foregroundColor, value: syntaxColor, range: r)
     }
 
