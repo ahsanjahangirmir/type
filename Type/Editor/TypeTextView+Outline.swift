@@ -26,17 +26,29 @@ extension TypeTextView {
 
     func isFolded(_ anchor: Int) -> Bool { outlining.folds.contains(anchor) }
 
+    /// Whether folding at `anchor` would hide what the zoom shows: the line it opens on, or a
+    /// heading or item around it.
+    func foldHidesZoom(_ anchor: Int) -> Bool {
+        guard let zoom = outlining.zoom, anchor <= zoom.location, let range = blockMap.foldRange(at: anchor) else { return false }
+        return NSIntersectionRange(range, zoom).length > 0 || anchor == zoom.location
+    }
+
     /// The lines the fold at `anchor` hides now.
     func foldedRange(at anchor: Int) -> NSRange? { outlining.hidden[anchor] }
 
     func toggleFold(_ anchor: Int, animated: Bool = true) {
         var folds = outlining.folds
-        if folds.contains(anchor) { folds.remove(anchor) } else { folds.insert(anchor) }
+        if folds.contains(anchor) {
+            folds.remove(anchor)
+        } else {
+            guard !foldHidesZoom(anchor) else { return }
+            folds.insert(anchor)
+        }
         setFolds(folds, focus: anchor, animated: animated)
     }
 
     func fold(_ anchor: Int, animated: Bool = true) {
-        guard !isFolded(anchor), blockMap.foldRange(at: anchor) != nil else { return }
+        guard !isFolded(anchor), !foldHidesZoom(anchor), blockMap.foldRange(at: anchor) != nil else { return }
         setFolds(outlining.folds.union([anchor]), focus: anchor, animated: animated)
     }
 
@@ -270,7 +282,8 @@ extension TypeTextView {
         guard glyph < lm.numberOfGlyphs else { return nil }
         let ns = s.string as NSString
         let line = ns.lineRange(for: NSRange(location: lm.characterIndexForGlyph(at: glyph), length: 0))
-        guard !isCollapsed(line.location), isBulletItem(line) else { return nil }
+        // The item zoomed into is already all that shows: its bullet does nothing.
+        guard !isCollapsed(line.location), line.location != outlining.zoom?.location, isBulletItem(line) else { return nil }
         guard let ring = foldedBulletRingRect(line.location), !ring.box, ring.rect.insetBy(dx: -2, dy: -2).contains(point) else { return nil }
         return line.location
     }
@@ -319,7 +332,8 @@ extension TypeTextView {
         let visible = visibleRect
         for (range, value) in attributeRuns(.typeGlyph, in: visibleCharacterRange()) where (value as? String) == "•" && !isCollapsed(range.location) {
             let line = ns.lineRange(for: NSRange(location: range.location, length: 0))
-            guard isBulletItem(line), let ring = foldedBulletRingRect(line.location), !ring.box, ring.rect.intersects(visible) else { continue }
+            guard line.location != outlining.zoom?.location, isBulletItem(line),
+                  let ring = foldedBulletRingRect(line.location), !ring.box, ring.rect.intersects(visible) else { continue }
             addCursorRect(ring.rect.insetBy(dx: -2, dy: -2), cursor: .pointingHand)
         }
     }

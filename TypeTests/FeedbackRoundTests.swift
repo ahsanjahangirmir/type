@@ -472,6 +472,13 @@ extension FeedbackRoundTests {
         f.controller.comment()
         XCTAssertEqual(f.text, "Intro a note end\n")
         XCTAssertEqual(f.tv.selectedRange(), (f.text as NSString).range(of: "note e"))
+
+        // Just after a comment, a caret puts a new one in.
+        let g = LiveEditor("Intro <!-- a note -->\n")
+        defer { g.close() }
+        g.caret(at: 21)
+        g.controller.comment()
+        XCTAssertEqual(g.text, "Intro <!-- a note --><!--  -->\n")
     }
 
     /// Bold in an italic run (a quote, say) stays italic at a light body weight.
@@ -518,6 +525,17 @@ extension FeedbackRoundTests {
         XCTAssertTrue(shown("Ideas for 2026", in: e), "the item zoomed into never folds away")
         XCTAssertTrue(shown("Crypto course", in: e))
         XCTAssertFalse(e.tv.isFolded((e.text as NSString).range(of: "## Side hustles").location), "nor the section around it")
+        // Nor by name (the outline's fold button), and its own bullet no longer zooms.
+        let ideas = (e.text as NSString).lineRange(for: NSRange(location: (e.text as NSString).range(of: "Ideas for 2026").location, length: 0)).location
+        e.tv.fold(ideas, animated: false)
+        e.tv.fold((e.text as NSString).range(of: "## Side hustles").location, animated: false)
+        XCTAssertTrue(shown("Crypto course", in: e))
+        let ring = try XCTUnwrap(e.tv.foldedBulletRingRect(ideas)?.rect)
+        XCTAssertNil(e.tv.bulletAnchor(at: NSPoint(x: ring.midX, y: ring.midY)))
+        // An item inside still folds.
+        let crypto = (e.text as NSString).lineRange(for: NSRange(location: (e.text as NSString).range(of: "Crypto course").location, length: 0)).location
+        e.tv.fold(crypto, animated: false)
+        XCTAssertTrue(e.tv.isFolded(crypto))
     }
 
     /// Without an undo manager, ⌘⌫ asks first rather than trashing a page nothing can bring back.

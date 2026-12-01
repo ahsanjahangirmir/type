@@ -100,7 +100,7 @@ extension EditorController {
     /// Whether the heading has anything under it to fold.
     func canFold(_ item: OutlineItem) -> Bool {
         guard let tv = textView else { return false }
-        return tv.blockMap.foldRange(at: item.location) != nil
+        return tv.blockMap.foldRange(at: item.location) != nil && !tv.foldHidesZoom(item.location)
     }
 
     func fold(_ item: OutlineItem) { textView?.fold(item.location) }

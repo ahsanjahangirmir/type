@@ -46,8 +46,9 @@ extension TypeTextView {
         guard NSMaxRange(range) <= ns.length else { return [] }
         let lines = ns.lineRange(for: range)
         return Self.oneLineComment.matches(in: string, range: lines).map(\.range).filter { c in
+            // A caret only counts inside the marks: just before or after them, a new comment goes in.
             !isInsideCode(at: c.location) && (range.length == 0
-                ? NSLocationInRange(range.location, c) || range.location == NSMaxRange(c)
+                ? range.location > c.location && range.location < NSMaxRange(c)
                 : NSIntersectionRange(range, c).length > 0)
         }
     }
