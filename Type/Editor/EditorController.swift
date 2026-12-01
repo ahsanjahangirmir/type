@@ -175,9 +175,14 @@ final class EditorController: ObservableObject {
     func comment() {
         guard let tv = textView else { return }
         let sel = tv.selectedRange()
-        // Inside a comment, Insert Comment takes it off rather than putting one inside another.
+        // On a comment, Insert Comment takes it off rather than putting one inside another.
         if let c = tv.comment(holding: sel.location), NSMaxRange(sel) <= NSMaxRange(c) - 3 {
             tv.uncomment(c, selection: sel)
+            return
+        }
+        let touched = tv.comments(touching: sel)
+        if !touched.isEmpty {
+            tv.uncomment(touched, selection: sel)
             return
         }
         if sel.length > 0 {
