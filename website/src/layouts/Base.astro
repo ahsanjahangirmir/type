@@ -1,34 +1,60 @@
 ---
-import { site } from '../data/site';
+import { site, themes } from '../data/site';
+import '@fontsource-variable/fraunces/full.css';
+import '@fontsource-variable/fraunces/wght-italic.css';
+import '@fontsource-variable/geist/index.css';
+import '@fontsource-variable/geist-mono/index.css';
 import '../styles/site.css';
+// Every theme × mode as CSS custom properties; the registered @property colors in site.css let them crossfade.
+const themeCss = themes.flatMap(t => (['light', 'dark'] as const).map(m => {
+  const s = t[m];
+  return `html[data-theme="${t.id}"][data-mode="${m}"]{--page:${s.page};--sidebar:${s.sidebar};--ink:${s.ink};--muted:${s.muted};--accent:${s.accent};--selection:${s.selection};--highlight:${s.highlight};--code:${s.code};--rule:${s.rule};color-scheme:${m}}`;
+})).join('');
 interface Props { title?: string; description?: string; }
 const { title = site.title, description = site.description } = Astro.props;
 const canonical = new URL(Astro.url.pathname, Astro.site);
 const preview = import.meta.env.VERCEL_ENV !== 'production';
-const schema = { '@context': 'https://schema.org', '@type': 'SoftwareApplication', name: 'Type', operatingSystem: 'macOS 26+', applicationCategory: 'ProductivityApplication', description, url: canonical.href, codeRepository: site.github, offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' } };
+const schema = {
+  '@context': 'https://schema.org', '@type': 'SoftwareApplication', name: 'Type', operatingSystem: 'macOS 26+',
+  applicationCategory: 'ProductivityApplication', description, url: canonical.href, codeRepository: site.github,
+  image: new URL('/og.jpg', Astro.site).href, offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+};
 ---
 <!doctype html>
-<html lang="en">
+<html lang="en" data-mode="dark" data-theme="ink">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>{title}</title>
     <meta name="description" content={description} />
-    <meta name="theme-color" content="#171817" />
+    <meta name="theme-color" content="#070B14" />
     {preview && <meta name="robots" content="noindex, nofollow" />}
     <link rel="canonical" href={canonical} />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="sitemap" href="/sitemap-index.xml" />
-    <link rel="preload" href="/fonts/boska-400-normal.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/fonts/switzer-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Type" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonical} />
-    <meta property="og:image" content={new URL('/og.png', Astro.site)} />
+    <meta property="og:image" content={new URL('/og.jpg', Astro.site)} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="The Type app icon beside a Type window in its Ink theme." />
     <meta name="twitter:card" content="summary_large_image" />
     <script type="application/ld+json" set:html={JSON.stringify(schema)} />
+    <style is:inline set:html={themeCss}></style>
+    <script is:inline>
+      // Restore a theme the visitor picked earlier before first paint (falls back to Ink, dark).
+      try {
+        var t = localStorage.getItem('type-site-theme'), m = localStorage.getItem('type-site-mode');
+        if (t) document.documentElement.dataset.theme = t;
+        if (m) document.documentElement.dataset.mode = m;
+      } catch (e) {}
+      document.documentElement.classList.add('js');
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches) document.documentElement.classList.add('reduced');
+    </script>
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>

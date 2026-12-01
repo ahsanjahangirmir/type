@@ -1,78 +1,107 @@
-# Type product page
+# Type product page: design
 
-## Brief and agreed scope
-A free, open source, native macOS writing application for everyone who opens a MacBook to write and keep their thoughts organized. The visitor must remember that fluid writing should not be a paid luxury. Primary action: open the actual GitHub repository. One product page only, plus a useful 404; no documentation site, waitlist, invented testimonials, download claims, or additional marketing pages.
+## Brief
 
-Reference: https://grail-app.com/. Borrow scale, depth, and choreographed continuity, not its assets or layouts. User selected the disappearing interface and strongly experimental motion. Capture real Type under several themes. Existing app data and working changes must be preserved.
+Type is a free, open source, native Mac writing app. The page should make a visitor want to write in it, and show how much it can do without reading like a feature list. The primary action is the GitHub repository. It is one page plus a 404: no waitlist, no invented testimonials, no download counts, no paid tiers.
 
-## Three concepts (originality / fit / feasibility / portability; 1–5, lower portability is better)
-1. The disappearing interface (process): the website makes room for a thought as the surrounding tools recede. Anchor: Type's auto-hiding toolbar, paragraph focus and hideable sidebar. Signature: a spatial scatter of actual interface fragments converges into a real writing window, then recedes during a focus demonstration. Emotion: space opening up. Screenshot: enormous literary typography above a tilted real Mac window. Scores: 4 / 5 / 5 / 2. Selected: demonstrates the actual promise through the behavior of the page.
-2. The living manuscript (material): the website is a draft that becomes readable as Markdown resolves. Anchor: live Markdown and hidden syntax. Signature: annotated draft to finished text. Emotion: discovery. Screenshot: half-marked-up, half-resolved manuscript. Scores: 4 / 4 / 4 / 3. Rejected: puts Markdown literacy ahead of universal writing.
-3. The writing instrument (identity): Type is a tactile everyday tool, with typography and sound functioning as its material. Anchor: native editor and six synthesized sound profiles. Signature: visitor-controlled keyboard sound study. Emotion: tactile delight. Screenshot: macro app detail beside large typographic specimen. Scores: 3 / 4 / 4 / 3. Rejected as primary: risks making writing feel like a specialist hobby.
+The second version (December 2026) adds everything that shipped after the first page:
 
-## Concept card
-Idea: A little less interface. A lot more room to write.
-Metaphor: A desk cleared for a thought.
-Signature: One scroll-driven spatial scene: real interface pieces move outward while a writing window becomes level and central. A second, short focus study dims the surrounding prose.
-Emotion: Relief, curiosity, possibility.
-Motion verb: Recede.
-Screenshot: “Room to write.” in large high-contrast serif, a lilac caret, and a real Type window suspended over a graphite ground.
+- eight themes, each with a light and a dark look
+- outlining: fold, zoom and move
+- boards
+- Mermaid diagrams
+- Open Quickly, page links, and back and forward
+- custom fonts
+- tables, comments and link suggestions
 
-## Stack
-Astro, TypeScript, plain CSS, GSAP and Lenis. Static single-page product storytelling benefits from HTML-first delivery and a small motion bundle. No WebGL: CSS 3D transforms provide depth without a rendering context or canvas accessibility/performance cost.
+It also uses the real app icon. The user asked for a fun, immersive 3D experience on the level of lusion.co, a product film, and good Lighthouse scores.
+
+## Concept: the theme journey
+
+Writing in Type means choosing the room you write in. The page becomes those rooms. The visitor scrolls through all sixteen looks, and the whole page (background, ink, accent, selection) changes with each one. Afterwards the page goes back to the visitor's own choice, which they can change at any time from the nav.
+
+- **Signature moment:** a pinned scroll where a 3D window carries the editor through every theme. Each look dissolves into the next along a noisy seam lit in the accent color, and the page around it re-themes in step.
+- **Feeling:** play first, then calm. The keycaps are a toy, and the writing surface is quiet.
+- **Motion verb:** settle. Things arrive with weight and come to rest.
+
+## References
+
+The site borrows lusion.co's motion recipe, read frame by frame. It borrows none of their assets or layouts:
+
+- **Eases:** a house ease `cubic-bezier(0.35, 0, 0, 1)` for big moves, and `(0.4, 0, 0.1, 1)` for interface.
+- **Text:** headings rise word by word from under a mask, rotated 15° (1.0s, 0.05s stagger). Short words go by character (0.9s, 0.033s).
+- **Scramble:** labels scramble at about forty characters a second.
+- **Preloader:** an honest counter, never faster than 100% a second, with the last 30% reserved for shader compilation.
+- **Physics:** spring k=40, damping 0.2 per second, restitution 0.8.
+- **Fluid wake:** a quarter-resolution velocity buffer that decays at 0.975, with curl noise and a slight RGB split.
+- **Scroll:** Lenis at lerp 0.2.
 
 ## System
-Palette: ground #171817 (graphite), ink #f0f0e9 (writing paper), muted #b7b9af (pencil), line #3c3e39, accent #d9c8ed (soft selection), curtain #171817. Light sections invert ground and ink locally as designed blocks; no global half-transition contrast states.
-Type: Boska 400/500 (Fontshare, literary display) and Switzer 400/500/600 (Fontshare, native-feeling UI). Font files self-hosted with source/license retained. Display tracking -0.045em, leading .87–.98. Body 16–18px/1.55. Labels 12–14px with AA contrast. No ornamental uppercase labels per section.
-Grid: 12 columns, 32–56px outer gutter, major lines at columns 1/5/9. At 390px: four columns, 20px gutter, independently composed hero and shortened spatial travel. Alternating dense scene / open statement / asymmetric product study / index / full-width finale.
-Shape: media radius 12px, control radius 999px. Actual app window retains authentic native corners.
-Motion: one GSAP clock drives Lenis and spatial scene. power3/expo family. Micro 250–400ms, large 1–1.2s, scrub .7. A small shared idle offset moves the hero scene, paused offscreen and absent under reduced motion. No theatrical loader, native cursor visible. Under reduced motion every screenshot and word is visible, no pinning/scrubbing/smooth scroll. Every action has hover, focus, press behavior.
 
-## Composition
-Hero / spatial poster:
-[Type]                   [The app] [The details] [GitHub ↗]
-[Free and open source macOS writing app]
-[             Room to                                 ]
-[                    write.                            ]
-[small promise]       [real window, fragments] [free seal]
-[Explore Type ↓]                                      [macOS 26+]
+- **Color.** Every theme is a set of CSS custom properties per `html[data-theme][data-mode]`: page, sidebar, ink, muted, accent, selection, highlight, code and rule. The values come from Type's own theme definitions in `src/data/site.ts`. They are registered with `@property`, so a theme change crossfades over 0.9 seconds instead of snapping.
+- **Type.** Fraunces (variable, with optical size) for display and for the page. Geist for the interface. Geist Mono for Markdown and code. Display tracking is -0.03 to -0.045em. Body text is 16–18px.
+- **Shape.** Media has a 12–16px radius and controls are pills. App captures keep their native window corners.
+- **Grid.** Twelve columns with 24–64px gutters. At 1080px and below, the pinned sections become a single column. At 760px and below, phones get their own compositions.
 
-Focus / sticky short narrative:
-[The app gets out of your way.] [Real focused screenshot]
-[short explanation + toggle]   [unfocused/focused visual states]
+## The page
 
-Themes / asymmetric gallery:
-[Feels like your kind of place.]
-[Paper / Sepia / Slate selector] [large actual theme capture]
-[theme-specific note]           [caption]
+1. **Preloader.** The counter rolls up and the bar becomes a caret. The caret blinks three times, then opens into the page as a rotating aperture.
+2. **Hero, "Room to write."** The 3D app icon floats in a clump of keycaps. The keycaps push away from the cursor, click when they collide, and burst when clicked. Behind them, keycaps drift through the fog.
+3. **Meet.** The icon recedes, and a 3D window settles over a real capture, with callouts for the sidebar, the toolbar and the stats.
+4. **Themes.** The pinned journey through all sixteen looks, with names, a progress rail and a light/dark note.
+5. **Try it.** A live editor. Markdown symbols show only on the current paragraph, letters fade in, and the caret glides. It has typewriter and focus modes, a word count, and Type's real typing sounds. It types the opening lines by itself until the visitor takes over.
+6. **Writing.** The format bar, focus mode, and the six sound profiles, which can be previewed.
+7. **Structure.** A scrubbed outline that folds, zooms into an item, and moves a line, synced with the app captures.
+8. **Boards.** A Markdown list FLIPs into board columns, and a card is dragged across.
+9. **Diagrams.** An SVG morphs from a flowchart to a mind map to a timeline while its Mermaid source types itself.
+10. **Library.** A working Open Quickly with fuzzy search, plus search, link previews, and back and forward.
+11. **Fonts.** A live specimen switch and a fanned deck of captures.
+12. **Files.** A page flips to show the `.md` behind it, followed by tables, comments, link suggestions and small details.
+13. **Film.** A muted teaser loops. Play starts the full cut with sound.
+14. **Finale.** The icon turns to face the visitor, followed by "Writing is for everyone" and the GitHub link.
 
-Organization / offset paired study:
-[real sidebar crop]       [A home for every thought.]
-                         [folders, Markdown, auto-save facts]
+## The 3D stage
 
-Details / compact indexed feature list:
-[Small things. Thought through.] [Markdown / Sound / Outline / Export]
+The stage is one fixed WebGL2 canvas behind the page. It holds:
 
-Open source / finale:
-[Writing is for everyone.]
-[No subscription. No locked door.]
-[Open Type on GitHub ↗]          [Free to use. Open source. Yours.]
-[large Type wordmark]            [macOS 26+ / source / back to top]
+- the app icon, modeled in Blender and exported as GLB, with its caret blinking
+- instanced keycaps that carry real glyphs from a canvas atlas
+- the window plane, with a dissolve shader, rounded corners and a shadow
+- post-processing: MSAA, a velocity buffer for the wake, and an RGB split
 
-## Genericness test
-Rejected a centered headline over a gradient, equal feature cards, simulated screenshot HTML, artificial paid-tier comparisons, and gratuitous WebGL. The motion derives from actual auto-hiding chrome. Theme controls change actual captured media, not a painted fake editor. The free/open-source statement is the narrative conclusion and is visible from the first screen.
+Each section's anchor element tells the stage where its objects should sit, so the layout stays in CSS. If WebGL2 is missing, the stage fails, or reduced motion is on, the page uses still images and nothing else changes.
+
+## Sound and film
+
+The typing sounds are a direct port of `TypingSounds.swift`: the same voices, the same seeded noise, and four variations of each key. They play only after the visitor turns sound on.
+
+The film was built with HyperFrames:
+
+- an upbeat generated beat with Type's key sounds over it
+- morphing transitions between features
+- 1080p in WebM and MP4, plus a 720p cut for phones
+
+On the page it autoplays as a muted teaser, and Play starts the full film with sound.
+
+## Accessibility and performance
+
+- Every heading split into pieces keeps its full text as an accessible label.
+- Every control is a real button or radio and shows its state with `aria-pressed` or `aria-checked`.
+- Focus is visible everywhere, and Escape closes the theme panel.
+- Reduced motion turns off smooth scrolling, pinning and the 3D stage, and shows everything at once.
+- Without JavaScript the page reads top to bottom with still images.
+
+The budgets for setup work, stage resolution and media are in `website/README.md`, and the results are in `website/QA.md`.
 
 ## Capture safety
-Build a copy of the current source in /tmp/type-website-capture. Override bundle identifier to com.ajm.type.websitecapture. Use an explicitly supplied /tmp library populated only with original sample prose. Launch preference overrides are volatile and the app source already prevents their persistence. Deterministic page selection is patched only in the temporary source copy. Never launch the installed Type, touch the user's library, modify the user's defaults, or terminate their app. Track hashes of preexisting repository files before work and compare afterward. App source changes already present belong to the user and are excluded from website commits.
+
+App captures come from a scratch build of the current source, kept in a session scratch folder. It has its own bundle identifier (`com.ajm.type.sitecapture`) and its own preferences domain, with `libraryPath` pointed at a throwaway library of original sample prose.
+
+The installed Type, the real library at `~/Documents/Type`, and the `com.ajm.type` preferences are never opened, launched or written. A running copy of Type is never quit. Every published capture was inspected, and none contains user writing.
 
 ## Delivery
-Branch: feat/type-product-site. Website in website/. Vercel CLI Preview deployment only; never --prod. Original user instruction authorizes this deployment. No GitHub integration or push required for CLI deployment. Preview pages should be noindex; sitemap/OG/canonical derive from VERCEL_URL. Two production QA passes, fresh independent screenshot critic each pass. Ratings are independent estimates, not an Awwwards award.
 
-## Implementation refinement
-The hero now pins briefly while its one focus variable recedes the headline and interface fragments, levels the actual window, and brings the writing surface forward. Phone treatment uses a shorter travel and pin distance. Reduced motion has no pin. This makes the selected signature an experienced transition rather than only a decorative tilted screenshot.
-
-Capture correction: an initial native app-name resolution observed an earlier temporary build's restored real-library view. No UI edits or published captures were made from that view. The disposable source was hardened to override libraryPath unconditionally and given a distinct display name before capture continued. All published media was inspected to contain only sample writing. No user app code was changed.
-
-
-## Deployment authorization update
-The user approved the initial Production deployment after Vercel CLI refused Preview for a project's first deployment. Deploy only the website from `feat/type-product-site` to the dedicated `type-product-page` project. Keep automatic Git deployments disabled and existing indexing restrictions. Stable public address: https://type-product-page.vercel.app.
+- The website lives in `website/` on `feat/type-product-site`. It deploys with the Vercel CLI to the `type-product-page` project at https://type-product-page.vercel.app.
+- Git deployments are off, and search indexing stays off.
+- Production deploys keep the previous version available for rollback.
+- The product README for the app repository goes through its own pull request against `main`.
