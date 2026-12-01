@@ -31,7 +31,8 @@ final class WysiwygTests: XCTestCase {
     }
 
     func testTypedPunctuationIsLiteralAtLineStart() {
-        for ch in "#*_~=`[]<>|\\-+" {
+        // `- ` and `* ` are list shortcuts (EditorUsabilityTests); everything else stays text.
+        for ch in "#_~=`[]<>|\\+" {
             let e = LiveEditor("")
             defer { e.close() }
             e.type("\(ch) x")
@@ -44,7 +45,7 @@ final class WysiwygTests: XCTestCase {
     }
 
     func testTypedMarkdownConstructsStayText() {
-        for typed in ["# Title", "## Title", "> quote", "- item", "* item", "+ item", "[ ] task", "- [ ] task", "```", "---", "***", "| a | b |", "<!-- c -->", "![x](y.png)", "[l](https://x.y)", "**b**", "~~s~~", "==h==", "`c`"] {
+        for typed in ["# Title", "## Title", "> quote", "+ item", "-item", "[ ]task", "```", "---", "***", "| a | b |", "<!-- c -->", "![x](y.png)", "[l](https://x.y)", "**b**", "~~s~~", "==h==", "`c`"] {
             let e = LiveEditor("")
             defer { e.close() }
             e.type(typed)
@@ -64,7 +65,8 @@ final class WysiwygTests: XCTestCase {
     }
 
     func testNumberFollowedByDotStaysText() {
-        for typed in ["7. ", "7) ", "12. x"] {
+        // `7. ` is a list shortcut (EditorUsabilityTests); other number punctuation stays text.
+        for typed in ["7) ", "12) x"] {
             let e = LiveEditor("")
             defer { e.close() }
             e.type(typed)
@@ -509,7 +511,7 @@ final class EditedStructureTests: XCTestCase {
         defer { e.close() }
         e.caret(at: 1)
         e.tv.deleteForward(nil)
-        XCTAssertEqual(e.visible, "a- b")
+        XCTAssertEqual(e.text, "ab", "the joined line takes this line's kind: its bullet goes, no raw marker shows")
         let f = LiveEditor("x\n\n- item")
         defer { f.close() }
         f.caret(at: 2)

@@ -39,26 +39,178 @@ extension TypeTextView {
         return TableContext(block: block, rows: rows)
     }
 
-    /// Each cell of a row: the space between two pipes, and its trimmed text
-    /// (an empty cell's text is a caret position inside it).
-    func tableCells(in row: NSRange) -> [(segment: NSRange, content: NSRange)] {
+    /// Each cell of a row (see `TableCell`): its segment between two borders, and
+    /// its trimmed text (in an empty cell, the one position the caret takes).
+    func tableCells(in row: NSRange) -> [TableCell] {
         let ns = string as NSString
-        let text = ns.substring(with: row) as NSString
-        let pipes = MarkdownStyler.pipes(in: text as String)
-        var cells: [(NSRange, NSRange)] = []
-        for (n, p) in pipes.enumerated() {
-            let end = n + 1 < pipes.count ? pipes[n + 1] : text.length
-            guard end > p + 1 || n + 1 < pipes.count else { continue }
-            var a = p + 1, b = end
-            while a < b, text.character(at: a) == 32 || text.character(at: a) == 9 { a += 1 }
-            while b > a, text.character(at: b - 1) == 32 || text.character(at: b - 1) == 9 { b -= 1 }
-            let segment = NSRange(location: row.location + p + 1, length: end - p - 1)
-            let content = a == b
-                ? NSRange(location: segment.location + min(1, segment.length), length: 0)
-                : NSRange(location: row.location + a, length: b - a)
-            cells.append((segment, content))
+        guard NSMaxRange(row) <= ns.length else { return [] }
+        return MarkdownStyler.tableCells(inRow: ns.substring(with: row) as NSString).map { $0.offset(by: row.location) }
+    }
+
+    // MARK: Caret and selection
+
+    /// The cell containing `location` (positions before a row's first border
+    /// belong to its first cell, after its last border to its last cell).
+    func tableCell(at location: Int) -> (table: TableContext, row: Int, cells: [TableCell], index: Int)? {
+        guard let table = tableContext(at: location),
+              let row = table.rows.firstIndex(where: { location >= $0.location && location <= NSMaxRange($0) }),
+              row != TableContext.divider else { return nil }
+        let cells = tableCells(in: table.rows[row])
+        guard !cells.isEmpty else { return nil }
+        return (table, row, cells, cells.lastIndex { $0.segment.location <= location } ?? 0)
+    }
+
+    /// Where a caret belongs in a table: inside a cell's text (an empty cell has one
+    /// position), never in the padding around it. Moving out of a cell's text with
+    /// the arrow keys goes on to the neighbouring cell. Nil outside tables.
+    func tableCaret(for location: Int, from old: Int) -> Int? {
+        guard let at = tableCell(at: location) else { return nil }
+        let cell = at.cells[at.index]
+        let a = cell.content.location, b = NSMaxRange(cell.content)
+        if location >= a && location <= b { return location }
+        let row = at.table.rows[at.row]
+        // Only a step with the arrow keys moves on; a click in the padding stays in its cell.
+        let fromHere = steppingByCharacter && old >= row.location && old <= NSMaxRange(row) && (at.cells.lastIndex { $0.segment.location <= old } ?? 0) == at.index
+        if location < a {
+            return fromHere && old <= a ? neighbouringCellPosition(of: at, forward: false) ?? a : a
         }
-        return cells
+        return fromHere && old >= b ? neighbouringCellPosition(of: at, forward: true) ?? b : b
+    }
+
+    /// The end of the previous cell's text or the start of the next one's, crossing rows;
+    /// past the table's first or last cell, the line before or after the table.
+    private func neighbouringCellPosition(of at: (table: TableContext, row: Int, cells: [TableCell], index: Int), forward: Bool) -> Int? {
+        let ns = string as NSString
+        if forward, at.index + 1 < at.cells.count { return at.cells[at.index + 1].content.location }
+        if !forward, at.index > 0 { return NSMaxRange(at.cells[at.index - 1].content) }
+        var row = at.row + (forward ? 1 : -1)
+        if row == TableContext.divider { row += forward ? 1 : -1 }
+        if row >= 0, row < at.table.rows.count {
+            let cells = tableCells(in: at.table.rows[row])
+            if let cell = forward ? cells.first : cells.last { return forward ? cell.content.location : NSMaxRange(cell.content) }
+        }
+        if forward {
+            let end = NSMaxRange(at.table.block)
+            return end < ns.length ? snapOutOfAtomicLines(end + 1, forward: true) : nil
+        }
+        return at.table.block.location > 0 ? snapOutOfAtomicLines(at.table.block.location - 1, forward: false) : nil
+    }
+
+    /// A selection inside one cell keeps to its text; extending it past the text
+    /// reaches into the neighbouring cell. Nil when nothing changes.
+    func tableSelection(for range: NSRange, from old: NSRange) -> NSRange? {
+        guard range.length > 0, let start = tableCell(at: range.location), let end = tableCell(at: NSMaxRange(range)),
+              start.table.block == end.table.block, start.row == end.row, start.index == end.index else { return nil }
+        let content = start.cells[start.index].content
+        var a = min(max(range.location, content.location), NSMaxRange(content))
+        var b = min(max(NSMaxRange(range), content.location), NSMaxRange(content))
+        if steppingByCharacter, NSRange(location: a, length: b - a) == old, range != old {
+            if NSMaxRange(range) > NSMaxRange(old) { b = neighbouringCellPosition(of: end, forward: true) ?? b }
+            if range.location < old.location { a = neighbouringCellPosition(of: start, forward: false) ?? a }
+        }
+        let fixed = NSRange(location: a, length: b - a)
+        return fixed == range ? nil : fixed
+    }
+
+    /// The extra advance drawn after the character before `location` to fill a table cell,
+    /// which a caret at `location` must not include (see `MarkdownStyler.alignTable`).
+    func tableFill(before location: Int) -> CGFloat {
+        guard let s = textStorage, location > 0, location <= s.length else { return 0 }
+        var i = location - 1
+        var steps = 0
+        while i > 0, isHidden(i), steps < 64 { i -= 1; steps += 1 }
+        return s.attribute(.typeTableFill, at: i, effectiveRange: nil) as? CGFloat ?? 0
+    }
+
+    /// Backspace at the start of a cell's text, or Delete at its end, does nothing
+    /// (it would otherwise eat padding or a border).
+    func isAtTableCellEdge(_ location: Int, backward: Bool) -> Bool {
+        guard let at = tableCell(at: location) else { return false }
+        let content = at.cells[at.index].content
+        return backward ? location <= content.location : location >= NSMaxRange(content)
+    }
+
+    /// Backspace at the start of a table's first cell: an empty table goes, leaving an empty line in
+    /// its place; otherwise the whole table is selected, so a second Backspace deletes it.
+    func backspaceAtTableStart(_ location: Int) -> Bool {
+        guard let at = tableCell(at: location), at.row == 0, at.index == 0, location <= at.cells[0].content.location else { return false }
+        let empty = at.table.rows.enumerated().allSatisfy { i, row in
+            i == TableContext.divider || tableCells(in: row).allSatisfy { $0.content.length == 0 }
+        }
+        if empty {
+            replace(at.table.block, with: "", caret: at.table.block.location)
+        } else {
+            setSelectedRange(at.table.block)
+        }
+        return true
+    }
+
+    /// Backspace at the start of the line after a table: an empty line goes away,
+    /// otherwise the caret steps into the last cell (lines never merge into a row).
+    func backspaceAfterTable(at location: Int) -> Bool {
+        let ns = string as NSString
+        guard location > 0, ns.character(at: location - 1) == 10, let at = tableCell(at: location - 1),
+              at.row == at.table.rows.count - 1, NSMaxRange(at.table.block) == location - 1,
+              let last = at.cells.last else { return false }
+        let line = contentLineRange(at: location)
+        if line.length == 0 {
+            replace(NSRange(location: location - 1, length: 1), with: "", caret: NSMaxRange(last.content))
+        } else {
+            setSelectedRange(NSRange(location: NSMaxRange(last.content), length: 0))
+        }
+        return true
+    }
+
+    // MARK: Deleting across cells
+
+    /// The edit that deletes `range` without breaking a table it partly covers: in
+    /// the table only cell text goes (borders and rows stay), and the line breaks
+    /// around it stay too. Nil when `range` leaves every table whole or untouched.
+    func tableSafeDeletion(of range: NSRange) -> (span: NSRange, text: String, caret: Int)? {
+        guard let s = textStorage, range.length > 0, NSMaxRange(range) <= s.length else { return nil }
+        var tables: [TableContext] = []
+        var seen = Set<Int>()
+        s.enumerateAttribute(.typeTable, in: range) { value, _, _ in
+            guard let block = (value as? NSValue)?.rangeValue, seen.insert(block.location).inserted,
+                  let t = tableContext(at: block.location) else { return }
+            tables.append(t)
+        }
+        // A table taken whole goes like any text.
+        tables = tables.filter { NSIntersectionRange($0.block, range) != $0.block }
+        guard !tables.isEmpty else { return nil }
+        if tables.count == 1, let one = tableCell(at: range.location), let other = tableCell(at: NSMaxRange(range)),
+           one.row == other.row, one.index == other.index, one.table.block == tables[0].block,
+           NSIntersectionRange(range, one.cells[one.index].segment) == range { return nil }
+
+        // Characters to delete: the range, minus each partly covered table (and its edge line breaks),
+        // plus the cell text of that table inside the range.
+        var delete = IndexSet(integersIn: range.location..<NSMaxRange(range))
+        for t in tables {
+            let keepStart = range.location < t.block.location ? max(0, t.block.location - 1) : t.block.location
+            let keepEnd = NSMaxRange(range) > NSMaxRange(t.block) ? min(s.length, NSMaxRange(t.block) + 1) : NSMaxRange(t.block)
+            delete.remove(integersIn: keepStart..<keepEnd)
+            for (i, row) in t.rows.enumerated() where i != TableContext.divider {
+                for cell in tableCells(in: row) {
+                    let r = NSIntersectionRange(cell.content, range)
+                    if r.length > 0 { delete.insert(integersIn: r.location..<NSMaxRange(r)) }
+                }
+            }
+        }
+        guard let first = delete.first, let last = delete.last else {
+            return (NSRange(location: range.location, length: 0), "", range.location)
+        }
+        let span = NSRange(location: first, length: last + 1 - first)
+        let ns = string as NSString
+        var units: [unichar] = []
+        for i in span.location..<NSMaxRange(span) where !delete.contains(i) { units.append(ns.character(at: i)) }
+        return (span, String(utf16CodeUnits: units, count: units.count), first)
+    }
+
+    /// Deletes `range` keeping partly covered tables intact; false when it has no table to keep.
+    func deleteKeepingTables(_ range: NSRange) -> Bool {
+        guard let edit = tableSafeDeletion(of: range) else { return false }
+        if edit.span.length > 0 { replace(edit.span, with: edit.text, caret: edit.caret) } else { setSelectedRange(NSRange(location: edit.caret, length: 0)) }
+        return true
     }
 
     private func rowIndex(in table: TableContext, at location: Int) -> Int? {
@@ -208,40 +360,35 @@ extension TypeTextView {
 
     // MARK: Drawing
 
+    /// Each row of `table` (not the divider): its line's used rect in view coordinates.
+    func tableRowRects(_ table: NSRange) -> [(range: NSRange, rect: NSRect)] {
+        guard let lm = layoutManager, let s = textStorage, NSMaxRange(table) <= s.length else { return [] }
+        var rows: [(NSRange, NSRect)] = []
+        let glyphs = lm.glyphRange(forCharacterRange: table, actualCharacterRange: nil)
+        lm.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, range, _ in
+            let chars = lm.characterRange(forGlyphRange: range, actualGlyphRange: nil)
+            guard chars.length > 0, s.attribute(.typeAtomic, at: chars.location, effectiveRange: nil) == nil else { return }
+            rows.append((chars, used.offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)))
+        }
+        return rows
+    }
+
+    /// The x of each column border of `table`, in view coordinates (only those inside the text column).
+    func tableBorders(_ table: NSRange) -> [CGFloat] {
+        guard let s = textStorage, let tc = textContainer, table.location < s.length,
+              let layout = s.attribute(.typeTableLayout, at: table.location, effectiveRange: nil) as? TableLayout else { return [] }
+        let limit = (textContainerOrigin.x + tc.size.width).rounded()
+        return layout.borders.map { ($0 + textContainerOrigin.x).rounded() }.filter { $0 <= limit }
+    }
+
     /// Draws a hidden-syntax table as a grid: rounded outline, a tinted header
-    /// and hairlines between rows and columns (at the invisible pipes). The
-    /// grid spans the widest row (shorter rows end in empty cells) and stops
+    /// and hairlines between rows and columns (where the invisible pipes are).
+    /// The grid spans the widest row (shorter rows end in empty cells) and stops
     /// at the text column when the table is wider than it.
     func drawTableGrid(_ table: NSRange) {
-        guard let lm = layoutManager, let s = textStorage, let tc = textContainer, let config, NSMaxRange(table) <= s.length else { return }
-        let ns = string as NSString
-        var rows: [NSRect] = []
-        var columns: [CGFloat] = []
-        var columnsRowIsClosed = false
-        var loc = table.location
-        while loc < NSMaxRange(table) {
-            let line = contentLineRange(at: loc)
-            let next = NSMaxRange(ns.lineRange(for: NSRange(location: loc, length: 0)))
-            defer { loc = next > loc ? next : NSMaxRange(table) }
-            guard line.length > 0, s.attribute(.typeAtomic, at: line.location, effectiveRange: nil) == nil else { continue }
-            let g = lm.glyphIndexForCharacter(at: line.location)
-            let frag = lm.lineFragmentUsedRect(forGlyphAt: g, effectiveRange: nil)
-            rows.append(frag.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y))
-            let text = ns.substring(with: line)
-            let pipes = MarkdownStyler.pipes(in: text)
-            let closed = pipes.last.map { (text as NSString).substring(from: $0 + 1).allSatisfy { $0 == " " || $0 == "\t" } } ?? false
-            // The row with the most borders defines the columns (a closed row wins a tie).
-            guard pipes.count > columns.count || (pipes.count == columns.count && closed && !columnsRowIsClosed) else { continue }
-            columnsRowIsClosed = closed
-            columns = pipes.map { p in
-                let pg = lm.glyphIndexForCharacter(at: line.location + p)
-                let font = (s.attribute(.font, at: line.location + p, effectiveRange: nil) as? NSFont) ?? .systemFont(ofSize: 14)
-                let pipeWidth = ("|" as NSString).size(withAttributes: [.font: font]).width
-                return (lm.lineFragmentRect(forGlyphAt: pg, effectiveRange: nil).minX + lm.location(forGlyphAt: pg).x + pipeWidth / 2 + textContainerOrigin.x).rounded()
-            }
-        }
-        let limit = (textContainerOrigin.x + tc.size.width).rounded()
-        columns = columns.filter { $0 <= limit }
+        guard let config else { return }
+        let columns = tableBorders(table)
+        let rows = tableRowRects(table).map(\.rect)
         guard let firstRow = rows.first, let lastRow = rows.last, columns.count >= 2 else { return }
         let pad = MarkdownStyler.tableRowPadding(fontSize: config.fontSize)
         let top = (firstRow.minY - pad).rounded()

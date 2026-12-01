@@ -1,0 +1,197 @@
+import AppKit
+
+/// The selection highlight hugs the text: a soft rounded shape behind the
+/// selected characters of each line (never past a line's end or into the
+/// space between paragraphs). In a table, cells taken whole are tinted whole
+/// and a selection inside a cell covers only its text.
+extension TypeTextView {
+    /// Whether a background fill for `range` in `color` is the selection (not a highlight or code background).
+    func isSelectionFill(_ range: NSRange, color: NSColor) -> Bool {
+        guard range.length > 0, selectedRanges.contains(where: { NSIntersectionRange($0.rangeValue, range) == range }) else { return false }
+        if let selection = selectedTextAttributes[.backgroundColor] as? NSColor, selection == color { return true }
+        if color == .selectedTextBackgroundColor || color == .unemphasizedSelectedTextBackgroundColor { return true }
+        return (textStorage?.attribute(.backgroundColor, at: range.location, effectiveRange: nil) as? NSColor) != color
+    }
+
+    /// The selection shape for the selected characters in `range`, in view
+    /// coordinates. Only lines whose glyphs fall in `visible` are included;
+    /// which table cells count as taken whole always depends on all of `range`.
+    func selectionPath(for range: NSRange, visible: NSRange? = nil) -> NSBezierPath {
+        let path = NSBezierPath()
+        guard let lm = layoutManager, let s = textStorage, NSMaxRange(range) <= s.length, range.length > 0 else { return path }
+        let ns = string as NSString
+        let origin = textContainerOrigin
+        let radius: CGFloat = 3
+        var glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        if let visible { glyphs = NSIntersectionRange(glyphs, visible) }
+        guard glyphs.length > 0 else { return path }
+        let shownChars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+
+        // Table cells taken whole are tinted whole; the rest of a table row shows only selected text.
+        var cellText: [NSRange] = []
+        var tablesSeen = Set<Int>()
+        s.enumerateAttribute(.typeTable, in: shownChars) { value, _, _ in
+            guard let block = (value as? NSValue)?.rangeValue, tablesSeen.insert(block.location).inserted,
+                  let table = tableContext(at: block.location), let config else { return }
+            let borders = tableBorders(table.block)
+            let pad = MarkdownStyler.tableRowPadding(fontSize: config.fontSize)
+            for (rowRange, rowRect) in tableRowRects(table.block) where NSIntersectionRange(rowRange, shownChars).length > 0 {
+                let cells = tableCells(in: contentLineRange(at: rowRange.location))
+                let touched = cells.filter { NSIntersectionRange($0.segment, range).length > 0 || NSLocationInRange($0.content.location, range) }
+                // A selection that reaches past one cell takes the cells it covers whole.
+                let spans = touched.count > 1 || touched.contains { range.location < $0.segment.location || NSMaxRange(range) > NSMaxRange($0.segment) }
+                for (n, cell) in cells.enumerated() {
+                    let whole = cell.content.length > 0
+                        ? NSIntersectionRange(cell.content, range) == cell.content
+                        : NSLocationInRange(cell.content.location, range) && NSIntersectionRange(cell.segment, range) == cell.segment
+                    if spans, whole, n + 1 < borders.count {
+                        let r = NSRect(x: borders[n] + 2, y: rowRect.minY - pad + 2,
+                                       width: borders[n + 1] - borders[n] - 4, height: rowRect.height + 2 * pad - 4)
+                        path.append(NSBezierPath(roundedRect: r, xRadius: radius + 1, yRadius: radius + 1))
+                    } else if cell.content.length > 0 {
+                        let part = NSIntersectionRange(cell.content, range)
+                        if part.length > 0 { cellText.append(part) }
+                    }
+                }
+            }
+        }
+
+        // A code block taken whole is tinted whole, fences and all (Backspace at its start selects it).
+        var wholeBlocks: [NSRange] = []
+        let everything = NSRange(location: 0, length: s.length)
+        var at = shownChars.location
+        while at < NSMaxRange(shownChars) {
+            var run = NSRange()
+            guard s.attribute(.typeCodeBlock, at: at, longestEffectiveRange: &run, in: everything) != nil else {
+                var plain = NSRange()
+                _ = s.attribute(.typeCodeBlock, at: at, longestEffectiveRange: &plain, in: NSRange(location: at, length: NSMaxRange(shownChars) - at))
+                at = max(at + 1, NSMaxRange(plain))
+                continue
+            }
+            at = NSMaxRange(run)
+            var block = run
+            if NSMaxRange(block) > block.location, ns.character(at: NSMaxRange(block) - 1) == 10 { block.length -= 1 }
+            if block.length > 0, NSIntersectionRange(block, range) == block { wholeBlocks.append(block) }
+        }
+        for block in wholeBlocks {
+            let g = NSIntersectionRange(lm.glyphRange(forCharacterRange: block, actualCharacterRange: nil), glyphs)
+            guard g.length > 0 else { continue }
+            var rect = NSRect.null
+            lm.enumerateLineFragments(forGlyphRange: g) { frag, _, _, _, _ in rect = rect.union(frag) }
+            path.append(NSBezierPath(roundedRect: rect.offsetBy(dx: origin.x, dy: origin.y), xRadius: radius, yRadius: radius))
+        }
+
+        lm.enumerateLineFragments(forGlyphRange: glyphs) { frag, used, _, lineGlyphs, _ in
+            let lineChars = lm.characterRange(forGlyphRange: lineGlyphs, actualGlyphRange: nil)
+            var selected = NSIntersectionRange(lineChars, range)
+            guard selected.length > 0 else { return }
+            if wholeBlocks.contains(where: { NSLocationInRange(lineChars.location, $0) }) { return }
+            if s.attribute(.typeAtomic, at: lineChars.location, effectiveRange: nil) != nil { return }
+            // The line break itself shows as a short nub after the text.
+            var breakSelected = false
+            if ns.character(at: NSMaxRange(selected) - 1) == 10 {
+                selected.length -= 1
+                breakSelected = true
+            }
+            var pieces: [NSRange] = [selected]
+            if s.attribute(.typeTable, at: lineChars.location, effectiveRange: nil) != nil {
+                pieces = cellText.map { NSIntersectionRange($0, lineChars) }.filter { $0.length > 0 }
+                breakSelected = false
+            }
+            for piece in pieces {
+                let nub = breakSelected && NSMaxRange(piece) == NSMaxRange(selected)
+                guard let r = self.selectionRect(for: piece, lineChars: lineChars, frag: frag, used: used, nub: nub) else { continue }
+                path.append(NSBezierPath(roundedRect: r.offsetBy(dx: origin.x, dy: origin.y), xRadius: radius, yRadius: radius))
+            }
+        }
+        return path
+    }
+
+    /// The highlight for `piece` (characters of one line, no line break), in text container coordinates.
+    private func selectionRect(for piece: NSRange, lineChars: NSRange, frag: NSRect, used: NSRect, nub: Bool) -> NSRect? {
+        guard let lm = layoutManager, let tc = textContainer, let s = textStorage, s.length > 0, let config else { return nil }
+        let ns = string as NSString
+        var font = (s.attribute(.font, at: min(piece.location, s.length - 1), effectiveRange: nil) as? NSFont) ?? .systemFont(ofSize: config.fontSize)
+        var ascent: CGFloat = 0, descent: CGFloat = 0
+        var x0: CGFloat, x1: CGFloat
+        var baseline: CGFloat
+        if piece.length > 0 {
+            s.enumerateAttribute(.font, in: piece) { value, _, _ in
+                guard let f = value as? NSFont else { return }
+                ascent = max(ascent, f.ascender)
+                descent = max(descent, -f.descender)
+                font = f
+            }
+            let g = lm.glyphRange(forCharacterRange: piece, actualCharacterRange: nil)
+            let box = lm.boundingRect(forGlyphRange: g, in: tc)
+            x0 = box.minX
+            // A table cell's fill after the last glyph is padding, not text.
+            x1 = box.maxX - tableFill(before: NSMaxRange(piece))
+            let first = lm.glyphIndexForCharacter(at: piece.location)
+            baseline = frag.minY + lm.location(forGlyphAt: first).y
+        } else {
+            // An empty line: a nub where its text would start.
+            ascent = font.ascender
+            descent = -font.descender
+            x0 = used.minX
+            x1 = used.minX
+            let below = lm.defaultLineHeight(for: font) - lm.defaultBaselineOffset(for: font)
+            baseline = used.maxY - below
+            if lineChars.length > 0, ns.character(at: lineChars.location) != 10 {
+                let g = lm.glyphIndexForCharacter(at: lineChars.location)
+                baseline = frag.minY + lm.location(forGlyphAt: g).y
+            }
+        }
+        if nub || piece.length == 0 { x1 += (font.pointSize * 0.35).rounded() }
+        let padX: CGFloat = 1.5, padY: CGFloat = 2
+        let top = baseline - ascent - padY
+        let bottom = baseline + descent + padY
+        guard x1 > x0 else { return nil }
+        return NSRect(x: x0 - padX, y: top, width: x1 - x0 + 2 * padX, height: bottom - top)
+    }
+
+    /// Paints the selection shape for every selected range in `color`, limited to `glyphs`.
+    /// The pieces go into one transparency layer so where they touch the tint never doubles.
+    func drawSelection(in color: NSColor, glyphs: NSRange) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let path = NSBezierPath()
+        for value in selectedRanges {
+            path.append(selectionPath(for: value.rangeValue, visible: glyphs))
+        }
+        guard !path.isEmpty else { return }
+        let resolved = color.usingColorSpace(.deviceRGB) ?? color
+        ctx.saveGState()
+        ctx.setAlpha(resolved.alphaComponent)
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        resolved.withAlphaComponent(1).setFill()
+        path.fill()
+        ctx.endTransparencyLayer()
+        ctx.restoreGState()
+    }
+}
+
+/// Paints the selection as `selectionPath` (images and dividers draw their own),
+/// and the decorations (quote bars, rules, tables, checkboxes) above it.
+final class TypeLayoutManager: NSLayoutManager {
+    /// The selection color AppKit asked for during the current background pass.
+    private var selectionColor: NSColor?
+
+    override func fillBackgroundRectArray(_ rectArray: UnsafePointer<NSRect>, count rectCount: Int, forCharacterRange charRange: NSRange, color: NSColor) {
+        guard let tv = firstTextView as? TypeTextView, tv.isSelectionFill(charRange, color: color) else {
+            return super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
+        }
+        // AppKit clips this call to its own rectangles; the shape is drawn after the pass instead.
+        selectionColor = color
+    }
+
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        selectionColor = nil
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+        guard let tv = firstTextView as? TypeTextView else { return }
+        if let color = selectionColor {
+            tv.drawSelection(in: color, glyphs: glyphsToShow)
+            selectionColor = nil
+        }
+        tv.drawDecorations(glyphs: glyphsToShow)
+    }
+}

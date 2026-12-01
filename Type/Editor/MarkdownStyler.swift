@@ -30,6 +30,40 @@ extension NSAttributedString.Key {
     static let typeCodeBlock = NSAttributedString.Key("TypeCodeBlock")
     /// Table rows; value is an `NSValue` holding the whole table's range.
     static let typeTable = NSAttributedString.Key("TypeTable")
+    /// The column borders of a table (a `TableLayout`), over the whole table.
+    static let typeTableLayout = NSAttributedString.Key("TypeTableLayout")
+    /// Extra advance (CGFloat) a table cell's last character carries to fill the
+    /// cell when no whitespace follows it. The caret after it is drawn without it.
+    static let typeTableFill = NSAttributedString.Key("TypeTableFill")
+}
+
+/// Where a table's column borders are, measured from the start of each row's line.
+final class TableLayout: NSObject {
+    let borders: [CGFloat]
+    init(borders: [CGFloat]) { self.borders = borders }
+    override func isEqual(_ object: Any?) -> Bool { (object as? TableLayout)?.borders == borders }
+    override var hash: Int { borders.count }
+}
+
+/// One cell of a table row, as offsets into the row's text.
+struct TableCell: Equatable {
+    /// The cell's left border.
+    var pipe: Int
+    /// Between this border and the next one (or the end of the row).
+    var segment: NSRange
+    /// Whitespace before the text (in an empty cell: before its caret position).
+    var lead: NSRange
+    /// The trimmed text. In an empty cell, zero-length at the one place the caret goes.
+    var content: NSRange
+    /// Whitespace after the text.
+    var trail: NSRange
+    /// Whether a border closes the cell.
+    var closed: Bool
+
+    func offset(by delta: Int) -> TableCell {
+        func o(_ r: NSRange) -> NSRange { NSRange(location: r.location + delta, length: r.length) }
+        return TableCell(pipe: pipe + delta, segment: o(segment), lead: o(lead), content: o(content), trail: o(trail), closed: closed)
+    }
 }
 
 enum AtomicKind: String {
@@ -76,6 +110,23 @@ struct BlockRanges: Equatable {
         let probe = NSRange(location: max(0, range.location - 1), length: range.length + 2)
         return code.contains { NSIntersectionRange($0, probe).length > 0 }
             || comments.contains { NSIntersectionRange($0, probe).length > 0 }
+    }
+
+    /// Whether these blocks (after an edit at `edit` that changed the length by `delta`) are
+    /// `old`'s blocks: those before the edit as they were, those after it moved by `delta`,
+    /// and any holding the edit grown or shrunk by `delta` from the same start.
+    func sameBlocks(as old: BlockRanges, afterEditing edit: NSRange, delta: Int) -> Bool {
+        func same(_ new: [NSRange], _ old: [NSRange]) -> Bool {
+            guard new.count == old.count else { return false }
+            return zip(new, old).allSatisfy { n, o in
+                if NSMaxRange(n) < edit.location { return n == o }
+                if n.location > NSMaxRange(edit) { return n == o.offset(by: delta) }
+                // The block being typed in: same start (its opening line untouched), new length.
+                return n.location == o.location && n.length == o.length + delta && n.location < edit.location && NSMaxRange(edit) <= NSMaxRange(n)
+            }
+        }
+        // Tables are restyled whole by the styler whenever an edit touches one.
+        return same(code, old.code) && same(comments, old.comments)
     }
 }
 
@@ -284,15 +335,9 @@ final class MarkdownStyler {
             }
             return
         }
-        guard line.length > 0 else {
-            // Blank separator lines: keep them short so Markdown's blank lines
-            // plus paragraph spacing don't produce oversized gaps.
-            let p = NSMutableParagraphStyle()
-            p.lineHeightMultiple = 0.55
-            p.baseWritingDirection = config.direction.nsDirection
-            s.addAttribute(.paragraphStyle, value: p, range: enclosing)
-            return
-        }
+        // A blank line is a full body line (base attributes), so the caret sits
+        // exactly where the first character typed on it will appear.
+        guard line.length > 0 else { return }
         let text = ns.substring(with: line)
         let textRange = NSRange(location: 0, length: (text as NSString).length)
         var contentStart = line.location
@@ -527,57 +572,84 @@ final class MarkdownStyler {
         }
     }
 
-    /// Pads every cell with kerning so the columns line up.
+    /// The cells of a table row (offsets into `row`). Whitespace after the last
+    /// border is not a cell.
+    static func tableCells(inRow row: NSString) -> [TableCell] {
+        let pipes = pipes(in: row as String)
+        var cells: [TableCell] = []
+        for (n, p) in pipes.enumerated() {
+            let closed = n + 1 < pipes.count
+            let end = closed ? pipes[n + 1] : row.length
+            var a = p + 1, b = end
+            while a < b, isBlank(row.character(at: a)) { a += 1 }
+            while b > a, isBlank(row.character(at: b - 1)) { b -= 1 }
+            guard closed || a < b else { continue }
+            let segment = NSRange(location: p + 1, length: end - p - 1)
+            if a == b {
+                // An empty cell: the caret goes after its first space, where typed text starts.
+                let c = segment.location + min(1, segment.length)
+                cells.append(TableCell(pipe: p, segment: segment, lead: NSRange(location: p + 1, length: c - p - 1),
+                                       content: NSRange(location: c, length: 0), trail: NSRange(location: c, length: end - c), closed: closed))
+            } else {
+                cells.append(TableCell(pipe: p, segment: segment, lead: NSRange(location: p + 1, length: a - p - 1),
+                                       content: NSRange(location: a, length: b - a), trail: NSRange(location: b, length: end - b), closed: closed))
+            }
+        }
+        return cells
+    }
+
+    /// Pads every cell with kerning so the columns line up: text starts one
+    /// padding after its left border, and the cell is filled out to its column
+    /// width after the text (on its trailing whitespace when it has some).
     private func alignTable(_ s: NSTextStorage, ns: NSString, table: NSRange) {
         guard NSMaxRange(table) <= ns.length else { return }
-        struct Cell { var lead: NSRange; var content: NSRange; var trail: NSRange; var pipe: Int; var closed: Bool }
-        var rows: [(line: NSRange, divider: Bool, cells: [Cell])] = []
+        var rows: [(line: NSRange, cells: [TableCell])] = []
         var loc = table.location
+        var divider = false
         while loc < NSMaxRange(table) {
             var line = ns.lineRange(for: NSRange(location: loc, length: 0))
             loc = NSMaxRange(line)
             if line.length > 0, ns.character(at: NSMaxRange(line) - 1) == 10 { line.length -= 1 }
-            let text = ns.substring(with: line)
-            let divider = rows.count == 1 && MDPattern.tableDivider.firstMatch(in: text, range: NSRange(location: 0, length: line.length)) != nil
-            let pipes = Self.pipes(in: text)
-            guard !pipes.isEmpty else { rows.append((line, divider, [])); continue }
-            var cells: [Cell] = []
-            for (n, p) in pipes.enumerated() {
-                let end = n + 1 < pipes.count ? pipes[n + 1] : line.length
-                guard end > p + 1 || n + 1 < pipes.count else { continue }
-                var a = p + 1, b = end
-                while a < b, Self.isBlank(ns.character(at: line.location + a)) { a += 1 }
-                while b > a, Self.isBlank(ns.character(at: line.location + b - 1)) { b -= 1 }
-                cells.append(Cell(lead: NSRange(location: line.location + p + 1, length: a - p - 1),
-                                  content: NSRange(location: line.location + a, length: b - a),
-                                  trail: NSRange(location: line.location + b, length: end - b),
-                                  pipe: line.location + p, closed: n + 1 < pipes.count))
+            let text = ns.substring(with: line) as NSString
+            if rows.count == 1, !divider, MDPattern.tableDivider.firstMatch(in: text as String, range: NSRange(location: 0, length: text.length)) != nil {
+                divider = true
+                continue
             }
-            rows.append((line, divider, cells))
+            rows.append((line, Self.tableCells(inRow: text).map { $0.offset(by: line.location) }))
         }
         let columns = rows.map { $0.cells.count }.max() ?? 0
         guard columns > 0 else { return }
         var widths = [CGFloat](repeating: (config.fontSize * 3).rounded(), count: columns)
-        for row in rows where !row.divider {
+        for row in rows {
             for (c, cell) in row.cells.enumerated() {
                 widths[c] = max(widths[c], visibleWidth(s, cell.content).rounded(.up))
             }
         }
         let pad = tableCellPadding
-        for row in rows where !row.divider {
-            for (c, cell) in row.cells.enumerated() where cell.closed {
-                // Space after the left border, then fill the cell out to its column width.
+        for row in rows {
+            // Indentation before the first border takes no room, so every row starts at the margin.
+            if let first = row.cells.first, first.pipe > row.line.location {
+                for i in row.line.location..<first.pipe { addKern(s, at: i, -visibleWidth(s, NSRange(location: i, length: 1))) }
+            }
+            for (c, cell) in row.cells.enumerated() {
                 addKern(s, at: cell.pipe, pad - visibleWidth(s, cell.lead))
-                let used = visibleWidth(s, cell.content) + visibleWidth(s, cell.trail)
-                let fill = widths[c] + pad - used
-                let tail = NSUnionRange(cell.content, cell.trail)
-                if let last = lastVisibleCharacter(s, in: tail.length > 0 ? tail : cell.lead) {
+                guard cell.closed else { continue }
+                let fill = widths[c] + pad - visibleWidth(s, cell.content) - visibleWidth(s, cell.trail)
+                if let last = lastVisibleCharacter(s, in: cell.trail) {
                     addKern(s, at: last, fill)
                 } else {
-                    addKern(s, at: cell.pipe, fill)
+                    // Nothing between the text (or an empty cell's caret position) and the border: the
+                    // character before carries the fill, and the caret after it is drawn without it.
+                    let carrier = lastVisibleCharacter(s, in: cell.content) ?? lastVisibleCharacter(s, in: cell.lead) ?? cell.pipe
+                    addKern(s, at: carrier, fill)
+                    s.addAttribute(.typeTableFill, value: fill, range: NSRange(location: carrier, length: 1))
                 }
             }
         }
+        let pipeWidth = Self.width(of: "|", in: tableFont(header: false))
+        var borders: [CGFloat] = [(pipeWidth / 2).rounded()]
+        for w in widths { borders.append(borders[borders.count - 1] + pipeWidth + 2 * pad + w) }
+        s.addAttribute(.typeTableLayout, value: TableLayout(borders: borders.map { $0.rounded() }), range: table)
     }
 
     private static func isBlank(_ c: unichar) -> Bool { c == 32 || c == 9 }
@@ -667,7 +739,12 @@ final class MarkdownStyler {
             marker(s, NSRange(location: NSMaxRange(r) - 2, length: 2))
         }
         var linkRanges: [NSRange] = []
-        for m in MDPattern.link.matches(in: str, range: all) where outsideCode(at(m.range)) {
+        // A link's syntax is outside code; code inside its label is fine.
+        func linkOutsideCode(_ m: NSTextCheckingResult) -> Bool {
+            let whole = at(m.range), label = at(m.range(at: 2))
+            return !codeSpans.contains { NSIntersectionRange($0, whole).length > 0 && !($0.location >= label.location && NSMaxRange($0) <= NSMaxRange(label)) }
+        }
+        for m in MDPattern.link.matches(in: str, range: all) where linkOutsideCode(m) {
             let whole = at(m.range)
             linkRanges.append(whole)
             let isImage = m.range(at: 1).length > 0
