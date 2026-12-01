@@ -314,6 +314,7 @@ final class MarkdownStyler {
         range = expandedOverBoards(range, boards: boards, in: ns)
 
         storage.beginEditing()
+        spaceAfterCodeBlocks(storage, ns: ns, range: range, blocks: blocks)
         storage.setAttributes(baseAttributes, range: range)
 
         ns.enumerateSubstrings(in: range, options: [.byParagraphs, .substringNotRequired]) { _, line, enclosing, _ in
@@ -333,6 +334,22 @@ final class MarkdownStyler {
             let end = NSMaxRange(comment)
             if comment.length >= 7, ns.substring(with: NSRange(location: end - 3, length: 3)) == "-->", NSLocationInRange(end - 1, range) {
                 hideRange(storage, NSRange(location: end - 3, length: 3))
+    /// The line after a code block keeps the gap a paragraph leaves after itself: the block's
+    /// hidden closing fence has none, so without this the next line sits right under the block.
+    private func spaceAfterCodeBlocks(_ s: NSTextStorage, ns: NSString, range: NSRange, blocks: BlockRanges) {
+        guard config.paragraphSpacing else { return }
+        let gap = config.fontSize * 0.5
+        for block in blocks.code where s.attribute(.typeCodeBlock, at: block.location, effectiveRange: nil) != nil {
+            let end = NSMaxRange(block)
+            let next = end + 1
+            guard end < ns.length, ns.character(at: end) == 10, next < ns.length, NSLocationInRange(next, range) else { continue }
+            let current = (s.attribute(.paragraphStyle, at: next, effectiveRange: nil) as? NSParagraphStyle) ?? paragraphStyle()
+            guard current.paragraphSpacingBefore < gap, let p = current.mutableCopy() as? NSMutableParagraphStyle else { continue }
+            p.paragraphSpacingBefore = gap
+            s.addAttribute(.paragraphStyle, value: p, range: NSIntersectionRange(ns.paragraphRange(for: NSRange(location: next, length: 0)), range))
+        }
+    }
+
             }
         }
         styleBoards(storage, ns: ns, range: range, boards: boards)
