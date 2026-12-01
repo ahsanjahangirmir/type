@@ -133,8 +133,8 @@ extension TypeTextView {
         }
         outlining.folds = Set(hidden.keys)
         outlining.hidden = hidden
-        // The zoom goes when its heading does (or the text no longer reaches its end).
-        if let zoom = outlining.zoom, NSMaxRange(zoom) > ns.length || map.section(at: zoom.location) == nil {
+        // The zoom goes when its heading or list item does (or the text no longer reaches its end).
+        if let zoom = outlining.zoom, NSMaxRange(zoom) > ns.length || (map.section(at: zoom.location) == nil && map.itemIndex(at: zoom.location) == nil) {
             outlining.zoom = nil
             outlining.zoomScrollY = nil
             outlining.onZoomChange?()
@@ -151,8 +151,8 @@ extension TypeTextView {
 
     // MARK: Zoom
 
-    /// The section zoomed into (its heading line through its last line), or nil when the whole page shows.
-    /// A hook for anything else that zooms the page (boards, later).
+    /// The section or list item zoomed into (its first line through its last), or nil when the whole
+    /// page shows.
     var zoomedRange: NSRange? { outlining.zoom }
 
     /// The heading the page is zoomed into.
@@ -161,21 +161,36 @@ extension TypeTextView {
         return blockMap.section(at: zoom.location)
     }
 
-    /// Shows only the section whose heading starts at `anchor`. False when no section starts there.
+    /// The list item the page is zoomed into, as an index into the block map's items.
+    var zoomedItem: Int? {
+        guard let zoom = outlining.zoom else { return nil }
+        return blockMap.itemIndex(at: zoom.location)
+    }
+
+    /// What zooming into `anchor` shows: the section under a heading, or a list item with the items
+    /// nested under it. The first line and the whole range; nil when nothing zooms there.
+    func zoomTarget(at anchor: Int, map: BlockMap) -> (line: NSRange, range: NSRange)? {
+        if let section = map.section(at: anchor) { return (section.heading, section.range) }
+        if let i = map.itemIndex(at: anchor) { return (map.items[i].line, map.items[i].range) }
+        return nil
+    }
+
+    /// Shows only the section whose heading starts at `anchor`, or the list item whose line does
+    /// (with the items under it). False when nothing zooms there.
     @discardableResult
     func zoom(into anchor: Int, animated: Bool = true) -> Bool {
         let map = blockMap
-        guard let section = map.section(at: anchor), section.range != outlining.zoom else { return false }
+        guard let target = zoomTarget(at: anchor, map: map), target.range != outlining.zoom else { return false }
         let old = outlining.zoom
         let change = { [self] in
             if old == nil, let clip = enclosingScrollView?.contentView { outlining.zoomScrollY = clip.bounds.origin.y }
-            outlining.zoom = section.range
+            outlining.zoom = target.range
             outlining.folds.remove(anchor)
             startOutlineTracking()
             refreshOutline()
-            if !NSLocationInRange(selectedRange().location, section.range) {
-                var end = NSMaxRange(section.heading)
-                if end > section.heading.location, (string as NSString).character(at: end - 1) == 10 { end -= 1 }
+            if !NSLocationInRange(selectedRange().location, target.range) {
+                var end = NSMaxRange(target.line)
+                if end > target.line.location, (string as NSString).character(at: end - 1) == 10 { end -= 1 }
                 setSelectedRange(NSRange(location: end, length: 0))
             }
             scrollToTop()
@@ -184,15 +199,16 @@ extension TypeTextView {
         guard animated, window != nil else { change(); return true }
         // Zooming in, the new section carries over; zooming out to a parent, the old one does.
         var carried = anchor
-        if let old, NSLocationInRange(old.location, section.range) { carried = old.location }
+        if let old, NSLocationInRange(old.location, target.range) { carried = old.location }
         animateZoom(carrying: carried, change: change)
         return true
     }
 
-    /// ⌥⌘↩: zooms into the innermost section at the caret.
+    /// ⌥⌘↩: zooms into the innermost section at the caret (never out of a list item zoomed into).
     @discardableResult
     func zoomIntoSectionAtCaret() -> Bool {
         guard let section = blockMap.section(containing: selectedRange().location) else { return false }
+        if let zoom = outlining.zoom, section.range.location < zoom.location { return false }
         return zoom(into: section.heading.location)
     }
 
@@ -216,17 +232,72 @@ extension TypeTextView {
         animateZoom(carrying: old.location, change: change)
     }
 
-    /// Esc while zoomed: out to the section around this one, or the whole page. False when not zoomed.
+    /// Esc while zoomed: out to the list item or section around this one, or the whole page. False
+    /// when not zoomed.
     @discardableResult
     func stepOutOfZoom() -> Bool {
-        guard outlining.zoom != nil else { return false }
+        guard let current = outlining.zoom else { return false }
         let map = blockMap
-        if let section = zoomedSection, let parent = map.ancestors(of: section).last {
+        if let i = map.itemIndex(at: current.location) {
+            if let parent = map.items[i].parent {
+                zoom(into: map.items[parent].line.location)
+            } else if let section = map.section(containing: current.location), section.heading.location < current.location {
+                zoom(into: section.heading.location)
+            } else {
+                zoomOut()
+            }
+        } else if let section = zoomedSection, let parent = map.ancestors(of: section).last {
             zoom(into: parent.heading.location)
         } else {
             zoomOut()
         }
         return true
+    }
+
+    // MARK: Bullets
+
+    /// The list item whose bullet is under `point` (a click there zooms into the item), if any.
+    /// Bullets only: a number is text to edit and a checkbox ticks.
+    func bulletAnchor(at point: NSPoint) -> Int? {
+        guard let lm = layoutManager, let container = textContainer, let s = textStorage, s.length > 0 else { return nil }
+        let inContainer = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        let glyph = lm.glyphIndex(for: inContainer, in: container)
+        guard glyph < lm.numberOfGlyphs else { return nil }
+        let ns = s.string as NSString
+        let line = ns.lineRange(for: NSRange(location: lm.characterIndexForGlyph(at: glyph), length: 0))
+        guard !isCollapsed(line.location), isBulletItem(line) else { return nil }
+        guard let ring = foldedBulletRingRect(line.location), !ring.box, ring.rect.insetBy(dx: -2, dy: -2).contains(point) else { return nil }
+        return line.location
+    }
+
+    /// The item a mouse-down zooms into: a plain single click on a bullet (a modified or double
+    /// click selects as usual).
+    func bulletZoomAnchor(for event: NSEvent) -> Int? {
+        guard event.type == .leftMouseDown, event.clickCount == 1,
+              event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty else { return nil }
+        return bulletAnchor(at: convert(event.locationInWindow, from: nil))
+    }
+
+    /// Whether `line` is a bulleted list item drawn with its "•" (not a checklist item; the styler
+    /// draws no bullet in code).
+    private func isBulletItem(_ line: NSRange) -> Bool {
+        let ns = string as NSString
+        guard let m = MDPattern.list.firstMatch(in: ns.substring(with: line), range: NSRange(location: 0, length: line.length)),
+              m.range(at: 3).location == NSNotFound else { return false }
+        let marker = NSRange(location: line.location + m.range(at: 2).location, length: m.range(at: 2).length)
+        return "-*+".contains(ns.substring(with: marker))
+            && (textStorage?.attribute(.typeGlyph, at: marker.location, effectiveRange: nil) as? String) == "•"
+    }
+
+    /// The pointing hand over each bullet on screen (a click zooms into its item).
+    func addBulletCursorRects() {
+        let ns = string as NSString
+        let visible = visibleRect
+        for (range, value) in attributeRuns(.typeGlyph, in: visibleCharacterRange()) where (value as? String) == "•" && !isCollapsed(range.location) {
+            let line = ns.lineRange(for: NSRange(location: range.location, length: 0))
+            guard isBulletItem(line), let ring = foldedBulletRingRect(line.location), !ring.box, ring.rect.intersects(visible) else { continue }
+            addCursorRect(ring.rect.insetBy(dx: -2, dy: -2), cursor: .pointingHand)
+        }
     }
 
     private func scrollToTop() {

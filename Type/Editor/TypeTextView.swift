@@ -306,6 +306,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             addCursorRect(checkboxRect(forCharacterAt: range.location).insetBy(dx: -4, dy: -4), cursor: .pointingHand)
         }
         addFoldCursorRects()
+        addBulletCursorRects()
     }
 
     // MARK: Keyboard
@@ -337,8 +338,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if selector == #selector(insertNewline(_:)), insertTableRowOnNewline() { return }
         if selector == #selector(insertNewline(_:)), newlineBeforeHeading() { return }
         if selector == #selector(insertNewline(_:)), newlineInLinkLabel() { return }
-        if selector == #selector(insertTab(_:)), moveToTableCell(forward: true) { return }
         if selector == #selector(insertNewline(_:)), newlineInComment() { return }
+        if selector == #selector(insertTab(_:)), moveToTableCell(forward: true) { return }
         if selector == #selector(insertBacktab(_:)), moveToTableCell(forward: false) { return }
         if selector == #selector(insertNewline(_:)), breakLineOutsideSpans(continuingList: { [self] closers, openers in
             config?.continueLists == true && continueListOnNewline(closers: closers, openers: openers)
@@ -902,6 +903,11 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             return
         }
         if foldCapsuleClick(at: point) { return }
+        // A click on a bullet zooms into its item, the way a section is zoomed into.
+        if let anchor = bulletZoomAnchor(for: event), zoom(into: anchor) {
+            window?.makeFirstResponder(self)
+            return
+        }
         super.mouseDown(with: event)
     }
 
@@ -1318,13 +1324,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if deleteKeepingTables(sel) { return }
         if sel.length > 0, needsVisibleDeletion(sel) { deleteVisible(sel); return }
         if sel.length == 0, removeLinePrefix(at: sel.location) { return }
+        if sel.length == 0, backspaceInComment(at: sel.location) { return }
         if sel.length == 0, backspaceAfterBoard(at: sel.location) { return }
         if sel.length == 0, backspaceAfterDiagram(at: sel.location) { return }
         if sel.length == 0, backspaceOnBlankLineBelowHiddenLines(at: sel.location) { return }
         if sel.length == 0, backspaceAfterAtomicLine(at: sel.location) { return }
         if sel.length == 0, backspaceAtTableStart(sel.location) { return }
         if sel.length == 0, isAtTableCellEdge(sel.location, backward: true) { return }
-        if sel.length == 0, backspaceInComment(at: sel.location) { return }
         if sel.length == 0, backspaceAfterTable(at: sel.location) { return }
         if sel.length == 0, stepOverTablePipe(backward: true, at: sel.location) { return }
         if sel.length == 0, sel.location >= 2, isEscapeBackslash(sel.location - 2) {
@@ -1404,7 +1410,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     // MARK: Decorations (quote bars, rules, checkboxes)
 
-    private func visibleCharacterRange() -> NSRange {
+    func visibleCharacterRange() -> NSRange {
         guard let lm = layoutManager, let tc = textContainer else { return NSRange(location: 0, length: 0) }
         var rect = visibleRect
         rect.origin.x -= textContainerOrigin.x

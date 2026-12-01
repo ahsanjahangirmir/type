@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// While zoomed into a section: a glass capsule over the text column reading `Page › Parent › Section`.
+/// While zoomed into a section or list item: a glass capsule over the text column reading `Page › Parent › Section`.
 /// Clicking a crumb zooms out to it; the page's name shows the whole page again.
 struct ZoomBreadcrumbs: View {
     @ObservedObject var controller: EditorController
@@ -27,7 +27,7 @@ struct ZoomBreadcrumbs: View {
         .frame(maxWidth: maxWidth, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Zoomed into section")
+        .accessibilityLabel("Zoomed in")
     }
 
     private var separator: some View {
