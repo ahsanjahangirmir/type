@@ -14,6 +14,8 @@ final class LiveEditor {
         var config = AppSettings.shared.editorConfig
         config.fontChoice = .sans
         config.fontSize = 16
+        // The test host reads the app's stored display settings: a light body weight makes bold not `.bold`.
+        config.bodyWeight = .regular
         config.focusMode = false
         config.typewriterScrolling = false
         config.smartQuotes = false; config.smartDashes = false; config.smartArrows = false
