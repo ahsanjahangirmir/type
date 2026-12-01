@@ -233,6 +233,18 @@ extension TypeTextView {
         setSelectedRange(zoom)
     }
 
+    /// `range` kept inside the zoomed section. It stops before the section's last newline when a
+    /// hidden heading follows: removing that newline would join the heading onto a shown line.
+    func keptInZoom(_ range: NSRange, _ zoom: NSRange) -> NSRange {
+        let ns = string as NSString
+        guard NSMaxRange(zoom) <= ns.length else { return range }
+        var end = NSMaxRange(zoom)
+        if end < ns.length, end > zoom.location, ns.character(at: end - 1) == 10 { end -= 1 }
+        let lower = min(max(range.location, zoom.location), end)
+        let upper = max(min(NSMaxRange(range), end), lower)
+        return NSRange(location: lower, length: upper - lower)
+    }
+
     // MARK: Revealing
 
     /// Unfolds whatever hides `range`, and zooms out if it is outside the zoomed section, so it can be shown.

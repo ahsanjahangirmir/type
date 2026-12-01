@@ -102,15 +102,59 @@ extension TypeTextView {
     func snapOutOfCollapsedLines(_ location: Int, forward: Bool) -> Int {
         let length = (string as NSString).length
         guard location < length || location > 0, let run = collapsedRun(containing: min(location, length - 1)) else { return location }
-        // The end of a run is the start of the next shown line, which is fine; so is a caret
-        // after the last character when that character is a shown newline.
-        if location == NSMaxRange(run) { return location }
+        // The end of a run is the start of the next shown line, which is fine. At the end of the
+        // page it isn't: there the caret would sit after the hidden text, and typing would add to it.
+        if location == NSMaxRange(run) && location < length { return location }
         if location < run.location { return location }
         let after = NSMaxRange(run)
         let canGoForward = after < length || (after == length && length > 0 && (string as NSString).character(at: length - 1) == 10 && !isCollapsed(length - 1))
         if forward && canGoForward { return after }
         if run.location > 0 { return run.location - 1 }
         return after
+    }
+
+    /// Whether a caret at `location` would rest on a collapsed line (or after collapsed text that
+    /// ends the page), where typing would change text that doesn't show.
+    func caretRestsOnCollapsedLine(_ location: Int) -> Bool {
+        let length = (string as NSString).length
+        guard length > 0, location <= length, let run = collapsedRun(containing: min(location, length - 1)) else { return false }
+        return location >= run.location && (location < NSMaxRange(run) || location == length)
+    }
+
+    // MARK: Edits keep collapsed text whole
+
+    /// Whether deleting or typing over `range` leaves every collapsed run whole. It may remove a run
+    /// whole (a selection over a folded section), but not change part of one or join its first line
+    /// onto a shown line (a Delete at the end of a folded heading, a Backspace just below a fold).
+    /// When it would, the fold opens instead, so the next press acts on text that shows; outside the
+    /// zoom, or in a drawn block's source, it beeps. (Typing into one can't happen: the caret never
+    /// rests there.)
+    func userEditKeepsCollapsedTextWhole(_ range: NSRange) -> Bool {
+        guard range.length > 0, userEditDepth > 0, undoManager?.isUndoing != true, undoManager?.isRedoing != true else { return true }
+        let ns = string as NSString
+        let length = ns.length
+        guard NSMaxRange(range) <= length else { return true }
+        var cut: [NSRange] = []
+        func check(_ i: Int) {
+            guard i >= 0, i < length, let run = collapsedRun(containing: i) else { return }
+            if !(range.location <= run.location && NSMaxRange(run) <= NSMaxRange(range)) { cut.append(run) }
+        }
+        check(range.location)
+        check(NSMaxRange(range) - 1)
+        let end = NSMaxRange(range)
+        if end < length, ns.character(at: end - 1) == 10 { check(end) }
+        guard !cut.isEmpty else { return true }
+        let folds = outlining.hidden.filter { _, hidden in cut.contains { NSIntersectionRange($0, hidden).length > 0 } }.map(\.key)
+        if folds.isEmpty {
+            NSSound.beep()
+        } else {
+            // After this command: opening a fold re-lays the page out.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                setFolds(outlining.folds.subtracting(folds), focus: folds.min(), animated: true)
+            }
+        }
+        return false
     }
 
     /// Keeps the view-state spans in step with edits: spans after an edit move with it, and a

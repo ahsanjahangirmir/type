@@ -81,9 +81,15 @@ final class CollapseTests: XCTestCase {
         e.spin()
         XCTAssertEqual((e.text as NSString).substring(with: e.tv.collapsedSpans[0]), "one\ntwo\nthree\n")
 
-        // An edit that reaches into it shows the text again.
-        let inside = span("two", in: e)
-        e.tv.insertText("2", replacementRange: inside)
+        // Typing can't change part of it (see HiddenTextTests)…
+        let before = e.text
+        e.tv.insertText("2", replacementRange: span("two", in: e))
+        e.spin()
+        XCTAssertEqual(e.text, before)
+        XCTAssertEqual(e.tv.collapsedSpans.count, 1)
+
+        // …but an edit that reaches into it some other way (another window on the page, say) shows the text again.
+        e.tv.replace(span("two", in: e), with: "2", caret: nil)
         e.spin()
         XCTAssertEqual(e.tv.collapsedSpans, [])
         XCTAssertTrue(e.text.contains("one\n2\nthree"))

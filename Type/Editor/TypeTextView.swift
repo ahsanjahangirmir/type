@@ -998,6 +998,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Keeps the caret out of the middle of hidden syntax, and after hidden line prefixes.
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         var ranges = ranges
+        if let zoom = outlining.zoom {
+            // Zoomed in, nothing outside the section can be selected (and so deleted or overtyped).
+            ranges = ranges.map { NSValue(range: keptInZoom($0.rangeValue, zoom)) }
+        }
         if ranges.count == 1, let r = ranges.first?.rangeValue, r.length > 0 {
             let whole = expandedOverAtomicLines(r)
             if whole != r { ranges = [NSValue(range: whole)] }
@@ -1006,13 +1010,19 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let old = selectedRange().location
             // Staying put at the very start keeps the caret above a top image (Left or Up there).
             let forward = r.location > old || (r.location == old && r.location > 0)
-            var loc = snapOutOfAtomicLines(r.location, forward: forward)
             // Never on a collapsed line (a fold, a zoom, a drawn block's source): past it, or to the line above.
-            for _ in 0..<4 {
-                let next = snapOutOfAtomicLines(snapOutOfCollapsedLines(loc, forward: forward), forward: forward)
-                if next == loc { break }
-                loc = next
+            func snapped(forward: Bool) -> Int {
+                var loc = snapOutOfAtomicLines(r.location, forward: forward)
+                for _ in 0..<8 {
+                    let next = snapOutOfAtomicLines(snapOutOfCollapsedLines(loc, forward: forward), forward: forward)
+                    if next == loc { break }
+                    loc = next
+                }
+                return loc
             }
+            var loc = snapped(forward: forward)
+            // Nothing shows below (a fold or a drawn block ends the page): the line above it.
+            if forward, caretRestsOnCollapsedLine(loc) { loc = snapped(forward: false) }
             if loc != r.location { ranges = [NSValue(range: NSRange(location: loc, length: 0))] }
         }
         if ranges.count == 1, let r = ranges.first?.rangeValue, r.length == 0 {
@@ -1840,6 +1850,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        guard userEditKeepsCollapsedTextWhole(affectedCharRange) else { return false }
         let ok = super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {
@@ -1852,6 +1863,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func shouldChangeText(inRanges affectedRanges: [NSValue], replacementStrings: [String]?) -> Bool {
+        guard affectedRanges.allSatisfy({ userEditKeepsCollapsedTextWhole($0.rangeValue) }) else { return false }
         let ok = super.shouldChangeText(inRanges: affectedRanges, replacementStrings: replacementStrings)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, affectedRanges.count == 1, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {

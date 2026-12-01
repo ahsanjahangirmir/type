@@ -44,6 +44,7 @@
 		34A84F1DB58C7DEA4EA133AC /* BoardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F793AB3A16DAC75029A581A /* BoardTests.swift */; };
 		35B6CDE23D864A7230C6F157 /* DebugSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BA3D365198957072C20E30F /* DebugSnapshot.swift */; };
 		365CF6FB75934C8FC59C574A /* ScrollPerformanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13CA3DC0048B8D4569A00430 /* ScrollPerformanceTests.swift */; };
+		3776132C3D5596DFD0043E34 /* HiddenTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45940E66172AEC4402CBEAA5 /* HiddenTextTests.swift */; };
 		3C90C9532CE985479B329B47 /* TypeTextView+Diagrams.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87438971F5AAE59F0D739686 /* TypeTextView+Diagrams.swift */; };
 		3D86DBCFE657E7FAD06C2DB2 /* diagram.html in Resources */ = {isa = PBXBuildFile; fileRef = 61B3ECEB2BBD45B488B929CA /* diagram.html */; };
 		3F0A6BC37039BD0A37A57245 /* ToolingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DD3003721FC464F7AEE3413 /* ToolingTests.swift */; };
@@ -187,6 +188,7 @@
 		433469DEFFAFC7B09C627EBB /* DiagramExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagramExport.swift; sourceTree = "<group>"; };
 		43F5E5D111E6E5E347603B52 /* CollapseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollapseTests.swift; sourceTree = "<group>"; };
 		452CA6EB33CDD4DBEBA1BB62 /* DiagramEditorPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagramEditorPanel.swift; sourceTree = "<group>"; };
+		45940E66172AEC4402CBEAA5 /* HiddenTextTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HiddenTextTests.swift; sourceTree = "<group>"; };
 		460E626DF3990257C64A7734 /* PageLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageLinks.swift; sourceTree = "<group>"; };
 		48186B39A4B1DF421C350D37 /* mermaid.min.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = mermaid.min.js; sourceTree = "<group>"; };
 		4B48925FED5BFCC94C736502 /* TypeTextView+FoldGutter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TypeTextView+FoldGutter.swift"; sourceTree = "<group>"; };
@@ -521,6 +523,7 @@
 				FDE4D6C884B3A7E8FE90AED8 /* EditorUsabilityTests.swift */,
 				AD3BF12BA31EBFD89872A9D3 /* FontTests.swift */,
 				EAC513B2C918B02132D61000 /* FormatMenuTests.swift */,
+				45940E66172AEC4402CBEAA5 /* HiddenTextTests.swift */,
 				D599C71EC18F136D0D8CEFCD /* LibraryFixTests.swift */,
 				8332712C8F90A610F716E18B /* NavigationTests.swift */,
 				536AF9CEABCA857356D89212 /* OutlineTests.swift */,
@@ -757,6 +760,7 @@
 				4B0E108BC9A725FDCC7E9216 /* EditorUsabilityTests.swift in Sources */,
 				CB7AAA053C3C5B1FAD484580 /* FontTests.swift in Sources */,
 				8159BC603C62A3778D1D5EB3 /* FormatMenuTests.swift in Sources */,
+				3776132C3D5596DFD0043E34 /* HiddenTextTests.swift in Sources */,
 				55FB65A101F64FAE3DED9D5F /* LibraryFixTests.swift in Sources */,
 				8D67432F404A53F4DDAE0907 /* NavigationTests.swift in Sources */,
 				444C38D2585F8D3DC3795758 /* OutlineTests.swift in Sources */,
