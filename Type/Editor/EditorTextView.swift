@@ -56,6 +56,9 @@ struct EditorTextView: NSViewRepresentable {
         tv.documentBaseURL = baseURL
         let coordinator = context.coordinator
         coordinator.styler.imageProvider = { [weak tv] path in tv?.image(for: path) }
+        coordinator.styler.boardHeightProvider = { [weak tv] ordinal, source in
+            MainActor.assumeIsolated { tv?.boardReservedHeight(ordinal: ordinal, source: source) ?? 200 }
+        }
         tv.onColumnWidthChange = { [weak tv, weak coordinator] width in
             guard let tv, let coordinator else { return }
             coordinator.styler.columnWidth = width

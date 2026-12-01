@@ -70,7 +70,7 @@ struct TableCell: Equatable {
 }
 
 enum AtomicKind: String {
-    case image, rule, fence, tableDivider
+    case image, rule, fence, tableDivider, board
 }
 
 /// A Markdown image that sits alone on its line and is rendered as a block.
@@ -146,6 +146,8 @@ final class MarkdownStyler {
     var imageProvider: ((String) -> NSImage?)?
     /// Whether a page link finds its page (see MarkdownStyler+PageLinks); nil treats every link as found.
     var pageLinkExists: ((PageLink) -> Bool)?
+    /// The room a board takes, from its place among the page's boards and its source (see MarkdownStyler+Board).
+    var boardHeightProvider: ((Int, String) -> CGFloat)?
 
     init(config: EditorConfig) { self.config = config }
 
@@ -304,6 +306,8 @@ final class MarkdownStyler {
         let probe = NSRange(location: max(0, range.location - 1), length: min(full.length - max(0, range.location - 1), range.length + 2))
         let tables = blocks.tables.filter { NSIntersectionRange($0, probe).length > 0 || NSLocationInRange(range.location, $0) }
         for t in tables { range = NSUnionRange(range, ns.paragraphRange(for: t)) }
+        let boards = BoardScanner.blocks(in: ns, comments: blocks.comments)
+        range = expandedOverBoards(range, boards: boards, in: ns)
 
         storage.beginEditing()
         storage.setAttributes(baseAttributes, range: range)
@@ -327,6 +331,7 @@ final class MarkdownStyler {
                 hideRange(storage, NSRange(location: end - 3, length: 3))
             }
         }
+        styleBoards(storage, ns: ns, range: range, boards: boards)
         storage.endEditing()
     }
 

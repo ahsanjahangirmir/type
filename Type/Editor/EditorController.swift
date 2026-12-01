@@ -267,6 +267,7 @@ final class EditorController: ObservableObject {
         SlashCommand(id: "table", title: "Table", subtitle: "3 × 3 grid", symbol: "tablecells", keywords: ["grid", "table"]) { c, r in
             c.applySlash(r, EditorController.tableSnippet, caret: 2)
         },
+        SlashCommand(id: "board", title: "Board", subtitle: "Columns of cards", symbol: "rectangle.split.3x1", keywords: ["board", "kanban", "columns", "cards"]) { c, r in c.insertBoard(r) },
         SlashCommand(id: "image", title: "Image…", subtitle: "Insert a picture", symbol: "photo", keywords: ["picture", "img", "photo"]) { c, r in c.applySlash(r, ""); c.insertImage() },
         SlashCommand(id: "hr", title: "Divider", subtitle: "Separate sections", symbol: "minus", keywords: ["rule", "hr", "line", "separator"]) { c, r in c.applySlash(r, "---\n") },
         SlashCommand(id: "comment", title: "Comment", subtitle: "Private note, not counted", symbol: "text.bubble", keywords: ["note", "comment"]) { c, r in c.applySlash(r, "<!--  -->", caret: 5) },

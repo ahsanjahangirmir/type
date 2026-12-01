@@ -33,6 +33,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Image runs of the current text; rescanned only after the text is restyled.
     private var imageRuns: [(range: NSRange, spec: ImageSpec)] = []
     private var imageRunsStale = true
+    /// Boards drawn over their marker lines (see TypeTextView+Board).
+    var boardViews: [BoardBlockView] = []
+    var boardSpecs: [BoardSpec] = []
+    var boardRunsStale = true
+    /// The room each board asks for, by its place among the page's boards.
+    var boardHeights: [Int: CGFloat] = [:]
+    var boardHeightAnimations: [Int: Timer] = [:]
 
     /// The caret (drawn by us so it keeps one height and can glide).
     let caretOverlay = CaretOverlay(frame: .zero)
@@ -263,11 +270,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
+        let point = convert(event.locationInWindow, from: nil)
+        // Over a board its own views set the pointer (never the text I-beam).
+        if !isOverBoard(point) { super.mouseMoved(with: event) }
         // The chrome decides on screen coordinates, so forward every move.
         events?.textViewMouseMoved(self)
+        if isOverBoard(point) { pageLinks?.hoverPageLink(nil); return }
         pageLinkMouseMoved(event)
-        let point = convert(event.locationInWindow, from: nil)
         if (event.modifierFlags.contains(.command) && link(at: point) != nil)
             || taskBox(at: point) != nil {
             NSCursor.pointingHand.set()
@@ -1084,7 +1093,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         var start = range.location, end = NSMaxRange(range)
         if let a = atomicLine(at: start), start > a.range.location, start < NSMaxRange(a.range) { start = a.range.location }
         if let a = atomicLine(at: end), end > a.range.location, end < NSMaxRange(a.range) { end = NSMaxRange(a.range) }
-        return NSRange(location: start, length: end - start)
+        return expandedOverBoards(NSRange(location: start, length: end - start))
     }
 
     /// Moves a caret position off atomic lines: to the next line when moving
@@ -1119,6 +1128,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     /// Typing next to (or over) an image or divider puts the text on its own line.
     private func typeBesideAtomicLine(_ typed: String) -> Bool {
+        if typeBesideSelectedBoard(typed) { return true }
         let sel = selectedRange()
         guard let a = atomicLine(at: sel.location) else { return false }
         let typedLength = (typed as NSString).length
@@ -1141,6 +1151,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     /// Return with an image selected opens a new line below it.
     private func newlineAfterSelectedAtomicLine() -> Bool {
+        if newlineAfterSelectedBoard() { return true }
         let sel = selectedRange()
         guard sel.length > 0, let a = atomicLine(at: sel.location), NSMaxRange(sel) <= NSMaxRange(a.range) else { return false }
         let end = NSMaxRange(a.range)
@@ -1180,6 +1191,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         switch a.kind {
         case .image, .rule:
             setSelectedRange(a.range)
+        case .board:
+            selectBoard(at: a.range.location)
         case .fence, .tableDivider:
             if a.range.location > 0 { super.setSelectedRanges([NSValue(range: NSRange(location: a.range.location - 1, length: 0))], affinity: .downstream, stillSelecting: false) }
         }
@@ -1242,6 +1255,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         switch a.kind {
         case .image, .rule:
             setSelectedRange(a.range)
+        case .board:
+            selectBoard(at: a.range.location)
         case .fence, .tableDivider:
             if NSMaxRange(a.range) < ns.length { setSelectedRange(NSRange(location: NSMaxRange(a.range) + 1, length: 0)) }
         }
@@ -1263,10 +1278,12 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         userEditDepth += 1
         defer { userEditDepth -= 1 }
         let sel = selectedRange()
+        if deleteSelectedBoard(sel) { return }
         if deleteSelectedAtomicLine(sel) { return }
         if deleteKeepingTables(sel) { return }
         if sel.length > 0, needsVisibleDeletion(sel) { deleteVisible(sel); return }
         if sel.length == 0, removeLinePrefix(at: sel.location) { return }
+        if sel.length == 0, backspaceAfterBoard(at: sel.location) { return }
         if sel.length == 0, backspaceAfterAtomicLine(at: sel.location) { return }
         if sel.length == 0, backspaceAtTableStart(sel.location) { return }
         if sel.length == 0, isAtTableCellEdge(sel.location, backward: true) { return }
@@ -1313,6 +1330,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         userEditDepth += 1
         defer { userEditDepth -= 1 }
         let sel = selectedRange()
+        if deleteSelectedBoard(sel) { return }
         if deleteSelectedAtomicLine(sel) { return }
         if deleteKeepingTables(sel) { return }
         if sel.length == 0, deleteForwardBeforeAtomicLine(at: sel.location) { return }
@@ -1471,6 +1489,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// calls pass false and only reposition the known ones.
     func scheduleImageLayout(textChanged: Bool = true) {
         imageRunsStale = imageRunsStale || textChanged
+        boardRunsStale = boardRunsStale || textChanged
         guard !imageLayoutScheduled else { return }
         imageLayoutScheduled = true
         DispatchQueue.main.async { [weak self] in
@@ -1511,6 +1530,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             if view.isHidden != collapsed { view.isHidden = collapsed }
         }
         updateImageSelection()
+        layoutBoardViews()
     }
 
     private func updateImageSelection() {
@@ -1518,6 +1538,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         for v in imageViews {
             v.isSelected = sel.length > 0 && NSIntersectionRange(sel, v.sourceRange).length > 0
         }
+        updateBoardSelection()
     }
 
     func selectImage(_ view: ImageBlockView) {
