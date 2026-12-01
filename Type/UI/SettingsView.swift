@@ -70,9 +70,10 @@ extension GeneralSettings {
     }
 }
 
-private struct TypographySettings: View {
+struct TypographySettings: View {
     @EnvironmentObject private var settings: AppSettings
-    private let families = NSFontManager.shared.availableFontFamilies
+    @ObservedObject private var library = FontLibrary.shared
+    @State private var showFonts = false
 
     private var customSelection: Binding<Color> {
         Binding {
@@ -85,12 +86,18 @@ private struct TypographySettings: View {
     var body: some View {
         Form {
             Section("Font") {
-                Picker("Typeface", selection: $settings.fontChoice) {
-                    ForEach(FontChoice.allCases) { Text($0.label).tag($0) }
-                }
-                if settings.fontChoice == .custom {
-                    Picker("Family", selection: $settings.customFontFamily) {
-                        ForEach(families, id: \.self) { Text($0).tag($0) }
+                LabeledContent("Fonts") {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(FontResolver.displayName(settings.fontToken(.body)))
+                            Text("Headings: \(settings.headingFontFamily.isEmpty ? "Same as body" : FontResolver.displayName(settings.headingFontFamily)) · Code: \(settings.codeFontFamily.isEmpty ? "SF Mono" : FontResolver.displayName(settings.codeFontFamily))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Choose…") { showFonts = true }
+                            .popover(isPresented: $showFonts, arrowEdge: .trailing) {
+                                FontPicker().environmentObject(settings)
+                            }
                     }
                 }
                 LabeledContent("Size") {
@@ -106,6 +113,25 @@ private struct TypographySettings: View {
                     }
                 }
                 Toggle("Space between paragraphs", isOn: $settings.paragraphSpacing)
+            }
+            Section {
+                LabeledContent("Folder") {
+                    HStack {
+                        Text((settings.fontCataloguePath as NSString).abbreviatingWithTildeInPath)
+                            .lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                        Button("Choose…", action: chooseCatalogue)
+                        Button { library.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                            .help("Read the folder again")
+                            .disabled(library.isScanning)
+                    }
+                }
+                Text(catalogueStatus).font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Text("Font Catalogue")
+            } footer: {
+                Text("Type reads the fonts in this folder and offers them alongside the fonts installed on your Mac. The folder is never changed and nothing is installed.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Layout") {
                 Picker("Text width", selection: $settings.textWidth) {
@@ -152,6 +178,27 @@ private struct TypographySettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+extension TypographySettings {
+    var catalogueStatus: String {
+        if library.isScanning { return "Reading fonts…" }
+        if !library.folderFound { return "Folder not found. Fonts chosen from it fall back to the system font until it's back." }
+        return "\(library.families.count) families"
+    }
+
+    func chooseCatalogue() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Folder"
+        panel.message = "Choose the folder that holds your font families (one folder per family)."
+        panel.directoryURL = URL(fileURLWithPath: settings.fontCataloguePath)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        settings.fontCataloguePath = url.path
+        library.refresh(path: url.path)
     }
 }
 

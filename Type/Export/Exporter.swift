@@ -113,6 +113,25 @@ enum Exporter {
     /// 0.75 in, a comfortable page margin that doesn't waste the page.
     static let pageMargin: CGFloat = 54
 
+    /// `@font-face` rules carrying the regular, bold and italic faces of catalogue families (installed and
+    /// built-in fonts need none). Each font file is embedded once.
+    static func embeddedFontCSS(_ tokens: [String]) -> String {
+        var rules = ""
+        var seen = Set<String>()
+        for token in tokens where !token.isEmpty && !seen.contains("family:" + token) {
+            seen.insert("family:" + token)
+            guard let family = FontCatalogue.family(named: token) else { continue }
+            for (weight, italic) in [(400, false), (700, false), (400, true), (700, true)] {
+                guard let face = family.face(weight: weight, italic: italic), !seen.contains(face.path),
+                      let data = FileManager.default.contents(atPath: face.path) else { continue }
+                seen.insert(face.path)
+                let otf = face.path.lowercased().hasSuffix(".otf")
+                rules += "@font-face { font-family: \"\(token)\"; src: url(data:\(otf ? "font/otf" : "font/ttf");base64,\(data.base64EncodedString())) format(\"\(otf ? "opentype" : "truetype")\"); font-weight: \(face.weight); font-style: \(face.italic ? "italic" : "normal"); }\n"
+            }
+        }
+        return rules
+    }
+
     private static func cssFontStack(_ choice: FontChoice, _ family: String, target: HTMLTarget) -> String {
         // System design fonts (New York, SF Rounded) aren't addressable by name
         // in AppKit's HTML importer, so rich text uses installed families.
@@ -134,9 +153,23 @@ enum Exporter {
         }
     }
 
-    static func htmlDocument(markdown: String, title: String, fontChoice: FontChoice, customFamily: String, target: HTMLTarget = .screen) -> String {
+    static func htmlDocument(markdown: String, title: String, fontChoice: FontChoice, customFamily: String, target: HTMLTarget = .screen,
+                             headingFamily: String = AppSettings.shared.headingFontFamily,
+                             codeFamily: String = AppSettings.shared.codeFontFamily) -> String {
         let font = cssFontStack(fontChoice, customFamily, target: target)
-        let mono = target == .richText ? "Menlo, monospace" : "ui-monospace, \"SF Mono\", Menlo, monospace"
+        var mono = target == .richText ? "Menlo, monospace" : "ui-monospace, \"SF Mono\", Menlo, monospace"
+        if !codeFamily.isEmpty { mono = "\"\(codeFamily)\", " + mono }
+        // Heading and code families, and catalogue fonts embedded so PDFs and web pages show them on any Mac.
+        var fontCSS = ""
+        if !headingFamily.isEmpty {
+            let stack = headingFamily.hasPrefix(FontResolver.systemPrefix)
+                ? cssFontStack(FontChoice(rawValue: String(headingFamily.dropFirst(FontResolver.systemPrefix.count))) ?? .serif, "", target: target)
+                : "\"\(headingFamily)\", \(font)"
+            fontCSS += "h1, h2, h3, h4, h5, h6 { font-family: \(stack); }\n"
+        }
+        if target != .richText {
+            fontCSS = embeddedFontCSS([fontChoice == .custom ? customFamily : "", headingFamily, codeFamily]) + fontCSS
+        }
         var body = MarkdownHTML.render(markdown)
         if target == .paged {
             // Disabled form controls print faintly; draw the boxes with CSS instead.
@@ -195,6 +228,7 @@ enum Exporter {
         <title>\(MarkdownHTML.escape(title))</title>
         <style>
         \(css)
+        \(fontCSS)
         </style></head>
         <body>
         \(body)

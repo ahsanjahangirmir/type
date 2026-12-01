@@ -9,6 +9,10 @@ struct TypeApp: App {
         #if DEBUG
         DebugSnapshot.scheduleIfRequested()
         #endif
+        if !AppSettings.isTestHost {
+            // Read the font catalogue in the background; the cached index serves until it finishes.
+            Task { @MainActor in FontLibrary.shared.refresh() }
+        }
     }
 
     var body: some Scene {

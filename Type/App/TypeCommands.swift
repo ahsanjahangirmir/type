@@ -126,6 +126,11 @@ struct TypeCommands: Commands {
                 ForEach(PaperTheme.allCases) { Text($0.label).tag($0) }
             }
             Divider()
+            Button("Next Font") { settings.cycleBodyFont(by: 1) }
+                .keyboardShortcut(.rightArrow, modifiers: [.control, .option])
+            Button("Previous Font") { settings.cycleBodyFont(by: -1) }
+                .keyboardShortcut(.leftArrow, modifiers: [.control, .option])
+            Divider()
         }
     }
 
