@@ -396,7 +396,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         }
         // Typing over a selection that cuts through formatting or a line prefix keeps the Markdown whole.
         if target.length > 0, needsVisibleDeletion(target) {
-            deleteVisible(target)
+            // Over only hidden syntax (a code block's closing fence, say) nothing can go: typing
+            // there would break it, and trying again would never end.
+            guard deleteVisible(target) else { return NSSound.beep() }
             insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
             return
         }

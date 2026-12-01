@@ -560,4 +560,17 @@ extension FeedbackRoundTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: alpha.path))
         XCTAssertEqual(read(trashed), "# Someone else\n", "the stranger stays where it is")
     }
+
+    /// Typing over a selection of only hidden syntax (a code block's closing fence) leaves it be,
+    /// rather than trying again for ever.
+    func testTypingOverOnlyHiddenSyntaxLeavesItBe() {
+        let md = "```\ncode\n```\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        let fence = NSRange(location: 9, length: 3)
+        XCTAssertTrue(e.tv.visibleDeletion(of: fence).isEmpty)
+        e.tv.setSelectedRange(fence)
+        e.tv.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(e.text, md)
+    }
 }
