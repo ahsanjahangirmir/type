@@ -94,6 +94,21 @@ enum InlineFormatter {
         } else {
             pieces = [clamped]
         }
+        // Link syntax is never formatted: a selection over part of a link means its label and the text beside it.
+        let linkSyntax = linkSyntaxIndices(in: line)
+        if !linkSyntax.isEmpty {
+            pieces = pieces.flatMap { piece -> [NSRange] in
+                guard piece.length > 0 else { return [piece] }
+                var out: [NSRange] = []
+                var from = piece.location
+                for i in piece.location..<NSMaxRange(piece) where linkSyntax.contains(i) {
+                    if i > from { out.append(NSRange(location: from, length: i - from)) }
+                    from = i + 1
+                }
+                if NSMaxRange(piece) > from { out.append(NSRange(location: from, length: NSMaxRange(piece) - from)) }
+                return out
+            }
+        }
         let markers = spans(in: line).flatMap { [$0.open, $0.close] }
         func isMarkerAt(_ i: Int) -> Bool { markers.contains { NSLocationInRange(i, $0) } }
         return pieces.compactMap { piece -> NSRange? in
@@ -103,6 +118,34 @@ enum InlineFormatter {
             while r.length > 0, isMarkerAt(NSMaxRange(r) - 1) { r.length -= 1 }
             return trimWhitespace(r, in: ns)
         }.filter { $0.length > 0 }
+    }
+
+    /// Offsets of `line`'s link syntax (`[`, `](url)`), and of all of every inline image.
+    static func linkSyntaxIndices(in line: String) -> IndexSet {
+        var out = IndexSet()
+        for m in links(in: line) {
+            if m.range(at: 1).length > 0 {
+                out.insert(integersIn: m.range.location..<NSMaxRange(m.range))
+                continue
+            }
+            let label = m.range(at: 2)
+            out.insert(integersIn: m.range.location..<label.location)
+            out.insert(integersIn: NSMaxRange(label)..<NSMaxRange(m.range))
+        }
+        return out
+    }
+
+    /// The links and inline images of `line` (as the styler draws them: never inside code,
+    /// though code may sit inside a label). Groups: 1 `!`, 2 label, 3 URL.
+    static func links(in line: String) -> [NSTextCheckingResult] {
+        let masked = MarkdownEscapes.masked(line)
+        let matches = MDPattern.link.matches(in: masked, range: NSRange(location: 0, length: (masked as NSString).length))
+        guard !matches.isEmpty else { return [] }
+        let code = spans(in: line).filter { $0.formats.contains(.code) }.map(\.range)
+        return matches.filter { m in
+            let label = m.range(at: 2)
+            return !code.contains { NSIntersectionRange($0, m.range).length > 0 && !($0.location >= label.location && NSMaxRange($0) <= NSMaxRange(label)) }
+        }
     }
 
     private static func trimWhitespace(_ r: NSRange, in ns: NSString) -> NSRange? {

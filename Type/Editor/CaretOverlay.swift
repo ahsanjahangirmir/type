@@ -70,7 +70,8 @@ final class CaretOverlay: NSView {
         CATransaction.setDisableActions(true)
         bar.frame = rect
         CATransaction.commit()
-        if animated, !from.isEmpty, !bar.isHidden {
+        // With Reduce Motion the caret jumps (it still blinks softly).
+        if animated, !Motion.reduced, !from.isEmpty, !bar.isHidden {
             let move = CABasicAnimation(keyPath: "position")
             move.fromValue = NSValue(point: NSPoint(x: from.midX, y: from.midY))
             move.toValue = NSValue(point: NSPoint(x: rect.midX, y: rect.midY))

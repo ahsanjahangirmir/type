@@ -47,7 +47,7 @@ final class ImageBlockView: NSView {
         ringLayer.cornerRadius = Self.radius + 3
         ringLayer.cornerCurve = .continuous
         ringLayer.borderWidth = 3
-        ringLayer.isHidden = true
+        ringLayer.opacity = 0
         layer?.addSublayer(ringLayer)
 
         configurePlaceholder()
@@ -73,13 +73,15 @@ final class ImageBlockView: NSView {
         sourceRange = range
         let fileName = ((spec.path.removingPercentEncoding ?? spec.path) as NSString).lastPathComponent
         if let image {
-            if imageLayer.contents as? NSImage !== image {
-                imageLayer.contents = image
+            if shownImage !== image {
+                shownImage = image
                 aspect = image.size.width > 0 ? image.size.height / image.size.width : 1
+                show(image, from: textView?.resolveImageURL(spec.path))
             }
         } else {
             // Views are reused for different images: never keep showing a previous one.
-            imageLayer.contents = nil
+            shownImage = nil
+            setContents(nil)
             placeholderLabel.stringValue = fileName
         }
         placeholder.isHidden = image != nil
@@ -87,6 +89,37 @@ final class ImageBlockView: NSView {
         toolTip = spec.alt.isEmpty ? nil : spec.alt
         let label = spec.alt.isEmpty ? fileName : spec.alt
         setAccessibilityLabel(image == nil ? "Missing image: \(label)" : label)
+    }
+
+    /// The image this view shows (or is decoding to show).
+    private var shownImage: NSImage?
+
+    /// Shows the decoded bitmap for `url` when it's ready, else a soft tint that the
+    /// image fades into once decoded in the background (never decoding while scrolling).
+    private func show(_ image: NSImage, from url: URL?) {
+        guard let url else { return setContents(image) }
+        if let decoded = ImageCache.shared.decodedImage(at: url) { return setContents(decoded) }
+        setContents(nil)
+        ImageCache.shared.decode(at: url) { [weak self] decoded in
+            guard let self, self.shownImage === image else { return }
+            if !Motion.reduced {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0
+                fade.toValue = 1
+                fade.duration = 0.2
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.imageLayer.add(fade, forKey: "appear")
+            }
+            self.setContents(decoded ?? image)
+        }
+    }
+
+    private func setContents(_ contents: Any?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.contents = contents
+        CATransaction.commit()
+        updateChrome()
     }
 
     override func layout() {
@@ -115,11 +148,58 @@ final class ImageBlockView: NSView {
             imageLayer.backgroundColor = imageLayer.contents == nil ? NSColor.secondaryLabelColor.withAlphaComponent(0.08).cgColor : nil
             ringLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
         }
-        ringLayer.isHidden = !isSelected
+        fade(ringLayer, visible: isSelected)
         let showHandles = (hovering || isSelected) && drag == .none || drag != .none
-        edgeHandle.isHidden = !showHandles
-        cornerHandle.isHidden = !showHandles
-        sizeBadge.isHidden = drag == .none
+        fade(edgeHandle, visible: showHandles)
+        fade(cornerHandle, visible: showHandles)
+        fade(sizeBadge, visible: drag != .none)
+    }
+
+    // MARK: Chrome motion
+
+    /// Fades the selection ring in or out (a quick fade, also with Reduce Motion).
+    private func fade(_ layer: CALayer, visible: Bool) {
+        let target: Float = visible ? 1 : 0
+        guard layer.opacity != target else { return }
+        let from = layer.presentation()?.opacity ?? layer.opacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = target
+        CATransaction.commit()
+        guard window != nil else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = target
+        fade.duration = visible ? 0.16 : 0.12
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(fade, forKey: "fade")
+    }
+
+    /// Fades hover chrome in or out, hiding it once gone so it never takes a click.
+    private func fade(_ view: NSView, visible: Bool) {
+        if visible {
+            guard view.isHidden || view.alphaValue < 1 else { return }
+            if view.isHidden {
+                view.alphaValue = 0
+                view.isHidden = false
+            }
+            guard window != nil else { view.alphaValue = 1; return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                view.animator().alphaValue = 1
+            }
+        } else {
+            guard !view.isHidden else { return }
+            guard window != nil else { view.isHidden = true; return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.12
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                view.animator().alphaValue = 0
+            }, completionHandler: { [weak view] in
+                if let view, view.alphaValue == 0 { view.isHidden = true }
+            })
+        }
     }
 
     // MARK: Hover & cursor

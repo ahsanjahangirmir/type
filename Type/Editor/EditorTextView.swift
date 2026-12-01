@@ -105,6 +105,7 @@ struct EditorTextView: NSViewRepresentable {
             coordinator.styler.update(config: config)
             tv.config = config
             coordinator.restyle(tv, range: nil)
+            tv.bodyAttributes = coordinator.styler.baseAttributes
             tv.typingAttributes = coordinator.styler.baseAttributes
             tv.centerCaretIfNeeded(animated: false)
         }
@@ -123,6 +124,8 @@ struct EditorTextView: NSViewRepresentable {
         private(set) var hasImages = false
         private var blocks = BlockRanges()
         private var pendingEdit: NSRange?
+        /// How much the text grew (or shrank) over the pending edit.
+        private var pendingDelta = 0
 
         init(_ parent: EditorTextView) {
             self.parent = parent
@@ -189,6 +192,7 @@ struct EditorTextView: NSViewRepresentable {
             let selection = tv.selectedRange()
             tv.resetTypingEffects()
             tv.string = text
+            tv.bodyAttributes = styler.baseAttributes
             restyle(tv, range: nil)
             tv.typingAttributes = styler.baseAttributes
             let len = (text as NSString).length
@@ -196,17 +200,29 @@ struct EditorTextView: NSViewRepresentable {
             Task { @MainActor in self.parent.controller.scheduleAnalysis(text) }
         }
 
-        func restyle(_ tv: TypeTextView, range: NSRange?) {
+        func restyle(_ tv: TypeTextView, range: NSRange?, delta: Int? = nil) {
             guard let storage = tv.textStorage else { return }
             let newBlocks = MarkdownStyler.scanBlocks(storage.string as NSString)
             var target = range
             if let r = range, newBlocks.code.count != blocks.code.count || newBlocks.comments.count != blocks.comments.count
                 || newBlocks.intersects(r) || blocks.intersects(r) {
-                target = nil
+                // Typing inside a code block or comment leaves every block where it was (the one being
+                // typed in just grows): only the edited lines change. Restyling the whole page instead
+                // re-lays it out on every keystroke, which makes it jump.
+                let unchanged = delta.map { newBlocks.sameBlocks(as: blocks, afterEditing: r, delta: $0) } ?? false
+                if !unchanged { target = nil }
             }
             blocks = newBlocks
+            if target == nil {
+                // The whole page is restyled: nothing edited is left pending.
+                pendingEdit = nil
+                pendingDelta = 0
+            }
             styler.columnWidth = tv.columnWidth
             styler.style(storage, range: target, blocks: newBlocks)
+            // What Find searches follows the restyled (hidden or drawn) text.
+            tv.drawnFinderClient?.invalidate()
+            tv.refreshTypingAttributes()
             if tv.hasMarkedText() {
                 // Keep the input method's underline on text still being composed.
                 let marked = tv.markedRange()
@@ -214,7 +230,9 @@ struct EditorTextView: NSViewRepresentable {
             }
             tv.scheduleCaretUpdate(animated: false)
             hasImages = (storage.string as NSString).range(of: "![").location != NSNotFound
-            tv.refreshFocusDimming(force: true)
+            // Focus dimming follows the restyled text; without focus mode there is nothing to redo
+            // (clearing it would repaint the whole page on every keystroke).
+            tv.refreshFocusDimming(force: tv.config?.focusMode == true)
             tv.scheduleImageLayout()
             tv.needsDisplay = true
             tv.window?.invalidateCursorRects(for: tv)
@@ -225,6 +243,7 @@ struct EditorTextView: NSViewRepresentable {
         func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions, range editedRange: NSRange, changeInLength delta: Int) {
             guard editedMask.contains(.editedCharacters) else { return }
             pendingEdit = pendingEdit.map { NSUnionRange($0, editedRange) } ?? editedRange
+            pendingDelta += delta
         }
 
         // MARK: NSTextViewDelegate
@@ -236,11 +255,13 @@ struct EditorTextView: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let tv = notification.object as? TypeTextView else { return }
             let edit = pendingEdit
+            let delta = pendingDelta
             pendingEdit = nil
+            pendingDelta = 0
             if let edit {
                 let len = (tv.string as NSString).length
                 let clamped = NSRange(location: min(edit.location, len), length: min(edit.length, len - min(edit.location, len)))
-                restyle(tv, range: clamped)
+                restyle(tv, range: clamped, delta: delta)
             }
             isEditing = true
             parent.text = tv.string
@@ -299,6 +320,15 @@ struct EditorTextView: NSViewRepresentable {
                 let tableItem = NSMenuItem(title: "Table", action: nil, keyEquivalent: "")
                 tableItem.submenu = table
                 menu.insertItem(tableItem, at: 1)
+            }
+            if let tv = textView as? TypeTextView, tv.codeBlock(containing: charIndex) != nil {
+                let code = NSMenu(title: "Code Block")
+                code.addItem(ClosureMenuItem(title: "Copy Code") { [weak tv] in tv?.copyCodeBlock(at: charIndex) })
+                code.addItem(.separator())
+                code.addItem(ClosureMenuItem(title: "Delete Code Block") { [weak tv] in tv?.deleteCodeBlock(at: charIndex) })
+                let codeItem = NSMenuItem(title: "Code Block", action: nil, keyEquivalent: "")
+                codeItem.submenu = code
+                menu.insertItem(codeItem, at: 1)
             }
             return menu
         }
