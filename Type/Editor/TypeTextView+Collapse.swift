@@ -113,57 +113,6 @@ extension TypeTextView {
         return after
     }
 
-    // MARK: Spelling marks
-
-    /// A misspelled word on a collapsed line takes no room, but its mark would still be drawn, as a
-    /// stray dot. AppKit sets every mark through here, so collapsed text is never marked.
-    override func setSpellingState(_ value: Int, range charRange: NSRange) {
-        guard value != 0, let s = textStorage, NSMaxRange(charRange) <= s.length else {
-            return super.setSpellingState(value, range: charRange)
-        }
-        for part in shownParts(of: charRange) { super.setSpellingState(value, range: part) }
-    }
-
-    /// Takes the spelling marks off the collapsed text in `range`; with `recheckShown`, checks the
-    /// spelling of the text in it that shows again (it lost its marks while it was collapsed).
-    func refreshSpellingMarks(in range: NSRange, recheckShown: Bool) {
-        guard let lm = layoutManager, let s = textStorage else { return }
-        let r = NSIntersectionRange(range, NSRange(location: 0, length: s.length))
-        guard r.length > 0 else { return }
-        let shown = shownParts(of: r)
-        var cursor = r.location
-        for part in shown + [NSRange(location: NSMaxRange(r), length: 0)] {
-            if part.location > cursor {
-                lm.removeTemporaryAttribute(.spellingState, forCharacterRange: NSRange(location: cursor, length: part.location - cursor))
-            }
-            cursor = NSMaxRange(part)
-        }
-        guard recheckShown, isContinuousSpellCheckingEnabled else { return }
-        // Spelling only: this marks words and never changes the text.
-        for part in shown { checkText(in: part, types: NSTextCheckingResult.CheckingType.spelling.rawValue, options: [:]) }
-    }
-
-    /// The parts of `range` on lines that show (lines collapse whole).
-    func shownParts(of range: NSRange) -> [NSRange] {
-        let ns = string as NSString
-        let end = min(NSMaxRange(range), ns.length)
-        var parts: [NSRange] = []
-        var i = range.location
-        while i < end {
-            let line = ns.lineRange(for: NSRange(location: i, length: 0))
-            let piece = NSIntersectionRange(line, NSRange(location: i, length: end - i))
-            if !isCollapsed(line.location), piece.length > 0 {
-                if let last = parts.last, NSMaxRange(last) == piece.location {
-                    parts[parts.count - 1].length += piece.length
-                } else {
-                    parts.append(piece)
-                }
-            }
-            i = max(NSMaxRange(line), i + 1)
-        }
-        return parts
-    }
-
     /// Keeps the view-state spans in step with edits: spans after an edit move with it, and a
     /// span the edit touches is dropped (its text shows again; the page may collapse it anew).
     private func startTrackingCollapsedSpans() {

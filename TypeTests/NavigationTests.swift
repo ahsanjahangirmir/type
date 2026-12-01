@@ -232,6 +232,30 @@ final class NavigationTests: XCTestCase {
         XCTAssertEqual(e.visible, "A My *odd* title here.\n", "a page's title is literal, not Markdown")
     }
 
+    func testPageLinksGetNoSpellingMarksOrCorrections() {
+        let md = "See [[Qzxv Plnt]] and qzxv \"here\".\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.spin()
+        let ns = e.text as NSString
+        let inLink = ns.range(of: "Qzxv"), outside = ns.range(of: "qzxv")
+        let lm = e.tv.layoutManager!
+        func marked(_ r: NSRange) -> Bool { lm.temporaryAttribute(.spellingState, atCharacterIndex: r.location, effectiveRange: nil) != nil }
+
+        // No squiggle under a link; the words around it are marked as before.
+        e.tv.setSpellingState(NSAttributedString.SpellingState.spelling.rawValue, range: NSRange(location: 0, length: ns.length))
+        XCTAssertFalse(marked(inLink))
+        XCTAssertTrue(marked(outside))
+
+        // Autocorrect never reaches into a link (it would point the link at another page); quotes still curl.
+        let quote = ns.range(of: "\"here\"")
+        let results = [NSTextCheckingResult.correctionCheckingResult(range: inLink, replacementString: "Quiz"),
+                       NSTextCheckingResult.correctionCheckingResult(range: outside, replacementString: "quiz"),
+                       NSTextCheckingResult.quoteCheckingResult(range: quote, replacementString: "“here”")]
+        XCTAssertEqual(e.tv.resultsOutsidePageLinks(results).map(\.range), [outside, quote])
+        XCTAssertEqual(e.text, md)
+    }
+
     func testTypingTwoBracketsOpensALink() {
         let e = LiveEditor("See \n")
         defer { e.close() }
