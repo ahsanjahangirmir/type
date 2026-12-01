@@ -302,7 +302,12 @@ final class MarkdownStyler {
     func style(_ storage: NSTextStorage, range requested: NSRange? = nil, blocks: BlockRanges) {
         let ns = storage.string as NSString
         let full = NSRange(location: 0, length: ns.length)
-        var range = requested.map { ns.paragraphRange(for: NSIntersectionRange($0, full)) } ?? full
+        // Clamped by hand: NSIntersectionRange makes an empty range at the very end (a deletion there)
+        // {0, 0}, which restyled the first line instead of the last and so laid the whole page out again.
+        var range = requested.map { r -> NSRange in
+            let location = min(max(0, r.location), full.length)
+            return ns.paragraphRange(for: NSRange(location: location, length: min(max(0, r.length), full.length - location)))
+        } ?? full
         if range.location == NSNotFound { range = full }
         // A list item's spacing depends on the line after it, so restyle the line above too.
         if range.location > 0 { range = NSUnionRange(range, ns.paragraphRange(for: NSRange(location: range.location - 1, length: 0))) }
