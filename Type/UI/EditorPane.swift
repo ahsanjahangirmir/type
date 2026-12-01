@@ -35,6 +35,8 @@ struct EditorPane: View {
     @State private var showGoalToast = false
     @State private var toastHide: Task<Void, Never>?
     @State private var editorSize: CGSize = .zero
+    @State private var showFontNotice = false
+    @State private var fontNoticeHide: Task<Void, Never>?
 
     private var chromeShown: Bool { controller.chromeVisible || !settings.autoHideChrome }
 
@@ -46,6 +48,10 @@ struct EditorPane: View {
             .overlay(alignment: .topLeading) { slashOverlay }
             .overlay(alignment: .bottom) {
                 VStack(spacing: 10) {
+                    if let notice = settings.fontNotice, showFontNotice {
+                        FontNotice(name: notice.name, token: settings.fontToken(.body))
+                            .transition(Motion.transition(.move(edge: .bottom).combined(with: .opacity)))
+                    }
                     if showGoalToast { GoalToast(goal: goal).transition(Motion.transition(.move(edge: .bottom).combined(with: .opacity))) }
                     if settings.showStats {
                         StatusPill(controller: controller, goal: $goal)
@@ -79,6 +85,16 @@ struct EditorPane: View {
                 showGoalToast = false
             }
             .onChange(of: controller.stats.words) { _, words in checkGoal(words) }
+            .onChange(of: settings.fontNotice?.id) { _, id in
+                guard id != nil else { return }
+                withAnimation(Motion.animation(.snappy)) { showFontNotice = true }
+                fontNoticeHide?.cancel()
+                fontNoticeHide = Task {
+                    try? await Task.sleep(for: .seconds(1.4))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(Motion.animation(.smooth)) { showFontNotice = false }
+                }
+            }
             .onChange(of: goal) { _, newGoal in
                 GoalStore.set(newGoal, for: fileURL)
                 celebration.reset(goal: newGoal, words: newGoal > 0 ? DocumentAnalysis.analyze(text).0.words : 0)
@@ -119,8 +135,19 @@ struct EditorToolbar: ToolbarContent {
     @ObservedObject var controller: EditorController
     @Binding var showOutline: Bool
     @EnvironmentObject private var settings: AppSettings
+    @State private var showFonts = false
 
     var body: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Button { showFonts.toggle() } label: { Label("Fonts", systemImage: "f.cursive") }
+                .help("Fonts and Text Size")
+                .popover(isPresented: $showFonts, arrowEdge: .bottom) {
+                    FontPicker().environmentObject(settings)
+                }
+        }
+
+        ToolbarSpacer(.fixed, placement: .principal)
+
         ToolbarItemGroup(placement: .principal) {
             Menu {
                 Button("Heading 1") { controller.heading(1) }
@@ -203,5 +230,21 @@ struct EditorToolbar: ToolbarContent {
             Toggle(isOn: $showOutline) { Label("Outline", systemImage: "sidebar.right") }
                 .help("Show Outline (⌥⌘O)")
         }
+    }
+}
+
+/// The font's name, set in that font, shown briefly after switching fonts from the keyboard.
+private struct FontNotice: View {
+    let name: String
+    let token: String
+    @EnvironmentObject private var settings: AppSettings
+
+    var body: some View {
+        Text(name)
+            .font(FontResolver.font(token, size: 15).map { Font($0) } ?? .body)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .glassEffect(settings.theme.palette.chromeGlass, in: .capsule)
+            .accessibilityLabel("Font: \(name)")
     }
 }

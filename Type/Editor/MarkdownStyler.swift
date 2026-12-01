@@ -145,7 +145,9 @@ final class MarkdownStyler {
     init(config: EditorConfig) { self.config = config }
 
     func update(config: EditorConfig) {
-        if config.fontChoice != self.config.fontChoice || config.customFontFamily != self.config.customFontFamily || config.fontSize != self.config.fontSize {
+        if config.fontChoice != self.config.fontChoice || config.customFontFamily != self.config.customFontFamily || config.fontSize != self.config.fontSize
+            || config.headingFamily != self.config.headingFamily || config.codeFamily != self.config.codeFamily || config.bodyWeight != self.config.bodyWeight
+            || config.fontCatalogueVersion != self.config.fontCatalogueVersion {
             fontCache.removeAll()
         }
         self.config = config
@@ -153,15 +155,26 @@ final class MarkdownStyler {
 
     // MARK: Fonts
 
-    func font(scale: CGFloat = 1, bold: Bool = false, italic: Bool = false, mono: Bool = false) -> NSFont {
+    func font(scale: CGFloat = 1, bold: Bool = false, italic: Bool = false, mono: Bool = false, heading: Bool = false) -> NSFont {
         let size = (config.fontSize * scale).rounded()
-        let key = "\(size)-\(bold)-\(italic)-\(mono)"
+        let key = "\(size)-\(bold)-\(italic)-\(mono)-\(heading)"
         if let f = fontCache[key] { return f }
+        // A chosen heading or code family: bold and italic come from the family's own faces.
+        if mono, !config.codeFamily.isEmpty, let code = FontResolver.font(config.codeFamily, size: size * 0.9) {
+            let f = FontResolver.convert(code, bold: bold, italic: italic)
+            fontCache[key] = f
+            return f
+        }
+        if heading, !config.headingFamily.isEmpty, let head = FontResolver.font(config.headingFamily, size: size) {
+            let f = FontResolver.convert(head, bold: bold, italic: italic)
+            fontCache[key] = f
+            return f
+        }
         var base: NSFont
         if mono {
             base = .monospacedSystemFont(ofSize: size * 0.9, weight: bold ? .semibold : .regular)
         } else {
-            base = Self.baseFont(choice: config.fontChoice, family: config.customFontFamily, size: size)
+            base = Self.baseFont(choice: config.fontChoice, family: config.customFontFamily, weight: config.bodyWeight, size: size)
         }
         var traits = base.fontDescriptor.symbolicTraits
         if bold { traits.insert(.bold) }
@@ -174,20 +187,13 @@ final class MarkdownStyler {
         return base
     }
 
-    static func baseFont(choice: FontChoice, family: String, size: CGFloat) -> NSFont {
-        let system = NSFont.systemFont(ofSize: size)
-        switch choice {
-        case .serif:
-            return system.fontDescriptor.withDesign(.serif).flatMap { NSFont(descriptor: $0, size: size) } ?? system
-        case .rounded:
-            return system.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? system
-        case .sans:
-            return system
-        case .mono:
-            return .monospacedSystemFont(ofSize: size, weight: .regular)
-        case .custom:
-            return NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: size) ?? system
+    /// The body font. A family that can't be found (a catalogue font whose folder moved, say)
+    /// falls back to the system font; the choice is kept for when it is back.
+    static func baseFont(choice: FontChoice, family: String, weight: BodyWeight = .regular, size: CGFloat) -> NSFont {
+        if choice == .custom {
+            return FontResolver.font(family, weight: weight, size: size) ?? .systemFont(ofSize: size, weight: weight.system)
         }
+        return FontResolver.systemFont(choice, weight: weight, size: size)
     }
 
     // MARK: Colors
@@ -355,7 +361,7 @@ final class MarkdownStyler {
             let scales: [CGFloat] = [1.85, 1.5, 1.28, 1.14, 1.05, 1.0]
             let scale = scales[level - 1]
             s.addAttributes([
-                .font: font(scale: scale, bold: true),
+                .font: font(scale: scale, bold: true, heading: true),
                 .paragraphStyle: paragraphStyle(spacingBefore: config.fontSize * (level <= 2 ? 0.9 : 0.5), scale: scale),
                 .typeHeading: level,
             ], range: line)

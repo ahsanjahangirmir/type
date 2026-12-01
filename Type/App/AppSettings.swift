@@ -193,6 +193,13 @@ struct EditorConfig: Equatable {
     var commentTint: CommentTint
     var smoothTyping: Bool
     var theme: PaperTheme = .paper
+    /// Heading font token ("" = the body font).
+    var headingFamily = ""
+    /// Code font token ("" = SF Mono).
+    var codeFamily = ""
+    var bodyWeight: BodyWeight = .regular
+    /// Changes when the font catalogue is reread, so fonts that were missing are looked up again.
+    var fontCatalogueVersion = 0
 }
 
 // MARK: - Settings store
@@ -213,6 +220,19 @@ final class AppSettings: ObservableObject {
     // Typography
     @Published var fontChoice: FontChoice = .serif { didSet { save(fontChoice.rawValue, "fontChoice") } }
     @Published var customFontFamily = "Charter" { didSet { save(customFontFamily, "customFontFamily") } }
+    /// Heading font token: "" uses the body font (see `FontResolver`).
+    @Published var headingFontFamily = "" { didSet { save(headingFontFamily, "headingFontFamily") } }
+    /// Code font token: "" uses SF Mono.
+    @Published var codeFontFamily = "" { didSet { save(codeFontFamily, "codeFontFamily") } }
+    @Published var bodyWeight: BodyWeight = .regular { didSet { save(bodyWeight.rawValue, "bodyWeight") } }
+    /// Starred fonts (tokens), cycled with Next/Previous Favourite Font.
+    @Published var favoriteFonts: [String] = [] { didSet { save(favoriteFonts, "favoriteFonts") } }
+    /// The folder of font families Type offers alongside installed fonts. Only ever read.
+    @Published var fontCataloguePath = AppSettings.defaultCataloguePath { didSet { save(fontCataloguePath, "fontCataloguePath") } }
+    /// Bumped after the font catalogue is reread (not saved).
+    @Published var fontCatalogueVersion = 0
+    /// Bumped when a font is switched from the keyboard, so the editor can show its name briefly.
+    @Published var fontNotice: (name: String, id: Int)? = nil
     @Published var fontSize: Double = 18 { didSet { save(fontSize, "fontSize") } }
     @Published var zoom: Double = 1.0 { didSet { save(zoom, "zoom") } }
     @Published var lineHeight: Double = 1.5 { didSet { save(lineHeight, "lineHeight") } }
@@ -248,6 +268,11 @@ final class AppSettings: ObservableObject {
     /// Hand-arranged notebook order (folder names). Kept in preferences, never in the library folder.
     @Published var notebookOrder: [String] = [] { didSet { save(notebookOrder, "notebookOrder") } }
 
+    static var defaultCataloguePath: String {
+        isTestHost ? FileManager.default.temporaryDirectory.appendingPathComponent("TypeTestHostCatalogue").path
+            : ("~/Code/font-factory/Catalogue" as NSString).expandingTildeInPath
+    }
+
     static var defaultLibraryPath: String {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Type").path
     }
@@ -274,6 +299,11 @@ final class AppSettings: ObservableObject {
         load("autoHideChrome", &autoHideChrome)
         load("fontChoice", &fontChoice)
         if let fam = store.string(forKey: "customFontFamily") { customFontFamily = fam }
+        if let fam = store.string(forKey: "headingFontFamily") { headingFontFamily = fam }
+        if let fam = store.string(forKey: "codeFontFamily") { codeFontFamily = fam }
+        load("bodyWeight", &bodyWeight)
+        if let favs = store.stringArray(forKey: "favoriteFonts") { favoriteFonts = favs }
+        if !Self.isTestHost, let path = store.string(forKey: "fontCataloguePath"), !path.isEmpty { fontCataloguePath = (path as NSString).expandingTildeInPath }
         load("fontSize", &fontSize)
         load("zoom", &zoom)
         load("lineHeight", &lineHeight)
@@ -352,7 +382,11 @@ final class AppSettings: ObservableObject {
             typingSounds: typingSounds,
             commentTint: commentTint,
             smoothTyping: smoothTyping,
-            theme: theme
+            theme: theme,
+            headingFamily: headingFontFamily,
+            codeFamily: codeFontFamily,
+            bodyWeight: bodyWeight,
+            fontCatalogueVersion: fontCatalogueVersion
         )
     }
 

@@ -1702,7 +1702,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     private func caretBeside(_ line: NSRange, above: Bool) -> NSRect? {
         guard let lm = layoutManager, let config, line.length > 0 else { return nil }
         let frag = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: above ? line.location : NSMaxRange(line) - 1), effectiveRange: nil)
-        let font = MarkdownStyler.baseFont(choice: config.fontChoice, family: config.customFontFamily, size: config.fontSize)
+        let font = MarkdownStyler.baseFont(choice: config.fontChoice, family: config.customFontFamily, weight: config.bodyWeight, size: config.fontSize)
         let ascent = font.ascender, descent = -font.descender
         let lineHeight = lm.defaultLineHeight(for: font) * max(1, config.lineHeight)
         let top = (above ? frag.minY - lineHeight : frag.maxY) + (lineHeight - ascent - descent) / 2
