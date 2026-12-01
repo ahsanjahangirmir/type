@@ -32,6 +32,7 @@ struct LibrarySidebar: View {
     @State private var order: [URL] = []
     @State private var springLoad: Task<Void, Never>?
     @FocusState private var listFocused: Bool
+    @Environment(\.undoManager) private var undoManager
 
     static let spring = Animation.spring(response: 0.32, dampingFraction: 0.88)
 
@@ -126,9 +127,20 @@ struct LibrarySidebar: View {
                 return .handled
             }
             .onKeyPress(keys: [.delete, .deleteForward], phases: .down) { press in
-                guard press.modifiers.contains(.command), state.renaming == nil, let page = state.page else { return .ignored }
-                state.pendingTrash = page
+                guard press.modifiers.contains(.command), state.renaming == nil, !Self.typingInText, let page = state.page else { return .ignored }
+                trashNow(page, in: urls)
                 return .handled
+            }
+            .background {
+                // ⌘⌫ as a shortcut too, so it reaches the list before anything else can take it; it
+                // exists only while the list has the keyboard, so in a page ⌘⌫ is left alone.
+                if listFocused, state.renaming == nil, !state.creatingNotebook, let page = state.page {
+                    Button("Move to Trash") { trashFromShortcut(page, in: urls) }
+                        .keyboardShortcut(.delete, modifiers: .command)
+                        .opacity(0)
+                        .frame(width: 0, height: 0)
+                        .accessibilityHidden(true)
+                }
             }
         }
     }
@@ -252,6 +264,27 @@ struct LibrarySidebar: View {
             .animation(Motion.animation(.spring(response: 0.3, dampingFraction: 0.86)), value: state.page)
             .animation(Motion.animation(.snappy(duration: 0.25)), value: pages.map(\.url))
         }
+    }
+
+    /// Whether the keyboard is in a text field (a rename, a new notebook's name) or a page, where
+    /// ⌘⌫ deletes to the start of the line.
+    private static var typingInText: Bool { NSApp.keyWindow?.firstResponder is NSText }
+
+    /// The ⌘⌫ shortcut: the page, unless the keyboard is in text after all, where ⌘⌫ keeps its
+    /// usual meaning.
+    private func trashFromShortcut(_ page: URL, in urls: [URL]) {
+        if let text = NSApp.keyWindow?.firstResponder as? NSTextView {
+            text.deleteToBeginningOfLine(nil)
+            return
+        }
+        trashNow(page, in: urls)
+    }
+
+    /// Trashes `page` at once (Edit ▸ Undo puts it back) and selects the page after it, or before.
+    private func trashNow(_ page: URL, in urls: [URL]) {
+        let next = urls.firstIndex(of: page).flatMap { i in i + 1 < urls.count ? urls[i + 1] : (i > 0 ? urls[i - 1] : nil) }
+        state.trashPage(page, selecting: next, undoManager: undoManager)
+        listFocused = true
     }
 
     private func movePageSelection(by step: Int, in urls: [URL]) -> KeyPress.Result {

@@ -43,10 +43,12 @@ final class LibraryWindowState: ObservableObject {
         }
     }
 
-    private var library: LibraryStore { .shared }
+    private let library: LibraryStore
     private var searchHighlight: AnyCancellable?
 
-    init() {
+    /// `library` is the shared one except in tests, which give each window a store of its own.
+    init(library: LibraryStore = .shared) {
+        self.library = library
         navigation.state = self
         // The open page highlights what the search is looking for, a moment after typing stops.
         searchHighlight = search.$query
@@ -183,6 +185,34 @@ final class LibraryWindowState: ObservableObject {
         do {
             try library.deleteNotebook(url)
             if notebook == url { notebook = nil; page = nil }
+        } catch { present(error) }
+    }
+
+    /// ⌘⌫ in the page list: the page goes to the Trash at once and `next` is selected; Undo puts
+    /// the page back (and selects it again if it was open).
+    func trashPage(_ url: URL, selecting next: URL?, undoManager: UndoManager?) {
+        let wasOpen = page == url
+        do {
+            let trashed = try library.deletePage(url)
+            if wasOpen { page = next }
+            guard let trashed, let undoManager else { return }
+            undoManager.registerUndo(withTarget: self) { [weak undoManager] state in
+                guard let undoManager else { return }
+                state.restoreTrashedPage(trashed, to: url, reopen: wasOpen, undoManager: undoManager)
+            }
+            undoManager.setActionName("Move to Trash")
+        } catch { present(error) }
+    }
+
+    private func restoreTrashedPage(_ trashed: URL, to original: URL, reopen: Bool, undoManager: UndoManager) {
+        do {
+            let back = try library.restorePage(from: trashed, to: original)
+            let shown = page
+            if reopen { page = back }
+            undoManager.registerUndo(withTarget: self) { [weak undoManager] state in
+                state.trashPage(back, selecting: reopen ? shown : nil, undoManager: undoManager)
+            }
+            undoManager.setActionName("Move to Trash")
         } catch { present(error) }
     }
 

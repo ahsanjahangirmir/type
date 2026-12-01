@@ -3,6 +3,14 @@ import AppKit
 
 /// SwiftUI wrapper around `TypeTextView`.
 struct EditorTextView: NSViewRepresentable {
+    /// Whether the click being handled landed outside `view` and left the keyboard with another view.
+    static func clickElsewhereHasKeyboard(than view: NSView, in window: NSWindow) -> Bool {
+        guard let event = NSApp.currentEvent, event.window === window,
+              event.type == .leftMouseDown || event.type == .leftMouseUp,
+              let responder = window.firstResponder, responder !== window else { return false }
+        return !view.bounds.contains(view.convert(event.locationInWindow, from: nil))
+    }
+
     @Binding var text: String
     var config: EditorConfig
     var controller: EditorController
@@ -105,7 +113,11 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         DispatchQueue.main.async {
-            tv.window?.makeFirstResponder(tv)
+            // Take the keyboard, unless a click outside the page just gave it to something else
+            // (choosing a page in the sidebar's list keeps the keyboard there, for ⌘⌫ and the arrows).
+            if let window = tv.window, !Self.clickElsewhereHasKeyboard(than: scroll, in: window) {
+                window.makeFirstResponder(tv)
+            }
             tv.updateLayoutInsets()
         }
         return scroll

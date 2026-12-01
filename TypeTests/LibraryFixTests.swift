@@ -36,7 +36,7 @@ final class LibraryFixTests: XCTestCase {
     /// A store whose "Trash" just deletes, so tests never touch the real one.
     private func makeStore(_ root: URL, watch: Bool = false) -> LibraryStore {
         let store = LibraryStore(rootURL: root, watch: watch)
-        store.trash = { try FileManager.default.removeItem(at: $0) }
+        store.trash = { try FileManager.default.removeItem(at: $0); return nil }
         return store
     }
 
