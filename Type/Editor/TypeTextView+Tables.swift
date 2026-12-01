@@ -399,13 +399,13 @@ extension TypeTextView {
         let outline = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
         NSGraphicsContext.saveGraphicsState()
         outline.addClip()
-        NSColor.labelColor.withAlphaComponent(0.05).setFill()
+        palette.tableHeader.setFill()
         NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: (lines.first ?? rect.maxY) - rect.minY).fill()
-        NSColor.separatorColor.setFill()
+        palette.rule.setFill()
         for y in lines { NSRect(x: rect.minX, y: y - 0.5, width: rect.width, height: 1).fill() }
         for x in columns.dropFirst().dropLast() { NSRect(x: x - 0.5, y: rect.minY, width: 1, height: rect.height).fill() }
         NSGraphicsContext.restoreGraphicsState()
-        NSColor.separatorColor.setStroke()
+        palette.rule.setStroke()
         outline.lineWidth = 1
         outline.stroke()
     }

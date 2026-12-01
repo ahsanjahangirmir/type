@@ -35,7 +35,7 @@ struct StatusPill: View {
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassEffect(settings.theme.palette.chromeGlass.interactive(), in: .capsule)
         .popover(isPresented: $showDetails, arrowEdge: .top) {
             StatsDetails(controller: controller, goal: $goal)
                 .environmentObject(settings)

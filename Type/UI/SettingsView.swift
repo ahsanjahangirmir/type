@@ -27,16 +27,7 @@ struct GeneralSettings: View {
                 ForEach(AppearanceChoice.allCases) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
-            Picker("Background", selection: $settings.theme) {
-                ForEach(PaperTheme.allCases) { theme in
-                    Label {
-                        Text(theme.label)
-                    } icon: {
-                        Image(systemName: "circle.fill").foregroundStyle(theme.color)
-                    }
-                    .tag(theme)
-                }
-            }
+            ThemePicker(selection: $settings.theme)
             Toggle("Hide toolbar while typing", isOn: $settings.autoHideChrome)
             Text("The toolbar fades away as you type and returns when you move the mouse.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -135,7 +126,7 @@ private struct TypographySettings: View {
             Section("Cursor") {
                 Picker("Caret color", selection: $settings.caretColor) {
                     ForEach(CaretColor.allCases) { c in
-                        Label { Text(c.label) } icon: { Image(systemName: "circle.fill").foregroundStyle(Color(nsColor: c.nsColor)) }
+                        Label { Text(c.label) } icon: { Image(systemName: "circle.fill").foregroundStyle(Color(nsColor: c.nsColor(theme: settings.theme))) }
                             .tag(c)
                     }
                 }
@@ -148,7 +139,7 @@ private struct TypographySettings: View {
             Section("Selection") {
                 Picker("Selection color", selection: $settings.selectionColor) {
                     ForEach(SelectionColor.allCases.filter { $0 != .custom }) { c in
-                        Label { Text(c.label) } icon: { Image(systemName: "circle.fill").foregroundStyle(Color(nsColor: c.swatch)) }
+                        Label { Text(c.label) } icon: { Image(systemName: "circle.fill").foregroundStyle(Color(nsColor: c.swatch(theme: settings.theme))) }
                             .tag(c)
                     }
                     Divider()
@@ -157,7 +148,7 @@ private struct TypographySettings: View {
                 if settings.selectionColor == .custom {
                     ColorPicker("Custom color", selection: customSelection, supportsOpacity: true)
                 }
-                SelectionPreview(color: settings.selectionColor.nsColor(custom: settings.selectionCustomHex))
+                SelectionPreview(color: settings.selectionColor.nsColor(custom: settings.selectionCustomHex, theme: settings.theme))
             }
         }
         .formStyle(.grouped)
@@ -267,5 +258,92 @@ private struct SelectionPreview: View {
             }
             .font(.system(.body, design: .serif))
         }
+    }
+}
+
+// MARK: - Theme picker
+
+/// Every theme as a small page, its Light half beside its Dark half, so you can see a theme before you pick it.
+struct ThemePicker: View {
+    @Binding var selection: PaperTheme
+
+    private let columns = [GridItem(.adaptive(minimum: 96, maximum: 120), spacing: 12)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Theme")
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+                ForEach(PaperTheme.allCases) { theme in
+                    ThemeTile(theme: theme, selected: theme == selection) {
+                        withAnimation(.easeOut(duration: 0.18)) { selection = theme }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct ThemeTile: View {
+    let theme: PaperTheme
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                HStack(spacing: 0) {
+                    ThemeSample(theme: theme, dark: false)
+                    ThemeSample(theme: theme, dark: true)
+                }
+                .frame(height: 58)
+                .clipShape(.rect(cornerRadius: 9, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(.separator, lineWidth: 0.5)
+                }
+                .padding(3)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: 2)
+                        .opacity(selected ? 1 : 0)
+                }
+                .scaleEffect(hovering && !selected && !Motion.reduced ? 1.03 : 1)
+                Text(theme.label)
+                    .font(.callout.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? .primary : .secondary)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hovering = h } }
+        .accessibilityLabel(theme.label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// One half of a theme tile: the page with a line of ink, a link and a checked box.
+private struct ThemeSample: View {
+    let theme: PaperTheme
+    let dark: Bool
+
+    private func color(_ c: NSColor) -> Color { Color(nsColor: c.resolved(dark: dark)) }
+
+    var body: some View {
+        let p = theme.palette
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Aa")
+                .font(.system(size: 15, weight: .semibold, design: .serif))
+                .foregroundStyle(color(p.ink))
+            Capsule().fill(color(p.muted).opacity(0.55)).frame(width: 26, height: 3)
+            HStack(spacing: 3) {
+                RoundedRectangle(cornerRadius: 2).fill(color(p.accent)).frame(width: 7, height: 7)
+                Capsule().fill(color(p.accent)).frame(width: 16, height: 3)
+            }
+        }
+        .padding(.leading, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(color(p.page))
     }
 }
