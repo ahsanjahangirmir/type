@@ -332,7 +332,7 @@ struct EditorTextView: NSViewRepresentable {
                 c.updateCurrentHeading()
                 c.selectionChanged()
             }
-            if NSApp.currentEvent?.type == .keyDown { tv.centerCaretIfNeeded() }
+            if tv.isKeyboardEvent { tv.centerCaretIfNeeded() }
         }
 
         func textView(_ textView: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {

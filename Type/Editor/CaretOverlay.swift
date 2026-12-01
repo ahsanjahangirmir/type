@@ -11,6 +11,8 @@ final class CaretOverlay: NSView {
     /// Caret glide duration; short enough to never lag behind fast typing.
     static let glideDuration: CFTimeInterval = 0.09
     static let ghostDuration: CFTimeInterval = 0.16
+    /// The farthest the caret glides (on screen); beyond it, it jumps.
+    static let maxGlide: CGFloat = 600
 
     var color: NSColor = .controlAccentColor {
         didSet { updateColor() }
@@ -60,18 +62,32 @@ final class CaretOverlay: NSView {
         }
     }
 
-    /// Moves the caret to `rect`, gliding there when `animated`.
-    func move(to rect: NSRect, animated: Bool) {
+    /// Where the caret is drawn right now (mid-glide, between its old and new place).
+    var drawnFrame: NSRect { bar.presentation()?.frame ?? bar.frame }
+
+    /// Tests: every move once set, in this view's coordinates: where the caret was drawn, where the
+    /// glide starts (nil for a jump) and where it ends.
+    var moves: [(drawn: NSRect, from: NSRect?, to: NSRect)]?
+
+    /// Moves the caret to `rect`. When `animated` it glides there from where it is drawn, first moved by
+    /// `scrolled`: how far the page scrolled under the caret since it was drawn (the keystroke that moved
+    /// it also scrolled), so the glide starts where the caret was seen, not a scroll away from it.
+    /// From farther than `maxGlide` it jumps.
+    func move(to rect: NSRect, animated: Bool, scrolled: NSSize = .zero) {
         let rect = backingAlignedRect(rect, options: .alignAllEdgesNearest)
         guard rect != target else { return }
-        let from = bar.presentation()?.frame ?? bar.frame
+        let drawn = drawnFrame
+        let from = drawn.offsetBy(dx: scrolled.width, dy: scrolled.height)
         target = rect
+        // With Reduce Motion the caret jumps (it still blinks softly).
+        let glides = animated && !Motion.reduced && !from.isEmpty && !bar.isHidden
+            && hypot(rect.midX - from.midX, rect.midY - from.midY) < Self.maxGlide
+        moves?.append((drawn, glides ? from : nil, rect))
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         bar.frame = rect
         CATransaction.commit()
-        // With Reduce Motion the caret jumps (it still blinks softly).
-        if animated, !Motion.reduced, !from.isEmpty, !bar.isHidden {
+        if glides {
             let move = CABasicAnimation(keyPath: "position")
             move.fromValue = NSValue(point: NSPoint(x: from.midX, y: from.midY))
             move.toValue = NSValue(point: NSPoint(x: rect.midX, y: rect.midY))
