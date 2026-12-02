@@ -1,71 +1,96 @@
-# Type product page QA
+# Type product page: QA
 
-Validated November 12, 2026 on branch `feat/type-product-site`. All browser QA used Astro production builds served at localhost:4400. There were four comprehensive screenshot passes, three independent screenshot critics, plus final targeted desktop/mobile sequence and interaction captures. The independent scores progressed from 7.69 to 7.90 to 8.17. Scores are estimates, not awards.
+Version 2 (the theme journey), checked December 2, 2026 on `feat/type-product-site`. The local checks ran against the production build served at `127.0.0.1:4400`; the live checks ran against https://type-product-page.vercel.app.
 
-## Final results
+## Results
 
-- `npm run check`: 0 errors, 0 warnings, 0 hints.
-- `npm run build`: passes.
-- awwwards `audit.mjs`: **0 FAIL, 0 WARN**; page weight approximately 532 KB, JavaScript approximately 50 KB gzipped.
-- Comprehensive pass-four home: throttled mobile LCP **1648 ms**, CLS **0.007**, scroll FPS **60**. Desktop FPS **60**. Measurements are headless with a software GPU; not physical-device measurements.
-- 404: mobile LCP 680 ms, CLS 0; real HTTP 404 verified.
-- Home and 404: no browser runtime errors, failed requests, horizontal overflow, small targets, axe violations, missing focus styles, invisible focus stops, or unchanged hover targets.
-- Keyboard: skip link first, controls and disclosures in reading order, no trap.
-- Reduced motion: zero hidden text, still rendering, no smooth scrolling or pinned scene.
-- Functional verification: **26/26 checks pass**, including focus on/off, all theme changes, loaded image outcomes, all disclosures, actual GitHub destinations, widths 390/768/1024/1440/1920, reduced motion, no-JavaScript access and HTTP 404.
-- The app screenshot and deliberately dimmed native focus text were manually inspected. Automated contrast review flags for image-backed/moving regions are not actual reported axe violations.
+| Check | Result |
+| --- | --- |
+| `npm run check` | 0 errors, 0 warnings, 0 hints |
+| `npm run build` | Passes |
+| `scripts/verify.mjs`, local | 41 of 41 pass |
+| `scripts/verify.mjs`, live | 41 of 41 pass |
+| Live headers | `X-Robots-Tag: noindex, nofollow` on every page; media cached for a day with a week of stale-while-revalidate; `/_astro/` cached for a year as immutable |
 
-## Independent final critique
+### Lighthouse 12, live site, two runs each
 
-Design 8.1; Usability 8.4; Creativity 8.0; Content 8.1. Weighted overall **8.17/10**.
-Developer: Semantics/SEO 8.0; Animations 8.0; Accessibility 8.2; Performance 8.6; Responsive 8.2; Metadata 8.0.
+| | Performance | Accessibility | Best practices | SEO | LCP | CLS | TBT |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Mobile | 99, 100 | 100, 100 | 100, 100 | 69 | 1.9 s, 1.0 s | 0.006 | 0–60 ms |
+| Desktop | 100, 100 | 100, 97 | 100, 100 | 69 | 0.4 s, 0.3 s | 0.025 | 0 ms |
 
-Reading: “Type’s interface recedes into a bare writing surface, making free writing feel like space everyone should have.”
+- SEO is low on purpose: indexing is off until launch, and that is the only failing SEO audit.
+- The one desktop accessibility run at 97 sampled the hero's small label halfway through its fade-in. At rest the label passes contrast, and the other three runs score 100.
+- The same day, before the last two fixes below, the live scores were mobile 92 (LCP 3.3 s, CLS 0.037) and desktop 98 (CLS 0.055).
 
-No blocking defects in final evidence. Remaining polish opportunities: use a different genuine manuscript for the overview, and recapture focus mode without the faint automation pointer. Matched content is intentional for theme comparison.
+### Scroll smoothness
 
-## Fixes during review
+Measured by scrolling the whole page with frame times taken from `requestAnimationFrame`. The screen is a 1512×982 viewport at 2× on an M4 Pro.
 
-- Raised and reserved a dark field for the initial hero headline so no letter sits white-on-white over the paper.
-- Made the hero fit the viewport; the pinned scene no longer makes its bottom action unreachable by keyboard.
-- Added an opaque ground behind hero actions and compatibility text.
-- Removed the redundant organization annotation that collided with the mobile sidebar.
-- Removed the decorative finale asterisk as the final accessory cut.
-- Changed the focus demonstration to contain the image, preserving every paragraph's initial characters.
-- Cropped source screenshots before the app statistics pill collided with the sample manuscript heading.
-- Added footer hover feedback and generated Open Graph media.
+| Engine | Frames | Average | 95th percentile | Frames over 20 ms |
+| --- | --- | --- | --- | --- |
+| Chrome, headed, 120 Hz, before | | 8.4 ms | 9.2 ms | 4 |
+| Chrome, headed, 120 Hz, after | 10,313 | 8.3 ms | 9.9 ms | **0** (max 18 ms) |
+| WebKit, headed, 60 Hz, before | | | | 158 (max 275 ms) |
+| WebKit, headed, 60 Hz, after | 4,112 | 16.7 ms | 19 ms | **40** (max 106 ms, one frame at load) |
 
-## Evidence and reproducibility
+In WebKit, the remaining long frames fall at theme changes in the journey (about one frame per change, under 35 ms) and in the first sections. From Structure to the footer there is one frame over 20 ms.
 
-Local evidence (gitignored): `.shots-pass1/` through `.shots-pass4/`, `.shots-final/`. Current final corrected composition is authoritative in `.shots-final/hero-{desktop,mobile}-{0..4}.png`, `full-{desktop,mobile}.png`, and `organization-{desktop,mobile}.png`. Current activated focus/theme screenshots and functional report are in `.shots-pass2/` and are regenerated by `scripts/verify.mjs`.
+### Clipped text
 
-Pass-four's initial hero/keyboard stills precede the final opaque bottom control band. The final critic inspected newer `.shots-final` frames and found that correction effective. Final functional verification was rerun after it. The 404 is intentionally still; a single product page does not need a transition framework solely for its error page.
+A script walks every text run on the page and reports any run cut off by an ancestor. It ran at 1512×982 at 2× and at 390×844 at 3×. What it still reports is expected:
 
-Commands:
+- outline paragraphs while they fold
+- finale letters before they rise
+- the sound toggle's label, which is visually hidden on phones on purpose
+
+Every heading it once flagged ("try", "page", "forward.", "Yours.") was checked in close crops at both sizes, and none is clipped.
+
+## What changed in this pass, and why
+
+Feedback on the first deploy: the assets looked low quality, scrolling lagged, some text was clipped, and the outline image was squashed.
+
+| Problem | Cause | Fix |
+| --- | --- | --- |
+| Soft, low-quality media | The stage rendered at no more than 1.5× (and adapted down to 0.75×), the media were heavily compressed 1600-pixel WebPs, and a grain overlay sat over everything | Full device resolution up to 2×, never adapting below 1×. Media re-encoded at 2400 px (1200 px for phones and `srcset`) from 2880-pixel captures. The grain overlay is removed. Textures sample with exact gradients, so the window stays sharp while it tilts |
+| Laggy scroll, worst in Safari | Permanent `will-change` layers on every split word, `drop-shadow` filters on large images, every themed property re-running style on every frame during the journey, a full-screen blend overlay, and wake post-processing running everywhere | No permanent layers, `box-shadow` instead of filters, theme colors that switch at once during the journey (only the background fades), no overlay, a single render pass when the icon is off stage, textures decoded before upload with at most six on the GPU, and direct scrubs |
+| Clipped letters ("y" in "try", "g" in "page") | The masks behind the rising headings clipped at the line box, and Fraunces' descenders reach below it | Masks get padding for ascenders and descenders, offset by a matching negative margin |
+| Squashed outline image | A width with no `height: auto` against the image's height attribute | `height: auto` on every image and video |
+| Layout shift on load | The preloader's aperture grew as an element | The aperture is a clip path; CLS went from about 0.05 to 0.005 |
+| Slow simulated LCP on phones | The film poster downloaded at once and competed with the hero | The poster loads when the film section comes near |
+
+The visual review also fixed:
+
+- the meet callouts, which were see-through and lingered over the moving window
+- a blotchy theme wipe, now a clean diagonal seam
+- a low-contrast film button
+- text under the nav while scrolling
+- an outline page with empty space on phones
+- the font switch's shape when it wraps
+- hero side text that lost contrast over passing keycaps
+
+## Media
+
+| Media | Format |
+| --- | --- |
+| Theme textures and feature captures | 2400×1500 WebP at quality 90, plus 1200-pixel versions at 88 |
+| Film | 1080p60 WebM (VP9 and Opus) and MP4 (H.264 and AAC), each about 11.8 MB, loudness −14 LUFS |
+| Film for phones | 720p30 MP4 (4.75 MB) |
+| Teaser | 6.8 s silent 720p60 loop |
+| Icon model | Blender GLB, 346 KB, 12,464 triangles |
+
+Every capture comes from a scratch build with its own bundle identifier, preferences domain and throwaway library. None contains user writing.
+
+## Reproduce
 
 ```sh
-npm run check
-npm run build
+npm run check && npm run build
 npm run preview -- --host 127.0.0.1 --port 4400
-node scripts/verify.mjs http://127.0.0.1:4400
-node scripts/capture-sequence.mjs
-node /Users/ajm/.codex/skills/awwwards/scripts/shoot.mjs http://127.0.0.1:4400/ --crawl --nav --out .shots --tabs 20 --hovers 14
-node /Users/ajm/.codex/skills/awwwards/scripts/audit.mjs http://127.0.0.1:4400/
+PW_CHANNEL=chrome node scripts/verify.mjs http://127.0.0.1:4400
+CHROME_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  npx -y lighthouse@12 https://type-product-page.vercel.app --form-factor=mobile --output=json --output-path=./lh-mobile.json
 ```
 
-## Data and deployment safeguards
+## Deployment
 
-All 53 preexisting repository files were hashed before website work and remained byte-identical after implementation. The user's uncommitted native app improvements were preserved and excluded from the website commit. Actual product media contains only original sample writing. See `public/media/PROVENANCE.md` for capture isolation and the corrected initial app-resolution issue.
-
-Vercel dry run: only website sources/assets/configuration. Native app source, all `.env*`, `.vercel`, node_modules, build output, scripts, and all `.shots*` directories are excluded. Dedicated project `type-product-page`; Git deployments disabled. CLI deployment explicitly targets Preview; no production deployment, GitHub push, merge, or domain promotion.
-
-## Deployment status
-
-Vercel CLI 65.14.0 refused the explicit Preview deployment with `first_deployment_production`: a new project's first deployment is assigned to Production, and the CLI requires user approval before retrying with `--prod`. No deployment was created. The project is linked and ready, but changing the agreed Preview-only delivery to an initial Production deployment is pending approval. No unrelated existing Vercel project was repurposed.
-
-
-## Approved Production deployment
-
-The user explicitly approved the initial Production deployment on November 12, 2026. Source: `feat/type-product-site`, commit `3746fb5c57fd440c49b4ef86f985901464a086df`. Public domain: https://type-product-page.vercel.app. Vercel reports Production / Ready. A final build supplies `SITE_URL=https://type-product-page.vercel.app` so canonical, Open Graph and sitemap use the stable address. Existing noindex and robots restrictions remain in place. The historical Preview-only limitation above was resolved by this explicit approval. No main-branch changes, GitHub push, merge, or app-source deployment occurred.
-
-Live verification on https://type-product-page.vercel.app: **26/26 functional checks pass**, with zero browser runtime errors. Canonical and Open Graph URLs match the stable public domain; sharing image, all three theme images, robots and sitemap return HTTP 200. HTTP 404 handling was verified against the live host. The verification script now waits for each real theme image to load before asserting, eliminating the localhost-only timing assumption. This verification-only change and deployment documentation do not change the deployed product assets.
+Production deploys come from `website/` with the Vercel CLI to the `type-product-page` project, with `SITE_URL` set to the stable address. The previous deployment stays available for `vercel rollback`. `.vercelignore` keeps the QA scripts, notes, evidence folders, `node_modules` and the local Vercel link out of the upload. Its `scripts` rule is anchored to the site root, so `src/scripts` is uploaded.
