@@ -29,7 +29,6 @@ const preloader = () => {
   const digitsEl = document.querySelector<HTMLElement>('[data-pl-digits]');
   const fill = document.querySelector<HTMLElement>('[data-pl-fill]');
   const bar = document.querySelector<HTMLElement>('[data-pl-bar]');
-  const hole = document.querySelector<HTMLElement>('[data-pl-hole]');
   const caption = document.querySelector<HTMLElement>('[data-pl-caption]');
   if (el) el.style.animation = 'none';
   // Rolling odometer columns for the digits.
@@ -71,11 +70,21 @@ const preloader = () => {
 
   const reveal = (onOpen: () => void) => {
     const tl = gsap.timeline();
-    if (!el || !bar || !hole) { root.classList.add('loaded'); onOpen(); return tl; }
+    if (!el || !bar) { root.classList.add('loaded'); onOpen(); return tl; }
     const r = bar.getBoundingClientRect();
     const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-    gsap.set(hole, { left: cx, top: cy });
     const diag = Math.hypot(innerWidth, innerHeight) * 1.25;
+    // The cover is cut by a caret-shaped hole that grows and turns until the page shows through. It is a clip
+    // path, not a growing element, so it moves no layout (and counts no layout shift).
+    const hole = { w: 0, h: 0, rot: 0, r: 2 };
+    const cut = () => {
+      const W = innerWidth, H = innerHeight, hw = hole.w / 2, hh = hole.h / 2;
+      const k = Math.min(hole.r, hw, hh), a = hole.rot * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+      const P = (x: number, y: number) => `${(cx + x * c - y * s).toFixed(1)} ${(cy + x * s + y * c).toFixed(1)}`;
+      const arc = (x: number, y: number) => `A${k.toFixed(1)} ${k.toFixed(1)} 0 0 0 ${P(x, y)}`;
+      // The outer edge runs clockwise and the hole counter-clockwise, so the hole is cut out under either fill rule.
+      el.style.clipPath = hole.w <= 0 ? '' : `path('M0 0H${W}V${H}H0Z M${P(-hw + k, -hh)} ${arc(-hw, -hh + k)} L${P(-hw, hh - k)} ${arc(-hw + k, hh)} L${P(hw - k, hh)} ${arc(hw, hh - k)} L${P(hw, -hh + k)} ${arc(hw - k, -hh)} Z')`;
+    };
     tl.to(cols, { yPercent: '-=100', opacity: 0, duration: 0.6, stagger: 0.07, ease: 'expo.inOut' }, 0)
       .to('.pl-pct', { opacity: 0, duration: 0.3 }, 0)
       .to(caption, { opacity: 0, y: -8, duration: 0.4, ease: 'ui' }, 0)
@@ -84,9 +93,9 @@ const preloader = () => {
       .to(fill, { backgroundColor: '#0A7AFF', duration: 0.4 }, 0.2)
       .to(bar, { opacity: 0, duration: 0.01, repeat: 3, yoyo: true, repeatDelay: 0.22 }, 0.95)
       // The caret opens into the page.
-      .set(hole, { width: 3, height: 64 }, 1.75)
+      .set(hole, { w: 3, h: 64, onComplete: cut }, 1.75)
       .set(bar, { opacity: 0 }, 1.75)
-      .to(hole, { width: diag, height: diag, rotate: 0.6 * 57.3, borderRadius: 24, duration: 1.15, ease: 'expo.inOut' }, 1.75)
+      .to(hole, { w: diag, h: diag, rot: 0.6 * 57.3, r: 24, duration: 1.15, ease: 'expo.inOut', onUpdate: cut }, 1.75)
       .add(onOpen, 2.05)
       .add(() => root.classList.add('loaded'), 2.95);
     return tl;

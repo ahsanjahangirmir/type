@@ -478,6 +478,8 @@ export const initFilm = () => {
   ScrollTrigger.create({
     trigger: frame, start: 'top 140%', end: 'bottom -40%',
     onToggle: st => {
+      // The poster waits too: a poster attribute is fetched at once, and it would compete with the hero.
+      if (st.isActive && !video.poster) video.poster = video.dataset.poster!;
       if (st.isActive && !loaded && !reduced) { loaded = true; source.src = source.dataset.src!; video.load(); }
       if (frame.classList.contains('is-playing')) { if (!st.isActive) video.pause(); return; }
       if (st.isActive && !reduced) void video.play().catch(() => {}); else video.pause();

@@ -4,7 +4,7 @@ node_modules
 .shots-pass2
 .astro
 .vscode
-scripts
+/scripts
 QA.md
 README.md
 .env*

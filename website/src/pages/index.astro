@@ -16,7 +16,6 @@ const exportsList = ['PDF', 'HTML', 'Word', 'RTF', 'Markdown', 'Plain text'];
 ---
 <Base>
   <div class="preloader" aria-hidden="true" data-preloader>
-    <div class="pl-hole" data-pl-hole></div>
     <div class="pl-inner">
       <div class="pl-count"><span class="pl-digits" data-pl-digits>0</span><span class="pl-pct">%</span></div>
       <div class="pl-bar" data-pl-bar><i data-pl-fill></i></div>
@@ -333,7 +332,7 @@ Some mornings the words arrive all at once. Most mornings they need <span class=
         <h2 class="display" data-split="words">Sixty seconds of Type.</h2>
       </div>
       <div class="film-frame" data-film>
-        <video class="film-video" data-film-video playsinline muted loop preload="none" poster="/media/film/type-film-poster.jpg" aria-label="Type product film">
+        <video class="film-video" data-film-video playsinline muted loop preload="none" data-poster="/media/film/type-film-poster.jpg" aria-label="Type product film">
           <source data-src="/media/film/type-film-teaser.mp4" type="video/mp4" />
         </video>
         <button class="film-play" type="button" data-film-play><span class="film-play-icon" aria-hidden="true"></span><span>Play the film, with sound</span></button>
