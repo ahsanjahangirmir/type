@@ -10,6 +10,7 @@
 [![Language: Swift](https://img.shields.io/badge/language-Swift-F05138?logo=swift&logoColor=white)](#project-layout)
 [![UI: SwiftUI and AppKit](https://img.shields.io/badge/UI-SwiftUI_%2B_AppKit-0A84FF)](#how-it-works)
 [![Files: plain Markdown](https://img.shields.io/badge/files-plain_Markdown-555555?logo=markdown&logoColor=white)](#your-files)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2EA043)](LICENSE)
 
 [Website](https://type-product-page.vercel.app) · [Build from source](#build-from-source) · [Screenshots](#screenshots) · [Keyboard shortcuts](#keyboard-shortcuts)
 
@@ -328,7 +329,7 @@ Type has no accounts, analytics, telemetry or update checks, and there's no netw
 
 ## License
 
-A license hasn't been chosen for Type yet. Until one is added, the code is public to read but isn't licensed for reuse or redistribution.
+Type is released under the [MIT License](LICENSE). You're free to use, change and share it, including in your own projects, as long as the copyright notice and license text come along.
 
 Type bundles [Mermaid](https://github.com/mermaid-js/mermaid), which is MIT licensed; its license is in [`Type/Resources/Mermaid/mermaid-LICENSE.txt`](Type/Resources/Mermaid/mermaid-LICENSE.txt).
 
