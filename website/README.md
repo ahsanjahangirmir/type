@@ -97,4 +97,4 @@ Search indexing is off on every deployment through the `X-Robots-Tag` header in 
 
 ## Media
 
-All captures come from a scratch build of Type with its own bundle identifier and preferences domain, pointed at a throwaway library that holds only sample writing. The real library and the real app's preferences were never opened. The writing in every capture is original sample prose: no user writing, testimonials or usage numbers. The site does not add a license to the app repository.
+All captures come from a scratch build of Type with its own bundle identifier and preferences domain, pointed at a throwaway library that holds only sample writing. The real library and the real app's preferences were never opened. The writing in every capture is original sample prose: no user writing, testimonials or usage numbers. Type itself is MIT licensed (see `LICENSE` in the repository root); the site's "free and open source" wording relies on that.
