@@ -42,6 +42,9 @@ final class Outlining {
     var hoverAnchor: Int?
     var hoverTracking: NSTrackingArea?
     var hoverOwner: FoldHoverOwner?
+    /// The halo around the bullet under the pointer, and the item it belongs to.
+    let bulletHalo = BulletHaloView()
+    var bulletHoverAnchor: Int?
 
     /// The snapshot animation running over the text, if any.
     var motion: OutlineMotionView?

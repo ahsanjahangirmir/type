@@ -67,6 +67,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     private var fades: [(range: NSRange, start: CFTimeInterval)] = []
     private var fadeLink: CADisplayLink?
     static let fadeDuration: CFTimeInterval = 0.13
+    /// Checklist strikethroughs drawing in or out (see `StrikeReveal`).
+    var strikeReveals: [StrikeReveal] = []
+    var strikeLink: CADisplayLink?
     /// Formats to turn on (true) or off (false) for the next typed character;
     /// set by ⌘B, ⌘I… when nothing is selected, like a word processor.
     var pendingFormats: [InlineFormat: Bool] = [:]
@@ -221,6 +224,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             heldHeightRequest = newSize.height
             newSize.height = max(newSize.height, frame.height)
         }
+        // A new width rewraps the text, moving the bullet a halo is around.
+        if newSize.width != frame.width { dropBulletHover() }
         super.setFrameSize(newSize)
         caretOverlay.frame = bounds
         updateLayoutInsets()
@@ -236,10 +241,29 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         installCaretOverlay()
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.scheduleCaretUpdate(animated: false) }
+                MainActor.assumeIsolated {
+                    self?.scheduleCaretUpdate(animated: false)
+                    // Pointer moves stop reaching the text while the window isn't key.
+                    if name == NSWindow.didResignKeyNotification { self?.setBulletHover(nil) }
+                }
+            })
+        }
+        for name in [NSNotification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+            // Undo and Redo put the caret where the text changed, which in a table can be after a row's
+            // last border: bring it into a cell so what's typed next lands in the table.
+            windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, let undo = note.object as? UndoManager, undo === self.undoManager else { return }
+                    self.snapCaretIntoTableCell()
+                }
             })
         }
         if let clip = enclosingScrollView?.contentView {
+            // Scrolling carries a bullet's halo away from the pointer.
+            clip.postsBoundsChangedNotifications = true
+            windowObservers.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.dropBulletHover() }
+            })
             // Typewriter padding depends on the visible height, which the text view's own size doesn't reflect.
             lastClipHeight = clip.bounds.height
             windowObservers.append(NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
@@ -296,23 +320,84 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area)
         trackingArea = area
     }
 
     override func mouseMoved(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        // Over a board its own views set the pointer (never the text I-beam).
-        if !isOverBoard(point) { super.mouseMoved(with: event) }
         // The chrome decides on screen coordinates, so forward every move.
         events?.textViewMouseMoved(self)
-        if isOverBoard(point) { pageLinks?.hoverPageLink(nil); return }
-        pageLinkMouseMoved(event)
-        if (event.modifierFlags.contains(.command) && link(at: point) != nil)
-            || taskBox(at: point) != nil || bulletAnchor(at: point) != nil {
-            NSCursor.pointingHand.set()
+        let point = convert(event.locationInWindow, from: nil)
+        // Under something drawn over the text (the format bar, a popover, the heading rail, a
+        // board or a block's own view), that sets the pointer: the text's I-beam would fight it.
+        guard ownsPointer(atWindowPoint: event.locationInWindow) else {
+            pageLinks?.hoverPageLink(nil)
+            setBulletHover(nil)
+            return
         }
+        pageLinkMouseMoved(event)
+        setBulletHover(bulletAnchor(at: point))
+        // The hand over what a click acts on; setting the I-beam first, then the hand, made it flicker.
+        if wantsPointingHand(at: point, modifiers: event.modifierFlags) {
+            NSCursor.pointingHand.set()
+        } else {
+            super.mouseMoved(with: event)
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        guard ownsPointer(atWindowPoint: event.locationInWindow) else { return }
+        if wantsPointingHand(at: convert(event.locationInWindow, from: nil), modifiers: event.modifierFlags) {
+            NSCursor.pointingHand.set()
+        } else {
+            super.cursorUpdate(with: event)
+        }
+    }
+
+    /// Pressing or letting go of ⌘ over a link changes the pointer at once, not on the next move.
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        guard let window, window.isKeyWindow else { return }
+        let inWindow = window.mouseLocationOutsideOfEventStream
+        let point = convert(inWindow, from: nil)
+        guard visibleRect.contains(point), ownsPointer(atWindowPoint: inWindow) else { return }
+        (wantsPointingHand(at: point, modifiers: event.modifierFlags) ? NSCursor.pointingHand : .iBeam).set()
+    }
+
+    /// The text's own tracking area's entering and leaving stay here: passed up the responder
+    /// chain they'd reach the SwiftUI view hosting the editor, which tracks its own hover.
+    override func mouseEntered(with event: NSEvent) {
+        guard event.trackingArea !== trackingArea else { return }
+        super.mouseEntered(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard event.trackingArea === trackingArea else { return super.mouseExited(with: event) }
+        setBulletHover(nil)
+        pageLinks?.hoverPageLink(nil)
+    }
+
+    /// Whether the text sets the pointer at `point` (window coordinates): false where a view drawn
+    /// over it is under the pointer instead (SwiftUI chrome above the editor, the fold chevron, an
+    /// image, diagram or board, the window's toolbar), since each of those shows its own.
+    func ownsPointer(atWindowPoint point: NSPoint) -> Bool {
+        guard let window, let content = window.contentView else { return true }
+        let local = convert(point, from: nil)
+        if isOverBoard(local) { return false }
+        // From the window's frame view, so the toolbar and title bar (above the content, which the
+        // page scrolls under) count as covering it.
+        let root = content.superview ?? content
+        guard let hit = root.hitTest(root.superview?.convert(point, from: nil) ?? point) else { return false }
+        return hit === self
+    }
+
+    /// The hand over what a click acts on rather than places the caret: a checkbox, a bullet, a
+    /// folded line's capsule, and a link or page link with ⌘ held.
+    func wantsPointingHand(at point: NSPoint, modifiers: NSEvent.ModifierFlags) -> Bool {
+        if taskBox(at: point) != nil || bulletAnchor(at: point) != nil || isOverFoldCapsule(point) { return true }
+        guard modifiers.contains(.command) else { return false }
+        return link(at: point) != nil || pageLink(atPoint: point) != nil
     }
 
     override func resetCursorRects() {
@@ -372,6 +457,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         defer { userEditDepth -= 1 }
         let typed = (string as? String) ?? (string as? NSAttributedString)?.string ?? ""
         if interceptsFormatMenuInput(typed, replacementRange: replacementRange) { return }
+        if config != nil, replacementRange.location == NSNotFound, !hasMarkedText() { snapCaretIntoTableCell() }
         if config != nil, !typed.isEmpty, hasMarkedText() {
             // A dead key or input method commits here: its punctuation is literal like any typed character.
             let marked = markedRange()
@@ -934,7 +1020,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         // A click on a bullet zooms into its item, the way a section is zoomed into; a drag from it
         // selects as usual.
         if let anchor = bulletZoomAnchor(for: event) {
-            guard mouseStaysPut(after: event) else { return super.mouseDown(with: event) }
+            if outlining.bulletHoverAnchor != anchor { setBulletHover(anchor) }
+            pressBullet(true)
+            guard mouseStaysPut(after: event) else {
+                setBulletHover(nil)
+                return super.mouseDown(with: event)
+            }
+            pressBullet(false)
             window?.makeFirstResponder(self)
             if !zoom(into: anchor) { setSelectedRange(NSRange(location: characterIndexForInsertion(at: point), length: 0)) }
             return
@@ -957,8 +1049,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         guard boxMid > 0, boxMid + 1 < ns.length else { return }
         let current = ns.substring(with: NSRange(location: boxMid, length: 1))
         let caret = selectedRange()
-        replace(NSRange(location: boxMid, length: 1), with: current.lowercased() == "x" ? " " : "x", caret: nil)
+        let ticking = current.lowercased() != "x"
+        replace(NSRange(location: boxMid, length: 1), with: ticking ? "x" : " ", caret: nil)
         setSelectedRange(caret)
+        revealStrike(forTaskAt: boxMid, striking: ticking)
     }
 
     // MARK: Hidden syntax (glyph generation)
@@ -1361,7 +1455,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if sel.length == 0, backspaceOnBlankLineBelowHiddenLines(at: sel.location) { return }
         if sel.length == 0, backspaceAfterAtomicLine(at: sel.location) { return }
         if sel.length == 0, backspaceAtTableStart(sel.location) { return }
-        if sel.length == 0, isAtTableCellEdge(sel.location, backward: true) { return }
+        if sel.length == 0, backspaceAtTableCellStart(sel.location) { return }
         if sel.length == 0, backspaceAfterTable(at: sel.location) { return }
         if sel.length == 0, stepOverTablePipe(backward: true, at: sel.location) { return }
         if sel.length == 0, sel.location >= 2, isEscapeBackslash(sel.location - 2) {
@@ -1466,7 +1560,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     /// The checkbox square drawn over a task's hidden "[ ]", centered on the
     /// line's text (midway between baseline and cap height).
-    private func checkboxRect(forCharacterAt index: Int) -> NSRect {
+    func checkboxRect(forCharacterAt index: Int) -> NSRect {
         guard let lm = layoutManager, let config else { return .zero }
         let g = lm.glyphIndexForCharacter(at: index)
         let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
@@ -1537,8 +1631,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
         // Tables
         var drawnTables = Set<Int>()
-        for (_, value) in attributeRuns(.typeTable, in: visible) {
-            guard let table = (value as? NSValue)?.rangeValue, !isCollapsed(table.location), drawnTables.insert(table.location).inserted else { continue }
+        for (run, _) in attributeRuns(.typeTable, in: visible) {
+            guard let table = tableBlock(at: run.location), !isCollapsed(table.location), drawnTables.insert(table.location).inserted else { continue }
             drawTableGrid(table)
         }
 
@@ -2019,6 +2113,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             if changeDepth == 0 { releaseHeight() }
         }
         super.didChangeText()
+        dropBulletHover()
+        finishStrikeReveals()
         let baseline = strayBaseline
         strayBaseline = nil
         let blockBefore = blockBaseline

@@ -101,6 +101,7 @@ private struct FormatBarButtonStyle: ButtonStyle {
         let configuration: ButtonStyleConfiguration
         let tint: Color
         @State private var hovering = false
+        @Environment(\.isEnabled) private var isEnabled
 
         var body: some View {
             configuration.label
@@ -111,6 +112,7 @@ private struct FormatBarButtonStyle: ButtonStyle {
                 .scaleEffect(configuration.isPressed && !Motion.reduced ? 0.94 : 1)
                 .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
                 .onHover { hovering = $0 }
+                .pointerStyle(isEnabled ? .link : nil)
         }
     }
 }

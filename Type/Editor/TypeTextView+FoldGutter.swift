@@ -138,7 +138,7 @@ extension TypeTextView {
 
     /// A subtle ring around a folded list item's bullet, number or checkbox.
     private func drawFoldedBulletRing(_ anchor: Int) {
-        guard let (r, box) = foldedBulletRingRect(anchor) else { return }
+        guard let (r, box, _) = foldedBulletRingRect(anchor) else { return }
         let radius = box ? r.height * 0.3 : r.height / 2
         let ring = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
         // A soft halo rather than an outline: it says "more here" without boxing the bullet in.
@@ -151,7 +151,8 @@ extension TypeTextView {
 
     /// Where the ring around a list item's marker goes, centred on the ink of the drawn bullet
     /// or number (not on its advance, which a bullet's kerning pads); `box` for a checklist item.
-    func foldedBulletRingRect(_ anchor: Int) -> (rect: NSRect, box: Bool)? {
+    /// `ink` is the drawn marker's own bounds (the box's, for a checklist item).
+    func foldedBulletRingRect(_ anchor: Int) -> (rect: NSRect, box: Bool, ink: NSRect)? {
         guard let lm = layoutManager, let s = textStorage, let config, anchor < s.length else { return nil }
         let ns = s.string as NSString
         let line = ns.lineRange(for: NSRange(location: anchor, length: 0))
@@ -177,7 +178,8 @@ extension TypeTextView {
         if box {
             guard let mid = lineMidY(anchor) else { return nil }
             let size = (config.fontSize * 0.95).rounded() + 7
-            return (NSRect(x: x0 - 3.5, y: mid - size / 2, width: size, height: size), true)
+            let ring = NSRect(x: x0 - 3.5, y: mid - size / 2, width: size, height: size)
+            return (ring, true, ring.insetBy(dx: 3.5, dy: 3.5))
         }
         // The ink of the glyphs as drawn ("•" stands in for "-", "*" or "+").
         var ink = NSRect.null
@@ -192,18 +194,25 @@ extension TypeTextView {
         let center = NSPoint(x: x0 + ink.midX, y: baseline - ink.midY)
         let height = font.capHeight + 5
         let width = max(height, ink.width + 9)
-        return (NSRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height), false)
+        let drawn = NSRect(x: center.x - ink.width / 2, y: center.y - ink.height / 2, width: ink.width, height: ink.height)
+        return (NSRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height), false, drawn)
     }
 
     /// A click on a folded line's capsule unfolds it. True when the click was handled.
     func foldCapsuleClick(at point: NSPoint) -> Bool {
-        for anchor in outlining.hidden.keys where !isCollapsed(anchor) {
-            guard let rect = foldCapsuleRect(anchor), rect.insetBy(dx: -3, dy: -3).contains(point) else { continue }
-            unfold(anchor)
-            return true
-        }
-        return false
+        guard let anchor = foldCapsule(at: point) else { return false }
+        unfold(anchor)
+        return true
     }
+
+    /// The fold whose capsule is under `point`, if any.
+    func foldCapsule(at point: NSPoint) -> Int? {
+        outlining.hidden.keys.first { anchor in
+            !isCollapsed(anchor) && foldCapsuleRect(anchor)?.insetBy(dx: -3, dy: -3).contains(point) == true
+        }
+    }
+
+    func isOverFoldCapsule(_ point: NSPoint) -> Bool { foldCapsule(at: point) != nil }
 
     /// The pointing hand over each capsule on screen.
     func addFoldCursorRects() {

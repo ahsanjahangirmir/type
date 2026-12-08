@@ -221,7 +221,6 @@ struct BoardColumnView: View {
                 }
             }
             .scrollIndicators(.never)
-            .hairlineScroll(ink: style.ink, hitWidth: 8)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { available = $0 }
         }
     }
@@ -288,6 +287,7 @@ struct BoardColumnView: View {
                     .contentShape(.rect)
             }
             .buttonStyle(.plain)
+            .pointerStyle(.link)
             .help("Expand Column")
             Text("\(column.cards.count)")
                 .font(.system(size: max(10, style.fontSize * 0.68), weight: .medium).monospacedDigit())
@@ -304,6 +304,7 @@ struct BoardColumnView: View {
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
         .onTapGesture { controller.toggleCollapsed(column) }
+        .pointerStyle(.link)
         .gesture(columnDrag)
     }
 
@@ -406,6 +407,7 @@ struct BoardCardView: View {
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .pointerStyle(.link)
                 .help(folded ? "Show Details" : "Hide Details")
                 .padding(4)
                 .opacity(hovering || folded ? 1 : 0)
@@ -522,6 +524,7 @@ struct BoardCheckbox: View {
             .contentShape(.rect.inset(by: -4))
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .animation(Motion.animation(.spring(response: 0.28, dampingFraction: 0.7)), value: checked)
         .accessibilityLabel(checked ? "Checked" : "Unchecked")
     }
@@ -560,6 +563,7 @@ struct BoardAddRow: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .opacity(shown ? (emptyColumn && !hovering ? 0.75 : 1) : 0)
         .onHover { h in withAnimation(Motion.animation(.easeOut(duration: 0.15))) { hovering = h } }
         .animation(Motion.animation(.easeOut(duration: 0.15)), value: shown)
@@ -583,6 +587,7 @@ struct BoardAddColumnTile: View {
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .opacity(emphasised || hovering ? 1 : 0.5)
         .onHover { h in withAnimation(Motion.animation(.easeOut(duration: 0.15))) { hovering = h } }
         .help("Add Column")
@@ -615,6 +620,7 @@ struct BoardColumnMenu: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Column")

@@ -63,7 +63,7 @@ final class EditorController: ObservableObject {
     /// The code in the open diagram editor as typed so far (kept with the page when the window leaves it).
     var diagramDraft: String?
 
-    /// The hairline scroll rail beside the page.
+    /// Where the page is scrolled to, and where its headings and search matches fall.
     let rail = EditorScrollRail()
     /// Page links, backlinks and Back/Forward for this editor (see EditorNavigation).
     lazy var navigation = EditorNavigation(controller: self)

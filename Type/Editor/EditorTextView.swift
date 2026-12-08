@@ -19,7 +19,7 @@ struct EditorTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = EditorScrollView()
         scroll.drawsBackground = false
-        // The hairline rail (EditorRailView) stands in for the system scroller.
+        // No scroll bar: the heading rail shows where you are (SearchMatchMarks marks search matches).
         scroll.hasVerticalScroller = false
         scroll.borderType = .noBorder
         scroll.scrollerStyle = .overlay

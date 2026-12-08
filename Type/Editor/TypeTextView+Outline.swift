@@ -162,6 +162,7 @@ extension TypeTextView {
             spans.append(NSRange(location: NSMaxRange(zoom), length: ns.length - NSMaxRange(zoom)))
         }
         setCollapsedSpans(spans)
+        dropBulletHover()
         outlining.onLayoutChange?()
         needsDisplay = true
     }

@@ -31,7 +31,8 @@ extension NSAttributedString.Key {
     static let typeAtomic = NSAttributedString.Key("TypeAtomic")
     /// Every line of a fenced code block.
     static let typeCodeBlock = NSAttributedString.Key("TypeCodeBlock")
-    /// Table rows; value is an `NSValue` holding the whole table's range.
+    /// Every line of a table, with its final newline; the value is the table's `TableMarker`.
+    /// The table is the attribute's run, so it follows edits made around it.
     static let typeTable = NSAttributedString.Key("TypeTable")
     /// The column borders of a table (a `TableLayout`), over the whole table.
     static let typeTableLayout = NSAttributedString.Key("TypeTableLayout")
@@ -39,6 +40,12 @@ extension NSAttributedString.Key {
     /// cell when no whitespace follows it. The caret after it is drawn without it.
     static let typeTableFill = NSAttributedString.Key("TypeTableFill")
 }
+
+/// Marks the lines of one table (the value of `.typeTable`). A new one each time a table is styled,
+/// equal only to itself, so the attribute's run is exactly that table even next to another one.
+/// It holds no position: an absolute range went stale whenever text above the table changed
+/// without restyling it, and the table's grid and editing then worked on the wrong lines.
+final class TableMarker: NSObject {}
 
 /// Where a table's column borders are, measured from the start of each row's line.
 final class TableLayout: NSObject {
@@ -139,6 +146,8 @@ struct BlockRanges: Equatable {
 final class MarkdownStyler {
     private(set) var config: EditorConfig
     private var fontCache: [String: NSFont] = [:]
+    /// The marker for each table being styled (by its start), so all its rows share one.
+    private var tableMarkers: [Int: TableMarker] = [:]
 
     /// Width available to block images (the text column).
     var columnWidth: CGFloat = 700
@@ -305,10 +314,25 @@ final class MarkdownStyler {
         if range.location == NSNotFound { range = full }
         // A list item's spacing depends on the line after it, so restyle the line above too.
         if range.location > 0 { range = NSUnionRange(range, ns.paragraphRange(for: NSRange(location: range.location - 1, length: 0))) }
-        // Column widths depend on every row, so a table is always restyled whole.
-        let probe = NSRange(location: max(0, range.location - 1), length: min(full.length - max(0, range.location - 1), range.length + 2))
-        let tables = blocks.tables.filter { NSIntersectionRange($0, probe).length > 0 || NSLocationInRange(range.location, $0) }
+        // Column widths depend on every row, so a table is always restyled whole. So is a table the
+        // edit broke up or shortened (found by its styling, which still covers what it was): none of
+        // its old rows may keep a table's hidden pipes and grid once they aren't one.
+        func probe(_ r: NSRange) -> NSRange {
+            NSRange(location: max(0, r.location - 1), length: min(full.length - max(0, r.location - 1), r.length + 2))
+        }
+        if range.length < full.length {
+            var former: [NSRange] = []
+            storage.enumerateAttribute(.typeTable, in: probe(range)) { value, run, _ in
+                guard value != nil else { return }
+                var whole = run
+                _ = storage.attribute(.typeTable, at: run.location, longestEffectiveRange: &whole, in: full)
+                former.append(whole)
+            }
+            for t in former { range = NSUnionRange(range, ns.paragraphRange(for: t)) }
+        }
+        let tables = blocks.tables.filter { NSIntersectionRange($0, probe(range)).length > 0 || NSLocationInRange(range.location, $0) }
         for t in tables { range = NSUnionRange(range, ns.paragraphRange(for: t)) }
+        tableMarkers = Dictionary(uniqueKeysWithValues: tables.map { ($0.location, TableMarker()) })
         let boards = BoardScanner.blocks(in: ns, comments: blocks.comments)
         range = expandedOverBoards(range, boards: boards, in: ns)
 
@@ -566,7 +590,9 @@ final class MarkdownStyler {
     private func styleTableRow(_ s: NSTextStorage, ns: NSString, text: String, line: NSRange, enclosing: NSRange, table: NSRange) {
         let isHeader = line.location == table.location
         let isDivider = !isHeader && MDPattern.tableDivider.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
-        s.addAttributes([.font: tableFont(header: isHeader), .typeTable: NSValue(range: table)], range: enclosing)
+        let marker = tableMarkers[table.location] ?? TableMarker()
+        tableMarkers[table.location] = marker
+        s.addAttributes([.font: tableFont(header: isHeader), .typeTable: marker], range: enclosing)
         let p = NSMutableParagraphStyle()
         p.baseWritingDirection = config.direction.nsDirection
         p.lineBreakMode = .byClipping

@@ -77,6 +77,7 @@ private struct CrumbButtonStyle: ButtonStyle {
                     Capsule().fill(tint.opacity(configuration.isPressed ? 0.14 : hovering && isEnabled ? 0.08 : 0))
                 }
                 .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
+                .pointerStyle(isEnabled ? .link : nil)
         }
     }
 }

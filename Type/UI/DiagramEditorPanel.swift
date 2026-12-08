@@ -152,6 +152,7 @@ struct DiagramEditorPanel: View {
                     .contentShape(.capsule)
             }
             .buttonStyle(.plain)
+            .pointerStyle(.link)
             .glassEffect(palette.chromeGlass.interactive(), in: .capsule)
         }
     }

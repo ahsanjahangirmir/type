@@ -217,18 +217,33 @@ final class ImageBlockView: NSView {
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
 
-    override func resetCursorRects() {
-        addCursorRect(edgeHandle.frame.insetBy(dx: -6, dy: -6), cursor: .frameResize(position: .right, directions: .all))
-        addCursorRect(cornerHandle.frame.insetBy(dx: -4, dy: -4), cursor: .frameResize(position: .bottomRight, directions: .all))
+    // The pointer follows the regions a press acts on: resize arrows over the handles, the arrow
+    // over the image (a click selects it, so not the text's I-beam).
+    override func cursorUpdate(with event: NSEvent) { cursor(at: convert(event.locationInWindow, from: nil)).set() }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard drag == .none else { return }
+        cursor(at: convert(event.locationInWindow, from: nil)).set()
+    }
+
+    func cursor(at p: NSPoint) -> NSCursor {
+        switch dragRegion(at: p) {
+        case .corner: .frameResize(position: .bottomRight, directions: .all)
+        case .edge: .frameResize(position: .right, directions: .all)
+        case .none: .arrow
+        }
+    }
+
+    private func dragRegion(at p: NSPoint) -> Drag {
+        if cornerHandle.frame.insetBy(dx: -6, dy: -6).contains(p) { return .corner }
+        if edgeHandle.frame.insetBy(dx: -8, dy: -8).contains(p) { return .edge }
+        return .none
     }
 
     // MARK: Mouse
 
     override func mouseDown(with event: NSEvent) {
-        let p = convert(event.locationInWindow, from: nil)
-        if cornerHandle.frame.insetBy(dx: -6, dy: -6).contains(p) { drag = .corner }
-        else if edgeHandle.frame.insetBy(dx: -8, dy: -8).contains(p) { drag = .edge }
-        else { drag = .none }
+        drag = dragRegion(at: convert(event.locationInWindow, from: nil))
 
         if drag == .none {
             if event.clickCount == 2, let spec, let url = textView?.resolveImageURL(spec.path) {

@@ -35,6 +35,7 @@ struct StatusPill: View {
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .glassEffect(settings.theme.palette.chromeGlass.interactive(), in: .capsule)
         .popover(isPresented: $showDetails, arrowEdge: .top) {
             StatsDetails(controller: controller, goal: $goal)
@@ -174,12 +175,13 @@ struct SlashMenu: View {
                                 .contentShape(.rect)
                             }
                             .buttonStyle(.plain)
+                            .pointerStyle(.link)
                             .id(item.id)
                         }
                     }
                     .padding(6)
                 }
-                .hairlineScroll(ink: .secondary, hitWidth: 9)
+                .scrollIndicators(.never)
                 .onChange(of: state.selection) { _, sel in
                     if sel < items.count { withAnimation { proxy.scrollTo(items[sel].id, anchor: .center) } }
                 }
@@ -273,7 +275,7 @@ struct OutlineCard: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
                     }
                     .frame(height: max(30, min(listHeight, maxHeight - Self.header - 4 - (backlinksHeight > 0 ? backlinksHeight + 34 : 0))))
-                    .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted), hitWidth: 9)
+                    .scrollIndicators(.never)
                     .onChange(of: controller.currentHeading) { _, heading in
                         guard let heading else { return }
                         withAnimation(Motion.animation(.easeOut(duration: 0.2))) { proxy.scrollTo(heading.id) }

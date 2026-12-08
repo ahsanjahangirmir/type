@@ -28,6 +28,11 @@ final class LibraryWindowState: ObservableObject {
     /// A notebook or page waiting for the user to confirm moving it to the Trash.
     @Published var pendingTrash: URL?
 
+    /// The sidebar's pages in the order shown (kept by the sidebar), for ⌘⌫ and the arrow keys.
+    var pageOrder: [URL] = []
+    /// The page list shows only pages with this tag (picked in the sidebar's bottom bar).
+    @Published var tagFilter: PageTag?
+
     /// Bumped to give the keyboard back to the sidebar's page list (after a page opens from it, or
     /// ⌘⌫ there), once the editor that opens has taken it.
     @Published var pageListFocusRequest = 0
@@ -121,9 +126,18 @@ final class LibraryWindowState: ObservableObject {
         if notebook == nil { newNotebook() }
         guard let notebook else { return }
         do {
-            page = try library.createPage(in: notebook)
+            let url = try library.createPage(in: notebook)
+            tagNewPage(url, in: notebook)
+            page = url
             focusEditorRequest += 1
         } catch { present(error) }
+    }
+
+    /// A page made in the notebook the list shows while it's filtered by a tag gets that tag, so
+    /// it shows in the list it was made from.
+    func tagNewPage(_ url: URL, in notebook: URL) {
+        guard let tagFilter, self.notebook?.standardizedFileURL == notebook.standardizedFileURL else { return }
+        library.tags.set([tagFilter], for: url)
     }
 
     func rename(_ url: URL, to name: String, isNotebook: Bool) {
@@ -191,9 +205,30 @@ final class LibraryWindowState: ObservableObject {
         } catch { present(error) }
     }
 
-    /// ⌘⌫ in the page list: the page goes to the Trash at once and `next` is selected; Undo puts
-    /// the page back (and selects it again if it was open).
+    /// The page to select once `page` goes to the Trash: the next one in the list, else the one
+    /// before it (only pages still on disk).
+    func pageAfterTrashing(_ page: URL) -> URL? {
+        let order = pageOrder.filter { $0 == page || FileManager.default.fileExists(atPath: $0.path) }
+        guard let i = order.firstIndex(of: page) else { return nil }
+        return i + 1 < order.count ? order[i + 1] : (i > 0 ? order[i - 1] : nil)
+    }
+
+    /// ⌘⌫ in the page list: trashes the selected page and selects the one after it (or before).
+    /// Reads the selection and the list as they are now, never as a view last saw them.
+    func trashSelectedPage(undoManager: UndoManager?) {
+        guard let page else { return }
+        trashPage(page, selecting: pageAfterTrashing(page), undoManager: undoManager)
+    }
+
+    /// The page goes to the Trash at once and `next` is selected; Undo puts the page back (and
+    /// selects it again if it was open).
     func trashPage(_ url: URL, selecting next: URL?, undoManager: UndoManager?) {
+        // A page already gone (trashed from Finder, say) has nothing to trash: no error, just the list as it is.
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            library.refresh()
+            if page == url { page = next }
+            return
+        }
         // With nothing to undo it, the page asks first, as from the menu.
         guard let undoManager else { pendingTrash = url; return }
         let wasOpen = page == url
@@ -296,7 +331,7 @@ struct LibraryWindow: View {
     @ViewBuilder
     private var detail: some View {
         if let model = state.model, !model.isDeleted, FileManager.default.fileExists(atPath: model.url.path) {
-            LibraryPageEditor(page: model, controller: controller, showOutline: $showOutline)
+            LibraryPageEditor(page: model, controller: controller, showOutline: $showOutline) { state.newPage() }
         } else {
             LibraryEmptyState(state: state)
         }
@@ -346,11 +381,12 @@ private struct LibraryPageEditor: View {
     @ObservedObject var page: PageModel
     @ObservedObject var controller: EditorController
     @Binding var showOutline: Bool
+    let newPage: () -> Void
 
     var body: some View {
         EditorPane(text: $page.text, controller: controller, fileURL: page.url,
                    undoManager: page.undoManager, documentID: ObjectIdentifier(page),
-                   inLibrary: true, showOutline: $showOutline)
+                   inLibrary: true, showOutline: $showOutline, onNewPage: newPage)
             .overlay(alignment: .top) {
                 if let conflict = page.conflict {
                     ConflictBanner(copy: conflict.copy) { page.dismissConflict() }
@@ -378,6 +414,7 @@ private struct ConflictBanner: View {
                 .buttonStyle(SoftButtonStyle(tint: settings.theme.tint))
             Button { dismiss() } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain)
+                .pointerStyle(.link)
                 .accessibilityLabel("Dismiss")
         }
         .padding(.horizontal, 16)

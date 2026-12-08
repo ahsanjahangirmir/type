@@ -37,6 +37,7 @@ struct SoftButtonStyle: ButtonStyle {
                 .scaleEffect(configuration.isPressed && !Motion.reduced ? 0.97 : 1)
                 .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
                 .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
+                .pointerStyle(isEnabled ? .link : nil)
         }
     }
 }

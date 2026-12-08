@@ -94,12 +94,13 @@ struct PageLinkMenu: View {
                                     row(item, selected: index == state.selection, accent: accent)
                                 }
                                 .buttonStyle(.plain)
+                                .pointerStyle(.link)
                                 .id(item.id)
                             }
                         }
                         .padding(6)
                     }
-                    .hairlineScroll(ink: .secondary, hitWidth: 9)
+                    .scrollIndicators(.never)
                     .onChange(of: state.selection) { _, sel in
                         if sel < items.count { withAnimation { proxy.scrollTo(items[sel].id, anchor: .center) } }
                     }
@@ -185,6 +186,7 @@ struct LinkPreviewCard: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .glassEffect(settings.theme.palette.chromeGlass, in: .rect(cornerRadius: 14, style: .continuous))
         .shadow(color: .black.opacity(0.1), radius: 14, y: 5)
         .onHover { h in
@@ -270,6 +272,7 @@ struct RenamePromptCard: View {
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .pointerStyle(.link)
                 .help(expanded ? "Hide the pages" : "Show the pages")
                 Spacer(minLength: 8)
                 Button("Not Now") { navigation.window?.dismissRename() }
@@ -351,7 +354,7 @@ struct BacklinksSection: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
                 }
                 .frame(height: max(30, min(listHeight, maxHeight)))
-                .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted), hitWidth: 9)
+                .scrollIndicators(.never)
             }
             .transition(.opacity)
         }

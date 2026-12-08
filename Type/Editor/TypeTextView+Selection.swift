@@ -30,8 +30,8 @@ extension TypeTextView {
         // Table cells taken whole are tinted whole; the rest of a table row shows only selected text.
         var cellText: [NSRange] = []
         var tablesSeen = Set<Int>()
-        s.enumerateAttribute(.typeTable, in: shownChars) { value, _, _ in
-            guard let block = (value as? NSValue)?.rangeValue, tablesSeen.insert(block.location).inserted,
+        s.enumerateAttribute(.typeTable, in: shownChars) { value, run, _ in
+            guard value != nil, let block = tableBlock(at: run.location), tablesSeen.insert(block.location).inserted,
                   let table = tableContext(at: block.location), let config else { return }
             let borders = tableBorders(table.block)
             let pad = MarkdownStyler.tableRowPadding(fontSize: config.fontSize)
@@ -216,6 +216,27 @@ final class TypeLayoutManager: NSLayoutManager {
             selectionColor = nil
         }
         tv.drawDecorations(glyphs: glyphsToShow)
+    }
+
+    /// A checklist item's strikethrough in motion (see `StrikeReveal`): drawn only as far as it has got.
+    override func drawStrikethrough(forGlyphRange glyphRange: NSRange, strikethroughType: NSUnderlineStyle, baselineOffset: CGFloat,
+                                    lineFragmentRect: NSRect, lineFragmentGlyphRange: NSRange, containerOrigin: NSPoint) {
+        guard let tv = firstTextView as? TypeTextView,
+              let clip = tv.strikeClip(forGlyphRange: glyphRange, lineFragmentRect: lineFragmentRect, containerOrigin: containerOrigin) else {
+            return super.drawStrikethrough(forGlyphRange: glyphRange, strikethroughType: strikethroughType, baselineOffset: baselineOffset,
+                                           lineFragmentRect: lineFragmentRect, lineFragmentGlyphRange: lineFragmentGlyphRange, containerOrigin: containerOrigin)
+        }
+        guard clip.width > 0 else { return }
+        NSGraphicsContext.saveGraphicsState()
+        clip.clip()
+        super.drawStrikethrough(forGlyphRange: glyphRange, strikethroughType: strikethroughType, baselineOffset: baselineOffset,
+                                lineFragmentRect: lineFragmentRect, lineFragmentGlyphRange: lineFragmentGlyphRange, containerOrigin: containerOrigin)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin)
+        (firstTextView as? TypeTextView)?.drawRetractingStrikes(glyphs: glyphsToShow, at: origin)
     }
 
     /// Nothing is underlined on a collapsed line (a misspelling there would show as a stray mark).

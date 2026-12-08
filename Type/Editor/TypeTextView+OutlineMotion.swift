@@ -194,9 +194,10 @@ extension TypeTextView {
         return view
     }
 
-    /// The page drawn in `rect`, without the caret, the chevron or a running animation.
+    /// The page drawn in `rect`, without the caret, the chevron, a bullet's halo or a running animation.
     private func motionSnapshot(_ rect: NSRect) -> CGImage? {
         guard rect.width > 0, rect.height > 0, window != nil else { return nil }
+        dropBulletHover()
         layoutManager?.ensureLayout(forBoundingRect: rect, in: textContainer!)
         let caretHidden = caretOverlay.isHidden, chevronHidden = outlining.chevron.isHidden
         caretOverlay.isHidden = true
