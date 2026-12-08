@@ -20,6 +20,25 @@ enum PageTag: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
+    /// The tag's dot for the page menu: Finder's size, drawn centred in its own square (a symbol
+    /// image sits off centre in a menu's palette), with a check when the page has the tag.
+    func menuDot(tagged: Bool) -> NSImage {
+        let color = nsColor
+        let image = NSImage(size: NSSize(width: 14, height: 14), flipped: false) { rect in
+            let dot = NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1))
+            color.setFill()
+            dot.fill()
+            if tagged, let check = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 7, weight: .bold).applying(.init(paletteColors: [.white]))) {
+                let s = check.size
+                check.draw(in: NSRect(x: rect.midX - s.width / 2, y: rect.midY - s.height / 2, width: s.width, height: s.height))
+            }
+            return true
+        }
+        image.accessibilityDescription = tagged ? "\(name), on" : name
+        return image
+    }
+
     var nsColor: NSColor {
         switch self {
         case .red: .systemRed

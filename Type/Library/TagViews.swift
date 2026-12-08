@@ -1,19 +1,31 @@
 import SwiftUI
 
-/// A page's tags as small overlapping dots, as Finder shows them after a name.
+/// A page's tags as small overlapping dots after its title, as Finder shows them: at most three,
+/// each clearing a thin gap in the one before so they read apart on any row colour.
 struct TagDots: View {
     let tags: [PageTag]
-    var size: CGFloat = 8
+    var size: CGFloat = 7
+    static let most = 3
 
     var body: some View {
-        HStack(spacing: -size * 0.3) {
-            ForEach(tags) { tag in
+        let shown = Array(tags.prefix(Self.most))
+        let step = size * 0.72
+        ZStack(alignment: .leading) {
+            ForEach(Array(shown.enumerated()), id: \.element) { i, tag in
+                if i > 0 {
+                    Circle()
+                        .frame(width: size + 2, height: size + 2)
+                        .offset(x: CGFloat(i) * step - 1)
+                        .blendMode(.destinationOut)
+                }
                 Circle()
                     .fill(tag.color)
-                    .overlay { Circle().strokeBorder(.black.opacity(0.14), lineWidth: 0.5) }
                     .frame(width: size, height: size)
+                    .offset(x: CGFloat(i) * step)
             }
         }
+        .frame(width: size + CGFloat(max(0, shown.count - 1)) * step, height: size, alignment: .leading)
+        .compositingGroup()
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Tags: " + tags.map(\.name).formatted(.list(type: .and)))
@@ -40,8 +52,7 @@ struct PageTagPalette: View {
     var body: some View {
         Picker("Tags", selection: choice) {
             ForEach(PageTag.allCases) { tag in
-                Label(tag.name, systemImage: tags.has(tag, url) ? "checkmark.circle.fill" : "circle.fill")
-                    .tint(tag.color)
+                Label { Text(tag.name) } icon: { Image(nsImage: tag.menuDot(tagged: tags.has(tag, url))) }
                     .tag(Optional(tag))
             }
         }
@@ -50,12 +61,17 @@ struct PageTagPalette: View {
     }
 }
 
-/// The bottom bar's filter: a dot for each tag the notebook's pages have. Clicking one shows only
-/// the pages with that tag (its dot gets a ring); clicking it again shows them all.
+/// The filter above the page list: a dot for each tag the notebook's pages have. Clicking one shows
+/// only the pages with that tag (its dot gets a ring, the others dim); clicking it again shows them all.
 struct TagFilterDots: View {
     let tags: [PageTag]
     let active: PageTag?
     let toggle: (PageTag) -> Void
+
+    static let dot: CGFloat = 9
+    static let cell: CGFloat = 20
+    /// From a cell's leading edge to its dot's.
+    static var inset: CGFloat { (cell - dot) / 2 }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -64,12 +80,11 @@ struct TagFilterDots: View {
                 Button { toggle(tag) } label: {
                     Circle()
                         .fill(tag.color)
-                        .frame(width: 10, height: 10)
-                        .opacity(active == nil || on ? 1 : 0.45)
+                        .frame(width: Self.dot, height: Self.dot)
+                        .opacity(active == nil || on ? 1 : 0.4)
                         .padding(3)
                         .overlay { Circle().strokeBorder(tag.color, lineWidth: 1.5).opacity(on ? 1 : 0) }
-                        .scaleEffect(on && !Motion.reduced ? 1.08 : 1)
-                        .frame(width: 16, height: 32)
+                        .frame(width: Self.cell, height: 22)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

@@ -216,6 +216,8 @@ final class MarkdownStyler {
     var textColor: NSColor { palette.ink }
     var syntaxColor: NSColor { palette.syntax }
     var mutedColor: NSColor { palette.muted }
+    /// What a bulleted or numbered item's text gains beyond a word-gap from its marker (3pt at 16pt).
+    var listMarkerGap: CGFloat { config.fontSize * 3 / 16 }
     var accentColor: NSColor { palette.accent }
     var codeBackground: NSColor { palette.code }
     var commentColor: NSColor { config.commentTint.nsColor }
@@ -503,10 +505,17 @@ final class MarkdownStyler {
                 let target = ("1. " as NSString).size(withAttributes: [.font: font()]).width
                 if target > natural { s.addAttribute(.kern, value: target - natural, range: bullet) }
             }
+            // The text sits a little further from its bullet or number than a word-gap, so the ring a
+            // folded item shows (and the halo under the pointer) has room between them.
+            let last = NSRange(location: NSMaxRange(bullet) - 1, length: 1)
+            let kerned = (s.attribute(.kern, at: last.location, effectiveRange: nil) as? CGFloat) ?? 0
+            s.addAttribute(.kern, value: kerned + listMarkerGap, range: last)
             let indentLength = m.range(at: 1).length
             let markerText = (visiblePrefix as NSString).substring(from: indentLength)
             var markerWidth = (markerText as NSString).size(withAttributes: [.font: font()]).width
-            if let kern = s.attribute(.kern, at: bullet.location, effectiveRange: nil) as? CGFloat { markerWidth += kern }
+            for i in bullet.location..<NSMaxRange(bullet) {
+                if let kern = s.attribute(.kern, at: i, effectiveRange: nil) as? CGFloat { markerWidth += kern }
+            }
             indentList(s, indent: NSRange(location: line.location, length: indentLength), markerWidth: markerWidth, enclosing: enclosing)
             contentStart = NSMaxRange(markerRange)
         }

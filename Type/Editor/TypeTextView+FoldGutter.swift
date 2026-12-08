@@ -192,10 +192,33 @@ extension TypeTextView {
         guard !ink.isNull else { return nil }
         // Flipped view: the ink's y runs up from the baseline.
         let center = NSPoint(x: x0 + ink.midX, y: baseline - ink.midY)
-        let height = font.capHeight + 5
-        let width = max(height, ink.width + 9)
+        var height = font.capHeight + 5
+        var width = max(height, ink.width + 9)
+        // It stops short of the item's text (which starts at the paragraph's head indent).
+        let room = (listTextX(at: marker.location) ?? .infinity) - Self.ringClearance - center.x
+        if width / 2 > room {
+            width = max(ink.width + 4, 2 * room)
+            height = min(height, width)
+        }
         let drawn = NSRect(x: center.x - ink.width / 2, y: center.y - ink.height / 2, width: ink.width, height: ink.height)
         return (NSRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height), false, drawn)
+    }
+
+    /// The least room between a bullet's ring (or halo) and the item's text.
+    static let ringClearance: CGFloat = 2
+
+    /// Where a list item's text starts (view coordinates): its paragraph's head indent, which the
+    /// styler sets to the end of the marker.
+    func listTextX(at location: Int) -> CGFloat? {
+        guard let s = textStorage, location < s.length,
+              let style = s.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle else { return nil }
+        return textContainerOrigin.x + (textContainer?.lineFragmentPadding ?? 0) + style.headIndent
+    }
+
+    /// The most a bullet's halo may reach from its centre: short of the item's text.
+    func bulletHaloRoom(_ anchor: Int, ink: NSRect) -> CGFloat {
+        guard let x = listTextX(at: anchor) else { return .infinity }
+        return x - Self.ringClearance - ink.midX
     }
 
     /// A click on a folded line's capsule unfolds it. True when the click was handled.

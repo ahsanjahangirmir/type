@@ -23,7 +23,7 @@ extension TypeTextView {
         let bullet = attributeRuns(.typeGlyph, in: line).first { ($0.1 as? String) == "•" }?.0.location ?? anchor
         let drawn = layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: bullet, effectiveRange: nil) as? NSColor
         let ink = drawn ?? (s.attribute(.foregroundColor, at: bullet, effectiveRange: nil) as? NSColor) ?? palette.muted
-        halo.show(ink: ring.ink, ring: ring.rect, dot: ink, tint: palette.accent, animated: animated)
+        halo.show(ink: ring.ink, ring: ring.rect, room: bulletHaloRoom(anchor, ink: ring.ink), dot: ink, tint: palette.accent, animated: animated)
     }
 
     /// The bullet under the pointer is pressed (`down`) or let go.
@@ -93,14 +93,17 @@ final class BulletHaloView: NSView {
 
     /// The halo's diameter around a bullet ring `ring` tall: a little wider than the ring a folded
     /// item shows, so the two read as one family.
-    static func haloDiameter(ring: NSRect) -> CGFloat { (ring.height + 5).rounded() }
+    /// Never reaching past `room` from its centre (the item's text starts beyond it).
+    static func haloDiameter(ring: NSRect, room: CGFloat = .infinity) -> CGFloat {
+        min((ring.height + 5).rounded(), (2 * room).rounded(.down))
+    }
 
     /// Blooms around a bullet whose ink is `ink` (in the superview's coordinates).
-    func show(ink: NSRect, ring: NSRect, dot dotColor: NSColor, tint: NSColor, animated: Bool) {
+    func show(ink: NSRect, ring: NSRect, room: CGFloat = .infinity, dot dotColor: NSColor, tint: NSColor, animated: Bool) {
         generation += 1
         self.tint = tint
         self.dotColor = dotColor
-        let d = Self.haloDiameter(ring: ring)
+        let d = Self.haloDiameter(ring: ring, room: room)
         let center = NSPoint(x: ink.midX, y: ink.midY)
         frame = NSRect(x: center.x - d / 2, y: center.y - d / 2, width: d, height: d)
         let dotSize = max(ink.width, ink.height) + 0.5

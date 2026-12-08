@@ -76,12 +76,12 @@ struct LibrarySidebar: View {
                 SearchResultsList(state: state, search: search)
                     .transition(.opacity)
             } else {
-                browser(pages)
+                browser(pages, tags: inUse)
                     .transition(.opacity)
             }
         }
         .animation(.easeOut(duration: 0.15), value: search.isActive)
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar(tags: search.isActive ? [] : inUse) }
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
         .background {
             // A faint wash of the theme inside the sidebar's glass, so the window reads as one surface.
             if let chrome = settings.theme.palette.chrome {
@@ -128,12 +128,25 @@ struct LibrarySidebar: View {
         }
     }
 
-    /// The notebook switcher and the current notebook's pages (shown when not searching).
-    private func browser(_ pages: [PageInfo]) -> some View {
+    /// The notebook switcher and the current notebook's pages (shown when not searching), with the
+    /// tag filter between them when any page here is tagged.
+    private func browser(_ pages: [PageInfo], tags: [PageTag]) -> some View {
         VStack(spacing: 0) {
             header
                 .padding(.horizontal, 8)
                 .padding(.bottom, 4)
+            if !tags.isEmpty, !state.notebookListOpen {
+                TagFilterDots(tags: tags, active: state.tagFilter) { tag in
+                    withAnimation(Motion.animation(.snappy(duration: 0.22))) {
+                        state.tagFilter = state.tagFilter == tag ? nil : tag
+                    }
+                }
+                // The first dot lines up with the page titles below.
+                .padding(.leading, 8 + 10 - TagFilterDots.inset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 2)
+                .transition(.opacity)
+            }
             ScrollView {
                 VStack(spacing: 0) {
                     if state.notebookListOpen {
@@ -182,6 +195,7 @@ struct LibrarySidebar: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { listFocused = true }
             }
         }
+        .animation(Motion.animation(.snappy(duration: 0.22)), value: tags)
     }
 
     // MARK: Header (notebook switcher)
@@ -341,20 +355,13 @@ struct LibrarySidebar: View {
 
     // MARK: Bottom bar
 
-    private func bottomBar(tags: [PageTag]) -> some View {
+    private var bottomBar: some View {
         HStack(spacing: 4) {
             Button { state.newPage() } label: {
-                // With the tag filter beside it, a narrow sidebar keeps the icon and drops the words.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "square.and.pencil").frame(width: 18)
-                        Text("New Page").lineLimit(1).fixedSize()
-                        Spacer(minLength: 0)
-                    }
-                    HStack {
-                        Image(systemName: "square.and.pencil").frame(width: 18)
-                        Spacer(minLength: 0)
-                    }
+                HStack(spacing: 8) {
+                    Image(systemName: "square.and.pencil").frame(width: 18)
+                    Text("New Page")
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 32)
@@ -363,16 +370,6 @@ struct LibrarySidebar: View {
             .buttonStyle(SidebarRowButtonStyle(tint: settings.theme.tint, pressScale: 0.97))
             .disabled(state.notebook == nil)
             .help("New Page (⌘N)")
-            .accessibilityLabel("New Page")
-
-            if !tags.isEmpty {
-                TagFilterDots(tags: tags, active: state.tagFilter) { tag in
-                    withAnimation(Motion.animation(.snappy(duration: 0.22))) {
-                        state.tagFilter = state.tagFilter == tag ? nil : tag
-                    }
-                }
-                .transition(.opacity)
-            }
 
             Button {
                 PopUpMenu.show(title: "Sort Pages By", PageSort.allCases.map { sort in
@@ -391,7 +388,6 @@ struct LibrarySidebar: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(alignment: .top) { Divider().padding(.horizontal, 8) }
-        .animation(Motion.animation(.snappy(duration: 0.22)), value: tags)
     }
 
     // MARK: Drag and drop
@@ -572,7 +568,7 @@ private struct PageRow: View {
                 .truncationMode(.tail)
                 if !tags.isEmpty {
                     TagDots(tags: tags)
-                        .alignmentGuide(.firstTextBaseline) { $0.height - 0.5 }
+                        .alignmentGuide(.firstTextBaseline) { $0.height }
                 }
                 Spacer(minLength: 6)
                 Text(CompactDate.string(for: page.modified, now: now))
