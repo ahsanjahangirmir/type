@@ -530,6 +530,115 @@ final class ListItemEditingTests: XCTestCase {
                        "laid out from the left")
     }
 
+    /// The review: a numbered list right after a bulleted one is a list of its own (as it shows), so it
+    /// runs as its own first item does, blank line between them or none. Renumbering a line joins or
+    /// splits them as it goes.
+    func testANumberedListBesideABulletedOneRunsItsOwnWay() {
+        for md in ["- Milk\n- Bread\n\n1. חלב\n2. לחם\n", "- Milk\n1. חלב\n2. לחם\n"] {
+            let e = RegressionEditor(md)
+            defer { e.close() }
+            e.spin(0.3)
+            XCTAssertFalse(e.tv.lineRunsRightToLeft(e.index(of: "- Milk")), md)
+            XCTAssertTrue(e.tv.lineRunsRightToLeft(e.index(of: "1. חלב")), md)
+            XCTAssertTrue(e.tv.lineRunsRightToLeft(e.index(of: "2. לחם")), md)
+        }
+        let e = RegressionEditor("- Milk\n- חלב\n- לחם\n")
+        defer { e.close() }
+        e.spin(0.3)
+        XCTAssertFalse(e.tv.lineRunsRightToLeft(e.index(of: "- חלב")), "one list, as its first item")
+        // As a command renumbering the line would (typing over a bullet, hidden syntax, is refused).
+        e.event { e.tv.replace(NSRange(location: e.index(of: "- חלב"), length: 2), with: "1. ", caret: nil) }
+        e.spin(0.2)
+        XCTAssertEqual(e.text, "- Milk\n1. חלב\n- לחם\n")
+        XCTAssertTrue(e.tv.lineRunsRightToLeft(e.index(of: "1. חלב")), "numbered, it is a list of its own")
+        XCTAssertTrue(e.tv.lineRunsRightToLeft(e.index(of: "- לחם")), "and so is the bulleted one after it")
+        e.event { e.tv.replace(NSRange(location: e.index(of: "1. חלב"), length: 3), with: "- ", caret: nil) }
+        e.spin(0.2)
+        XCTAssertEqual(e.text, "- Milk\n- חלב\n- לחם\n")
+        XCTAssertFalse(e.tv.lineRunsRightToLeft(e.index(of: "- חלב")), "joined again, it runs as Milk")
+        XCTAssertFalse(e.tv.lineRunsRightToLeft(e.index(of: "- לחם")))
+    }
+
+    /// A list with no letter in its first `listDirectionItems` items runs as TextKit takes it (no key
+    /// typed in a long list of numbers reads all of it); a letter before then still decides.
+    func testAListsDirectionIsReadFromItsFirstItems() {
+        let numbers = String(repeating: "- 12 🎉\n", count: 2_000)
+        let cases: [(String, Bool?)] = [(numbers + "- שלום\n", nil), ("- 12 🎉\n- 34\n- שלום\n" + numbers, true)]
+        for (md, rightToLeft) in cases {
+            let ns = md as NSString
+            XCTAssertEqual(MarkdownStyler.listRunsRightToLeft(from: 0, ordered: false, in: ns, code: []), rightToLeft)
+        }
+    }
+
+    /// Lines past ASCII: a letter of a left-to-right script decides at once, a right-to-left letter or a
+    /// direction mark by the bidi algorithm, and punctuation and emoji not at all.
+    func testLettersOfEveryScriptDecideALinesDirection() {
+        let cases: [(String, Bool?)] = [("Привет мир", false), ("日本語 שלום", false), ("“שלום”", true), ("— hello", false),
+                                        ("🎉 hello", false), ("🎉 שלום", true), ("🎉 2026", nil), ("—", nil), ("\u{200F}hello", true),
+                                        ("\u{200E}שלום", false), ("ά שלום", false), ("٢٠٢٦ report", false), ("٢٠٢٦", nil), ("، שלום", true)]
+        for (text, rightToLeft) in cases {
+            XCTAssertEqual(MarkdownStyler.firstStrongRightToLeft(text as NSString, NSRange(location: 0, length: (text as NSString).length)), rightToLeft, text)
+        }
+    }
+
+    /// The review: a quote's line with no letter (an empty ">", a year) runs as the quote's nearest line
+    /// with one, so a right-to-left quote's bar stays one piece on its right. A letter typed above it
+    /// turns it too.
+    func testAQuoteLineWithNoLetterRunsAsItsQuote() {
+        let e = RegressionEditor("> שלום עולם\n>\n> 2026\n> עוד שורה\n\n>\n> שלום שוב\n\n> abc\n>\n")
+        defer { e.close() }
+        e.spin(0.3)
+        let tv = e.tv
+        for line in [">\n> 2026", "> 2026", ">\n> שלום שוב"] {
+            XCTAssertTrue(tv.lineRunsRightToLeft(e.index(of: line)), line)
+        }
+        let quote = NSRange(location: 0, length: e.index(of: "\n\n") + 1)
+        let parts = tv.quoteBarParts(quote)
+        XCTAssertEqual(parts.count, 1, "one bar")
+        XCTAssertEqual(parts.first?.rightToLeft, true)
+        let empty = e.index(of: "> abc\n>") + ("> abc\n" as NSString).length
+        XCTAssertFalse(tv.lineRunsRightToLeft(empty))
+        e.select("abc")
+        e.type("שלום")
+        e.spin(0.2)
+        XCTAssertTrue(tv.lineRunsRightToLeft(empty), "the line below follows")
+    }
+
+    /// The review: in a code block running right to left, only the block's own background is one box;
+    /// a tint over a word of it (a search match) stays the word's, and inline code just after the block
+    /// (of the same colour, in the same run) keeps its own.
+    func testOnlyACodeBlocksOwnBackgroundIsOneBox() throws {
+        let e = RegressionEditor("```\nlet alpha = beta;\n```\n`inline` after\n") { $0.direction = .rightToLeft }
+        defer { e.close() }
+        e.spin(0.3)
+        let tv = e.tv, lm = tv.layoutManager!, s = tv.textStorage!
+        lm.ensureLayout(for: tv.textContainer!)
+        let ns = e.text as NSString
+        func rects(_ range: NSRange) -> [NSRect] {
+            var out: [NSRect] = []
+            let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            lm.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: tv.textContainer!) { r, _ in
+                out.append(r.offsetBy(dx: tv.textContainerOrigin.x, dy: tv.textContainerOrigin.y))
+            }
+            return out
+        }
+        let beta = ns.range(of: "beta")
+        let word = rects(beta)
+        XCTAssertNil(word.withUnsafeBufferPointer { tv.indentedCodeBackground($0.baseAddress!, count: word.count, forCharacterRange: beta, color: .systemYellow) },
+                     "a tint is drawn as it is")
+        let code = try XCTUnwrap(s.attribute(.backgroundColor, at: beta.location, effectiveRange: nil) as? NSColor)
+        let block = NSRange(location: 0, length: ns.range(of: "`inline`").location)
+        let run = NSRange(location: 0, length: NSMaxRange(ns.range(of: "`inline`")))
+        let all = rects(run)
+        let out = try XCTUnwrap(all.withUnsafeBufferPointer { tv.indentedCodeBackground($0.baseAddress!, count: all.count, forCharacterRange: run, color: code) })
+        let blockBottom = tv.textContainerOrigin.y + lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: NSMaxRange(block) - 1), effectiveRange: nil).maxY
+        let inline = tv.firstLineRect(for: ns.range(of: "inline"))
+        let box = try XCTUnwrap(out.last)
+        XCTAssertLessThanOrEqual(box.maxY, blockBottom + 0.5, "the box covers the block only")
+        XCTAssertTrue(out.dropLast().contains { $0.intersects(inline) }, "the inline code keeps its own fill")
+        XCTAssertFalse(out.dropLast().contains { $0.maxY <= blockBottom - 0.5 && $0.minY >= tv.textContainerOrigin.y }, "the block's lines are in the box")
+    }
+
     // MARK: Quotes right to left
 
     /// A right-to-left quote has its bar on the right: the mirror image, to the pixel at 2x, of the same

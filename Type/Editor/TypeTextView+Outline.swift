@@ -626,6 +626,7 @@ extension TypeTextView {
         let back = written.lines.inverse
         let (was, wrote) = (written.old, written.text)
         let changed = NSRange(location: written.range.location, length: (wrote as NSString).length)
+        let pageLength = now.length
         um?.registerUndo(withTarget: self) { [weak um] tv in
             // Only while this view still edits the page the move was made on (the window may show
             // another page by now, with this page's undo reached from elsewhere).
@@ -634,7 +635,10 @@ extension TypeTextView {
             guard NSMaxRange(changed) <= ns.length else { return NSSound.beep() }
             guard ns.substring(with: changed) == wrote else {
                 // Changed since without undo knowing: what the edit replaced goes back over it, line for
-                // line (its own undo the redo), so the undo steps stay whole.
+                // line (its own undo the redo), so the undo steps stay whole. Only while the page is as
+                // long as the edit left it: else what changed may have shifted the text, and writing
+                // over the old span would cut or repeat some of it.
+                guard ns.length == pageLength else { return NSSound.beep() }
                 let now = ns.substring(with: changed)
                 let lines = EditLineMap(inPlace: changed, old: now as NSString, new: was as NSString)
                 let carried = tv.foldsCarried(replacing: changed, with: was, lines: lines)

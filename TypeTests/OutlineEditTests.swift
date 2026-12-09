@@ -285,6 +285,27 @@ final class OutlineEditTests: XCTestCase {
         XCTAssertEqual(e.text, md, "back and forth")
     }
 
+    /// The review: should the text have changed length since without undo knowing, undo refuses rather
+    /// than write the old text over a span that may have shifted, cutting or repeating some of it.
+    func testUndoOfAnOutlineEditAfterAnUnseenInsertLeavesTheTextWhole() {
+        let md = "- a\n- b\n    - x\n- c\n"
+        let e = editor(md)
+        defer { e.close() }
+        fold(e, "- b")
+        e.caret(lineEnd("- b", e))
+        e.command(#selector(NSResponder.insertTab(_:)))
+        settle(e)
+        XCTAssertEqual(e.text, "- a\n    - b\n        - x\n- c\n")
+        e.undo.disableUndoRegistration()
+        e.tv.insertText("XY", replacementRange: NSRange(location: at("b\n", e), length: 0))
+        e.undo.enableUndoRegistration()
+        settle(e)
+        let edited = "- a\n    - XYb\n        - x\n- c\n"
+        XCTAssertEqual(e.text, edited)
+        undo(e)
+        XCTAssertEqual(e.text, edited, "nothing cut or repeated")
+    }
+
     // MARK: A fold hiding less than its section
 
     /// The report: a section folded, then a line written below its fold. The folded heading and what it

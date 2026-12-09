@@ -7,11 +7,16 @@ import AppKit
 extension TypeTextView {
     /// A code block nested under a list item has its background start where its text does, under
     /// the item's text: TextKit fills the lines inside a background's run from the page's edge.
-    /// Right to left, mirrored: from the page's edge to where the text ends. Nil when nothing in
-    /// `rects` needs to change.
-    func indentedCodeBackground(_ rects: UnsafePointer<NSRect>, count: Int, forCharacterRange range: NSRange) -> [NSRect]? {
+    /// Right to left, mirrored: from the page's edge to where the text ends. Only the code block's own
+    /// background (`color` its colour), never a tint over some of its text (a search match's). Nil when
+    /// nothing in `rects` needs to change.
+    func indentedCodeBackground(_ rects: UnsafePointer<NSRect>, count: Int, forCharacterRange range: NSRange, color: NSColor) -> [NSRect]? {
         guard count > 0, let s = textStorage, let lm = layoutManager, let container = textContainer, range.location < s.length,
-              s.attribute(.typeCodeBlock, at: range.location, effectiveRange: nil) != nil else { return nil }
+              s.attribute(.typeCodeBlock, at: range.location, effectiveRange: nil) != nil,
+              (s.attribute(.backgroundColor, at: range.location, effectiveRange: nil) as? NSColor) == color else { return nil }
+        // The block's part of the run (inline code just after it, of the same colour, may join it).
+        var block = range
+        _ = s.attribute(.typeCodeBlock, at: range.location, longestEffectiveRange: &block, in: range)
         let origin = textContainerOrigin
         // On a whole pixel (just outside the text's start), so every line's edge is the same crisp one.
         let scale = window?.backingScaleFactor ?? 2
@@ -21,12 +26,14 @@ extension TypeTextView {
             var r = rects[k]
             let g = lm.glyphIndex(for: NSPoint(x: r.midX - origin.x, y: r.midY - origin.y), in: container)
             let i = lm.characterIndexForGlyph(at: g)
-            if i < s.length, let p = s.attribute(.paragraphStyle, at: i, effectiveRange: nil) as? NSParagraphStyle,
+            if NSLocationInRange(i, block), let p = s.attribute(.paragraphStyle, at: i, effectiveRange: nil) as? NSParagraphStyle,
                p.headIndent > 0 || p.baseWritingDirection == .rightToLeft {
                 let line = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
                 let inset = container.lineFragmentPadding + p.headIndent
                 if p.baseWritingDirection == .rightToLeft {
+                    // Its box (below) stands for it.
                     rightToLeft = (line.minX + origin.x, ((line.maxX - inset + origin.x) * scale).rounded(.up) / scale)
+                    continue
                 } else {
                     let start = ((line.minX + inset + origin.x) * scale).rounded(.down) / scale
                     if r.minX < start + 1 { r.size.width = max(0, r.maxX - start); r.origin.x = start; changed = true }
@@ -35,17 +42,18 @@ extension TypeTextView {
             out.append(r)
         }
         guard let rightToLeft else { return changed ? out : nil }
-        // Right to left, one box over every line of the run: TextKit fills its first line from where the
+        // Right to left, one box over every line of the block: TextKit fills its first line from where the
         // run starts towards the right, as if it ran left to right, and leaves out a line of hidden
         // characters at the page's edge (a fence), which it lays out with no used rect.
-        var top = out.map(\.minY).min() ?? 0, bottom = out.map(\.maxY).max() ?? 0
-        lm.enumerateLineFragments(forGlyphRange: lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)) { rect, _, _, _, _ in
+        var top = CGFloat.infinity, bottom = -CGFloat.infinity
+        lm.enumerateLineFragments(forGlyphRange: lm.glyphRange(forCharacterRange: block, actualCharacterRange: nil)) { rect, _, _, _, _ in
             top = min(top, rect.minY + origin.y)
             bottom = max(bottom, rect.maxY + origin.y)
         }
+        guard top < bottom else { return changed ? out : nil }
         top = (top * scale).rounded() / scale
         bottom = (bottom * scale).rounded() / scale
-        return [NSRect(x: rightToLeft.start, y: top, width: max(0, rightToLeft.end - rightToLeft.start), height: bottom - top)]
+        return out + [NSRect(x: rightToLeft.start, y: top, width: max(0, rightToLeft.end - rightToLeft.start), height: bottom - top)]
     }
 
     /// Whether a background fill for `range` in `color` is the selection (not a highlight or code background).
@@ -244,7 +252,7 @@ final class TypeLayoutManager: NSLayoutManager {
 
     override func fillBackgroundRectArray(_ rectArray: UnsafePointer<NSRect>, count rectCount: Int, forCharacterRange charRange: NSRange, color: NSColor) {
         guard let tv = firstTextView as? TypeTextView, tv.isSelectionFill(charRange, color: color) else {
-            if let tv = firstTextView as? TypeTextView, let rects = tv.indentedCodeBackground(rectArray, count: rectCount, forCharacterRange: charRange) {
+            if let tv = firstTextView as? TypeTextView, let rects = tv.indentedCodeBackground(rectArray, count: rectCount, forCharacterRange: charRange, color: color) {
                 return rects.withUnsafeBufferPointer { super.fillBackgroundRectArray($0.baseAddress!, count: rects.count, forCharacterRange: charRange, color: color) }
             }
             return super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
