@@ -123,3 +123,102 @@ final class FullScreenToolbarTintTests: XCTestCase {
         }
     }
 }
+
+/// Fixes from the round's review: images under the outline's motion, threads on long pages, and the
+/// page's undo of a board's edit.
+@MainActor
+final class ReviewFixTests: XCTestCase {
+    /// An image's view sits under the caret layer, as boards and diagrams do, so a fold, zoom or move
+    /// (whose motion goes above the caret layer) covers it while its picture slides.
+    func testImagesSitUnderTheOutlinesMotion() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ReviewFixTests-\(UUID().uuidString)", isDirectory: true)
+        let assets = dir.appendingPathComponent(".assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let picture = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 20, bitsPerSample: 8, samplesPerPixel: 4,
+                                                     hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        try XCTUnwrap(picture.representation(using: .png, properties: [:])).write(to: assets.appendingPathComponent("x.png"))
+        let e = LiveEditor("one\n\n![a](.assets/x.png)\n\ntwo\n\n## H\n\nthree\n", baseURL: dir)
+        defer { e.close() }
+        e.spin(0.3)
+        let tv = e.tv
+        guard let image = tv.subviews.firstIndex(where: { $0 is ImageBlockView }) else { return XCTFail("no image view") }
+        let caret = tv.subviews.firstIndex { $0 === tv.caretOverlay }
+        XCTAssertNotNil(caret)
+        XCTAssertLessThan(image, caret ?? 0, "the image is under the caret")
+        let motion = tv.beginMotion(tv.visibleRect)
+        defer { tv.finishOutlineMotion() }
+        XCTAssertGreaterThan(tv.subviews.firstIndex { $0 === motion } ?? -1, image, "and under the motion")
+    }
+
+    /// On a long page the threads come from the stretch between the headings around what's drawn,
+    /// and they are the page's own.
+    func testThreadsOnALongPageAreThePagesOwn() {
+        var md = ""
+        for n in 0..<160 {
+            md += "## Section \(n)\n\nSome text for \(n).\n\n- item \(n)\n    - child\n        - grandchild\n    note under the child\n- next\n\n```\n# not a heading\n- not an item\n```\n\n"
+        }
+        XCTAssertGreaterThan((md as NSString).length, TypeTextView.threadWindowLength)
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.spin(0.3)
+        let tv = e.tv
+        let ns = md as NSString
+        for n in [0, 37, 159] {
+            let visible = NSRange(location: ns.range(of: "- item \(n)\n").location + 2, length: 40)
+            let window = tv.threadItems(around: visible).filter { NSIntersectionRange($0.range, visible).length > 0 }
+            let page = tv.blockMap.items.filter { NSIntersectionRange($0.range, visible).length > 0 }
+            XCTAssertEqual(window.map(\.line), page.map(\.line), "section \(n)")
+            XCTAssertEqual(window.map(\.range), page.map(\.range), "section \(n)")
+            XCTAssertEqual(window.map(\.children), page.map(\.children), "section \(n)")
+        }
+    }
+
+    /// The page's undo of a board's edit leaves the caret where it was, not the board selected (a
+    /// Backspace then would delete it).
+    func testThePagesUndoOfABoardEditLeavesTheBoardUnselected() throws {
+        let md = "intro\n\n<!-- board -->\n- Todo\n    - card one\n- Doing\n\nafter\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.spin(0.6)
+        let tv = e.tv
+        e.window.makeFirstResponder(tv)
+        let view = try XCTUnwrap(tv.boardViews.first)
+        let old = (tv.string as NSString).substring(with: view.sourceRange)
+        let um = try XCTUnwrap(tv.undoManager)
+        um.groupsByEvent = false
+        for caretAt in ["after", "intro"] {
+            let caret = (tv.string as NSString).range(of: caretAt).location
+            tv.setSelectedRange(NSRange(location: caret, length: 0))
+            um.beginUndoGrouping()
+            XCTAssertTrue(tv.commitBoard(view, old: old, new: old.replacingOccurrences(of: "card one", with: "card two"), actionName: "Rename"))
+            um.endUndoGrouping()
+            e.spin(0.1)
+            let now = (tv.string as NSString).range(of: caretAt).location
+            tv.setSelectedRange(NSRange(location: now, length: 0))
+            um.undo()
+            e.spin(0.1)
+            XCTAssertEqual(tv.string, md)
+            XCTAssertEqual(tv.selectedRange(), NSRange(location: caret, length: 0), "undo leaves the caret in \(caretAt)")
+            tv.updateBoardSelection()
+            XCTAssertFalse(tv.boardViews.first?.controller.isSelected ?? true, "and the board isn't selected")
+            um.redo()
+            e.spin(0.1)
+            XCTAssertEqual(tv.selectedRange(), NSRange(location: now, length: 0), "redo too")
+            um.undo()
+            e.spin(0.1)
+        }
+        // With the board selected, it stays selected (as it is now).
+        let block = try XCTUnwrap(BoardScanner.blocks(in: tv.string).first)
+        tv.setSelectedRange(block)
+        um.beginUndoGrouping()
+        XCTAssertTrue(tv.commitBoard(view, old: old, new: old.replacingOccurrences(of: "card one", with: "card three"), actionName: "Rename"))
+        um.endUndoGrouping()
+        e.spin(0.1)
+        tv.setSelectedRange(try XCTUnwrap(BoardScanner.blocks(in: tv.string).first))
+        um.undo()
+        e.spin(0.1)
+        XCTAssertEqual(tv.string, md)
+        XCTAssertEqual(tv.selectedRange(), block, "the board stays selected")
+    }
+}

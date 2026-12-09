@@ -42,6 +42,9 @@ final class Outlining {
     /// The list item zoom the text was last styled for (see TypeTextView+ListZoom): where its
     /// line starts and how far its lines are indented, and its lines then, kept through edits.
     var styledZoom: (anchor: Int, columns: Int, range: NSRange)?
+    /// The list items whose threads a drawn stretch of a long page may show, for a version of the text
+    /// (see `threadItems(around:)`).
+    var threadCache: (version: Int, window: NSRange, items: [BlockMap.Item])?
     /// The list item zoom worked out for a version of the text, so each restyle needn't again.
     var listZoomCache: (version: Int, zoom: NSRange, value: MarkdownStyler.ListZoom?)?
     /// Restyles a range of the page (nil: all of it), so a list item zoomed into is drawn as the title.

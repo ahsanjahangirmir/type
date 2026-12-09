@@ -86,6 +86,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     var healingSuspended = false
     /// Programmatic edits (toolbar, slash menu, paste of Markdown) may create structure; typing and deleting may not.
     var programmaticDepth = 0
+    /// Where the board starts whose edit undo or redo is taking back (see `commitBoard`), so the
+    /// selection can be settled once it's done; and the selection and the text's length as it began.
+    var boardEditUndone: Int?
+    var selectionBeforeUndo: (range: NSRange, length: Int)?
     var userEditDepth = 0
     /// Set while paste, cut, Delete, a drop or an input method changes the text: like typing, they
     /// may not change part of what a fold, the zoom or a drawn block hides (see TypeTextView+Collapse).
@@ -250,6 +254,15 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 }
             })
         }
+        for name in [NSNotification.Name.NSUndoManagerWillUndoChange, .NSUndoManagerWillRedoChange] {
+            windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, let undo = note.object as? UndoManager, undo === self.undoManager else { return }
+                    self.boardEditUndone = nil
+                    self.selectionBeforeUndo = (self.selectedRange(), (self.string as NSString).length)
+                }
+            })
+        }
         for name in [NSNotification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
             // Undo and Redo put the caret where the text changed, which in a table can be after a row's
             // last border: bring it into a cell so what's typed next lands in the table.
@@ -257,6 +270,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 MainActor.assumeIsolated {
                     guard let self, let undo = note.object as? UndoManager, undo === self.undoManager else { return }
                     self.snapCaretIntoTableCell()
+                    self.settleSelectionAfterBoardUndo()
                 }
             })
         }
@@ -1718,7 +1732,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         while imageViews.count < runs.count {
             let v = ImageBlockView(frame: .zero)
             v.textView = self
-            addSubview(v)
+            // Under the caret, like boards and diagrams: the outline's motion (above the caret) covers it
+            // while its picture slides, and the caret and the fold chevron show over it.
+            addSubview(v, positioned: .below, relativeTo: caretOverlay)
             imageViews.append(v)
         }
         while imageViews.count > runs.count { imageViews.removeLast().removeFromSuperview() }

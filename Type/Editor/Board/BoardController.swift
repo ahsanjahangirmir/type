@@ -545,26 +545,37 @@ final class BoardController: ObservableObject {
         }
     }
 
-    /// Deletes a column with its cards, asking first when it has any. The only column takes the board with it.
+    /// Deletes a column with its cards, asking first when it has any (on the page's window, as a sheet,
+    /// so other windows carry on). The only column takes the board with it.
     func deleteColumn(_ columnID: Int) {
         guard let board, let column = board.columns.firstIndex(where: { $0.title.uid == columnID }) else { return }
         let c = board.columns[column]
         let base = source
-        if !c.cards.isEmpty {
-            let alert = NSAlert()
-            let name = c.title.text.isEmpty ? "this column" : "“\(c.title.text)”"
-            alert.messageText = "Delete \(name) and its \(c.cards.count) card\(c.cards.count == 1 ? "" : "s")?"
-            alert.informativeText = "You can undo this."
-            alert.addButton(withTitle: "Delete")
-            alert.addButton(withTitle: "Cancel")
-            alert.buttons.first?.hasDestructiveAction = true
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
-        if board.columns.count == 1 {
-            // Only the board that was asked about (the page may have changed during the question).
-            if source == base { host?.deleteWholeBoard() } else { NSSound.beep() }
+        guard !c.cards.isEmpty else { return removeColumn(columnID, asked: base) }
+        let alert = NSAlert()
+        let name = c.title.text.isEmpty ? "this column" : "“\(c.title.text)”"
+        alert.messageText = "Delete \(name) and its \(c.cards.count) card\(c.cards.count == 1 ? "" : "s")?"
+        alert.informativeText = "You can undo this."
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        guard let window = host?.window else {
+            if alert.runModal() == .alertFirstButtonReturn { removeColumn(columnID, asked: base) }
             return
         }
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            MainActor.assumeIsolated { self?.removeColumn(columnID, asked: base) }
+        }
+    }
+
+    /// Deletes the column, when the board is still the one that was asked about.
+    private func removeColumn(_ columnID: Int, asked base: String) {
+        guard let board, source == base, let column = board.columns.firstIndex(where: { $0.title.uid == columnID }) else {
+            return NSSound.beep()
+        }
+        let c = board.columns[column]
+        if board.columns.count == 1 { host?.deleteWholeBoard(); return }
         let wasEditing = editingID.map { id in c.title.uid == id || c.cards.contains { $0.item.uid == id || $0.details.contains { $0.uid == id } } } ?? false
         if wasEditing {
             host?.window?.makeFirstResponder(host?.textView)

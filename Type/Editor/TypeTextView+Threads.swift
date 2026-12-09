@@ -10,15 +10,77 @@ extension TypeTextView {
     /// Draws the thread of every list item with something under it that the characters `visible`
     /// reach (an item above them whose children run into them included).
     func drawListThreads(in visible: NSRange, rect: NSRect) {
-        guard let s = textStorage, s.length > 0, visible.length > 0 || visible.location < s.length else { return }
-        let map = blockMap
-        guard !map.items.isEmpty else { return }
+        guard let s = textStorage, s.length > 0, visible.length > 0 || visible.location < s.length,
+              mayShowThreads(visible) else { return }
+        let items = threadItems(around: visible)
+        guard !items.isEmpty else { return }
         listThreadColor.setFill()
-        for item in map.items where item.children.length > 0 {
+        for item in items where item.children.length > 0 {
             guard NSIntersectionRange(item.range, visible).length > 0 || NSLocationInRange(visible.location, item.range) else { continue }
             for thread in listThreadRects(item) where thread.intersects(rect) { thread.fill() }
         }
     }
+
+    /// Whether a thread can run beside the lines `visible` reaches: only a list item's line or a line
+    /// indented under one has one beside it, so a stretch of plain lines needs no look at the page's structure.
+    private func mayShowThreads(_ visible: NSRange) -> Bool {
+        let ns = string as NSString
+        var loc = ns.lineRange(for: NSRange(location: min(visible.location, ns.length), length: 0)).location
+        let end = min(NSMaxRange(visible), ns.length)
+        repeat {
+            guard loc < ns.length else { break }
+            let line = ns.lineRange(for: NSRange(location: loc, length: 0))
+            let c = ns.character(at: line.location)
+            // Indented (under an item), or a bullet ("-", "*", "+") or a number starting a list item.
+            if c == 0x20 || c == 0x09 || c == 0x2D || c == 0x2A || c == 0x2B || (0x30...0x39).contains(c) { return true }
+            loc = NSMaxRange(line)
+        } while loc < end
+        return false
+    }
+
+    /// The list items whose threads may reach `visible`. On a long page these come from the stretch
+    /// between the headings around it rather than the whole page: a heading ends every list item, so
+    /// the items there are the same, and typing doesn't work out the whole page's structure on every
+    /// keystroke. Kept for each version of the text.
+    func threadItems(around visible: NSRange) -> [BlockMap.Item] {
+        let ns = string as NSString
+        guard ns.length > Self.threadWindowLength, let s = textStorage else { return blockMap.items }
+        // A heading as it is styled: one in a code block or a comment isn't, and a list item zoomed into,
+        // styled as the title, doesn't start with "#".
+        func isHeading(_ line: NSRange) -> Bool {
+            line.length > 0 && ns.character(at: line.location) == 0x23 && s.attribute(.typeHeading, at: line.location, effectiveRange: nil) != nil
+        }
+        var start = ns.lineRange(for: NSRange(location: min(visible.location, ns.length - 1), length: 0)).location
+        while start > 0, !isHeading(ns.lineRange(for: NSRange(location: start, length: 0))) {
+            start = ns.lineRange(for: NSRange(location: start - 1, length: 0)).location
+        }
+        var end = min(NSMaxRange(visible), ns.length)
+        if end < ns.length { end = NSMaxRange(ns.lineRange(for: NSRange(location: end, length: 0))) }
+        while end < ns.length {
+            let line = ns.lineRange(for: NSRange(location: end, length: 0))
+            if isHeading(line) { break }
+            end = NSMaxRange(line)
+        }
+        let window = NSRange(location: start, length: end - start)
+        // No heading near: the page's own map (kept per version of the text) is as quick.
+        guard window.length < ns.length else { return blockMap.items }
+        let o = outlining
+        if o.observer == nil { startOutlineTracking() }
+        if let cached = o.threadCache, cached.version == o.version, cached.window == window { return cached.items }
+        let shift = window.location
+        func moved(_ r: NSRange) -> NSRange { NSRange(location: r.location + shift, length: r.length) }
+        let items = BlockMap(ns.substring(with: window) as NSString).items.map { item -> BlockMap.Item in
+            var item = item
+            item.line = moved(item.line)
+            item.range = moved(item.range)
+            return item
+        }
+        o.threadCache = (o.version, window, items)
+        return items
+    }
+
+    /// From how long a page threads are worked out from the stretch drawn rather than the whole page.
+    static let threadWindowLength = 20_000
 
     /// Where an item's thread is drawn (view coordinates), or nothing when it has none showing: it
     /// has nothing under it, is folded or hidden, or is the item zoomed into (drawn as the title). A

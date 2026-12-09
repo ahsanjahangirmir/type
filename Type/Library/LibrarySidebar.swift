@@ -81,7 +81,8 @@ struct LibrarySidebar: View {
             }
         }
         .animation(.easeOut(duration: 0.15), value: search.isActive)
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar(tags: search.isActive ? [] : inUse) }
+        // The dots filter the page list: not while searching, nor while the notebook list covers it.
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar(tags: search.isActive || state.notebookListOpen ? [] : inUse) }
         .background {
             // A faint wash of the theme inside the sidebar's glass, so the window reads as one surface.
             if let chrome = settings.theme.palette.chrome {
@@ -698,7 +699,6 @@ struct InlineNameField: View {
 
 // MARK: - Styles
 
-/// A sidebar row button: a soft, theme-tinted fill on hover and a slight press.
 /// New Page's icon and title in the sidebar's bottom bar.
 struct NewPageLabel: View {
     /// How far the icon is lifted. The symbol's frame takes in the pencil's tip above the square, so
@@ -715,6 +715,7 @@ struct NewPageLabel: View {
     }
 }
 
+/// A sidebar row button: a soft, theme-tinted fill on hover and a slight press.
 struct SidebarRowButtonStyle: ButtonStyle {
     var tint: Color
     var pressScale: CGFloat = 1

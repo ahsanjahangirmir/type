@@ -160,6 +160,7 @@ extension TypeTextView {
         guard NSMaxRange(range) <= ns.length, ns.substring(with: range) == old else { return false }
         guard old != new else { return true }
         breakUndoCoalescing()
+        registerBoardEditMark(board: range.location)
         replace(range, with: new, caret: nil)
         if let actionName { undoManager?.setActionName(actionName) }
         breakUndoCoalescing()
@@ -167,6 +168,41 @@ extension TypeTextView {
         boardRunsStale = true
         layoutBoardViews()
         return true
+    }
+
+    /// Marks the undo step being recorded as the edit of the board starting at `board`, for undo and
+    /// for redo after it.
+    private func registerBoardEditMark(board: Int) {
+        undoManager?.registerUndo(withTarget: self) { tv in
+            tv.boardEditUndone = board
+            tv.registerBoardEditMark(board: board)
+        }
+    }
+
+    /// After the page's undo or redo took back a board's edit. The text view selects what changed,
+    /// inside the board's source, which selects the whole board (a Backspace then would delete it).
+    /// The selection goes back where it was instead (the board itself, when it was selected).
+    func settleSelectionAfterBoardUndo() {
+        guard let start = boardEditUndone else { return }
+        boardEditUndone = nil
+        // The boards as the text now has them (their views catch up after this).
+        guard window?.firstResponder === self, let before = selectionBeforeUndo,
+              let block = BoardScanner.blocks(in: string).first(where: { $0.location == start }) else { return }
+        let ns = string as NSString
+        // Only the board's own lines changed: what lies after it moved by the change in length.
+        let delta = ns.length - before.length
+        let oldEnd = NSMaxRange(block) - delta
+        if NSMaxRange(before.range) < block.location {
+            return setSelectedRange(before.range)
+        }
+        if before.range.location > oldEnd, NSMaxRange(before.range) + delta <= ns.length {
+            return setSelectedRange(NSRange(location: before.range.location + delta, length: before.range.length))
+        }
+        // It was on the board: the board selected stays selected; otherwise the line after it.
+        if before.range.length > 0 { return setSelectedRange(block) }
+        let end = NSMaxRange(block)
+        if end < ns.length, ns.character(at: end) == 10 { setSelectedRange(NSRange(location: end + 1, length: 0)) }
+        else if block.location > 0 { setSelectedRange(NSRange(location: block.location - 1, length: 0)) }
     }
 
     /// Turn into List: removes only the marker line; the list shows as written.
