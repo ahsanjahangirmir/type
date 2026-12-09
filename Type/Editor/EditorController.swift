@@ -397,7 +397,9 @@ final class EditorController: ObservableObject {
 
     fileprivate func applySlash(_ range: NSRange, _ text: String, caret: Int? = nil) {
         guard let tv = textView else { return }
-        tv.replace(range, with: text, caret: range.location + (caret ?? (text as NSString).length))
+        // A block written where the line's indentation is hidden (in a zoomed item, under an item) stays there whole.
+        let block = tv.indentedTemplate(text, at: range.location, caret: caret ?? (text as NSString).length)
+        tv.replace(range, with: block.text, caret: range.location + block.caret)
     }
 
     func rectInEditor(_ r: NSRect, tv: NSTextView, scroll: NSScrollView) -> CGRect {

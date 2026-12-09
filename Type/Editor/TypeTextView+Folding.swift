@@ -214,15 +214,30 @@ extension TypeTextView {
         return true
     }
 
-    /// Tab / Shift-Tab on folded list items: each takes the lines it hides along (they can't be seen
-    /// to be left behind) and stays folded, as one undo step. False when no selected line is folded.
+    /// Tab / Shift-Tab on list items where a fold is involved: each item takes the lines it hides or
+    /// has under it along (as `indentListItem` does) and every fold stays folded, as one undo step.
+    /// False when no selected item is folded or has a folded item under it.
     func indentFoldedItems(outdent: Bool) -> Bool {
         let ns = string as NSString
         let sel = selectedRange()
         let selected = ns.lineRange(for: sel)
-        let folded = outlining.hidden.filter { NSLocationInRange($0.key, selected) && !isCollapsed($0.key) }
+        let outline = blockMap
+        /// Where the lines an item on the line at `start` takes along end, if it has any.
+        func carried(_ start: Int) -> Int? {
+            let own = outline.itemIndex(at: start).flatMap { outline.items[$0].children.length > 0 ? NSMaxRange(outline.items[$0].range) : nil }
+            let hidden = outlining.hidden[start].map(NSMaxRange)
+            return [own, hidden].compactMap { $0 }.max()
+        }
+        var reach = NSMaxRange(selected)
+        var probe = selected.location
+        while probe < reach {
+            let line = ns.lineRange(for: NSRange(location: probe, length: 0))
+            if let end = carried(line.location) { reach = max(reach, end) }
+            probe = NSMaxRange(line)
+        }
+        let folded = outlining.hidden.filter { $0.key >= selected.location && $0.key < reach && !isCollapsed($0.key) }
         guard !folded.isEmpty else { return false }
-        let end = max(NSMaxRange(selected), folded.values.map(NSMaxRange).max() ?? 0)
+        let end = max(reach, folded.values.map(NSMaxRange).max() ?? 0)
         let range = NSRange(location: selected.location, length: end - selected.location)
         // Line by line: the lines shown must all be list items, and a folded one's hidden lines follow it.
         var lines: [(old: NSRange, text: String)] = []
@@ -251,7 +266,9 @@ extension TypeTextView {
             } else {
                 following = nil
                 let body = raw.hasSuffix("\n") ? String(raw.dropLast()) : raw
-                guard MDPattern.list.firstMatch(in: body, range: NSRange(location: 0, length: (body as NSString).length)) != nil else { return false }
+                // An empty line in the selection stays as it is.
+                if body.isEmpty { shifts.append((old, newLoc, 0)); out += raw; newLoc += (raw as NSString).length; continue }
+                guard MDPattern.list.firstMatch(in: body, range: NSRange(location: 0, length: (body as NSString).length)) != nil || isNoteLine(old) else { return false }
                 var added = "", removed = ""
                 if outdent {
                     if raw.hasPrefix("    ") { removed = "    " } else if raw.hasPrefix("\t") { removed = "\t" } else if raw.hasPrefix("  ") { removed = "  " }
@@ -262,7 +279,7 @@ extension TypeTextView {
                     text = added + raw
                     change = 4
                 }
-                if let h = folded[old.location] { following = (NSMaxRange(h), added, removed) }
+                if let end = carried(old.location) { following = (end, added, removed) }
             }
             shifts.append((old, newLoc, change))
             out += text

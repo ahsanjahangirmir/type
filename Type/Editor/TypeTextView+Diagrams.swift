@@ -223,7 +223,7 @@ extension TypeTextView {
         let lastLine = contentLineRange(at: max(current.location, NSMaxRange(current) - 1))
         guard lastLine.location > open.location else { return false }
         let body = NSRange(location: NSMaxRange(open) + 1, length: max(0, lastLine.location - NSMaxRange(open) - 1))
-        let text = code.isEmpty ? "" : code + "\n"
+        let text = code.isEmpty ? "" : MarkdownStyler.nestedDiagramCode(code, fence: open, of: ns) + "\n"
         let newBlock = NSRange(location: current.location, length: current.length - body.length + (text as NSString).length)
         replace(body, with: text, caret: nil, select: newBlock)
         return true
@@ -249,8 +249,15 @@ extension TypeTextView {
         let ns = string as NSString
         let loc = min(max(0, location), ns.length)
         var text = "```mermaid\n" + code + "\n```"
-        if loc > 0, ns.character(at: loc - 1) != 10 { text = "\n" + text }
-        let hasBreak = loc < ns.length && ns.character(at: loc) == 10
+        // Something drawn before it on the line: the diagram starts on the next one. Where the line's
+        // indentation is hidden (in a zoomed item, under an item) it is indented with it.
+        if loc > 0, !startsDrawnLine(loc) { text = "\n" + text }
+        text = indentedTemplate(text, at: loc, caret: 0).text
+        var hasBreak = loc < ns.length && ns.character(at: loc) == 10
+        // A zoomed item's last line ends the page as far as the diagram goes: a line under it to write on.
+        if hasBreak, let z = listZoomStyle(), NSLocationInRange(loc, z.range), loc + 1 == NSMaxRange(z.range), NSMaxRange(z.range) < ns.length {
+            hasBreak = false
+        }
         if !hasBreak { text += "\n" }
         replace(NSRange(location: loc, length: 0), with: text, caret: loc + (text as NSString).length + (hasBreak ? 1 : 0))
     }

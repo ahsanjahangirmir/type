@@ -49,6 +49,25 @@ extension TypeTextView {
         return NSRange(location: start, length: end - start)
     }
 
+    /// The parts of `chars` that aren't on collapsed lines, in order.
+    func uncollapsedRanges(in chars: NSRange) -> [NSRange] {
+        guard let s = textStorage else { return [chars] }
+        var parts: [NSRange] = [], i = chars.location
+        let end = min(NSMaxRange(chars), s.length)
+        while i < end {
+            if let run = collapsedRun(containing: i) { i = NSMaxRange(run); continue }
+            var next = end
+            if let span = collapsedSpans.first(where: { $0.location > i }) { next = min(next, span.location) }
+            var plain = NSRange()
+            if s.attribute(.typeCollapsed, at: i, longestEffectiveRange: &plain, in: NSRange(location: i, length: next - i)) == nil {
+                next = NSMaxRange(plain)
+            }
+            parts.append(NSRange(location: i, length: next - i))
+            i = next
+        }
+        return parts
+    }
+
     /// Replaces the view-state spans. Each is widened to whole lines; overlapping ones merge.
     /// Only the lines whose state changed are laid out again.
     func setCollapsedSpans(_ spans: [NSRange]) {

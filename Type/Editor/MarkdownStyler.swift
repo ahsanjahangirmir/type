@@ -240,6 +240,78 @@ final class MarkdownStyler {
         return p
     }
 
+    /// With the direction set to Automatic, a paragraph whose first letter is right to left (Arabic,
+    /// Hebrew…) is laid out right to left whole, as with Right to Left chosen: aligned and indented
+    /// from the right. TextKit on its own orders its letters so, but aligns it from the left (where
+    /// the app's language starts lines), and a list's nesting then doesn't show. Code, tables and
+    /// drawn blocks keep the page's direction.
+    /// Whether `line` is laid out right to left: Right to Left chosen, or with Automatic, its first letter.
+    func runsRightToLeft(_ ns: NSString, _ line: NSRange) -> Bool {
+        switch config.direction {
+        case .rightToLeft: return true
+        case .natural: return Self.startsRightToLeft(ns, line)
+        case .leftToRight: return false
+        }
+    }
+
+    func followParagraphDirection(_ s: NSTextStorage, ns: NSString, line: NSRange, enclosing: NSRange) {
+        guard config.direction == .natural, line.length > 0, Self.startsRightToLeft(ns, line) else { return }
+        for key in [NSAttributedString.Key.typeCodeBlock, .typeTable, .typeAtomic, .typeBoard]
+        where s.attribute(key, at: line.location, effectiveRange: nil) != nil { return }
+        s.enumerateAttribute(.paragraphStyle, in: enclosing) { value, r, _ in
+            let p = ((value as? NSParagraphStyle) ?? paragraphStyle()).mutableCopy() as! NSMutableParagraphStyle
+            p.baseWritingDirection = .rightToLeft
+            s.addAttribute(.paragraphStyle, value: p, range: r)
+        }
+    }
+
+    /// Hidden syntax stays hidden in right-to-left text. There the bidi algorithm draws a bracket as
+    /// its mirror image (`[` as `]`), and TextKit lays the mirrored glyph out as an ordinary one: shown,
+    /// with its width, though the bracket is hidden. A hidden bracket is set left to right instead,
+    /// where nothing is mirrored. It takes no room, so the letters around it keep their order.
+    private func keepHiddenBracketsUnmirrored(_ s: NSTextStorage, ns: NSString, range: NSRange) {
+        let ltr = [NSNumber(value: NSWritingDirection.leftToRight.rawValue | NSWritingDirectionFormatType.override.rawValue)]
+        var paragraph = NSRange(location: NSNotFound, length: 0), rightToLeft = false
+        s.enumerateAttribute(.typeHidden, in: range) { value, run, _ in
+            guard value != nil else { return }
+            for i in run.location..<NSMaxRange(run) where Self.mirroredBrackets.contains(ns.character(at: i)) {
+                if !NSLocationInRange(i, paragraph) {
+                    paragraph = ns.paragraphRange(for: NSRange(location: i, length: 0))
+                    rightToLeft = config.direction == .rightToLeft || Self.containsRightToLeft(ns, paragraph)
+                }
+                if rightToLeft { s.addAttribute(.writingDirection, value: ltr, range: NSRange(location: i, length: 1)) }
+            }
+        }
+    }
+
+    /// `( ) < > [ ] { }`: the syntax characters right-to-left text draws mirrored.
+    static let mirroredBrackets: Set<unichar> = [40, 41, 60, 62, 91, 93, 123, 125]
+
+    static func isRightToLeftLetter(_ c: unichar) -> Bool {
+        (0x0590...0x08FF).contains(c) || (0xFB1D...0xFDFF).contains(c) || (0xFE70...0xFEFF).contains(c)
+    }
+
+    /// Whether `range` has any right-to-left letter in it.
+    static func containsRightToLeft(_ ns: NSString, _ range: NSRange) -> Bool {
+        for i in range.location..<NSMaxRange(range) where isRightToLeftLetter(ns.character(at: i)) { return true }
+        return false
+    }
+
+    /// Whether the first letter in `line` is a right-to-left one (as the bidi algorithm takes a
+    /// paragraph's direction from its first strong character; marks, digits and spaces don't count).
+    static func startsRightToLeft(_ ns: NSString, _ line: NSRange) -> Bool {
+        for i in line.location..<NSMaxRange(line) {
+            let c = ns.character(at: i)
+            if isRightToLeftLetter(c) { return true }
+            if c < 0x80 {
+                if (65...90).contains(c) || (97...122).contains(c) { return false }
+            } else if let u = UnicodeScalar(c), CharacterSet.letters.contains(u) {
+                return false
+            }
+        }
+        return false
+    }
+
     /// Code and table lines sit flush against each other.
     var tightParagraphStyle: NSParagraphStyle {
         let p = NSMutableParagraphStyle()
@@ -350,6 +422,7 @@ final class MarkdownStyler {
 
         ns.enumerateSubstrings(in: range, options: [.byParagraphs, .substringNotRequired]) { _, line, enclosing, _ in
             self.styleLine(storage, ns: ns, line: line, enclosing: enclosing, blocks: blocks)
+            self.followParagraphDirection(storage, ns: ns, line: line, enclosing: enclosing)
         }
         for t in tables { alignTable(storage, ns: ns, table: t) }
         spaceAfterCodeBlocks(storage, ns: ns, range: range, blocks: blocks)
@@ -369,6 +442,7 @@ final class MarkdownStyler {
             }
         }
         styleBoards(storage, ns: ns, range: range, boards: boards)
+        keepHiddenBracketsUnmirrored(storage, ns: ns, range: range)
         storage.endEditing()
     }
 
@@ -392,8 +466,16 @@ final class MarkdownStyler {
         // Fenced code blocks
         if let block = blocks.code.first(where: { NSIntersectionRange($0, enclosing).length > 0 || NSLocationInRange(line.location, $0) }) {
             if styleDiagramLine(s, ns: ns, line: line, enclosing: enclosing, block: block) { return }
+            // Nested under a list item, the block sits under the item's text, its background too.
+            let nesting = nestedCodeIndent(s, ns: ns, block: block)
+            func indented(_ style: NSParagraphStyle) -> NSParagraphStyle {
+                guard let nesting, let p = style.mutableCopy() as? NSMutableParagraphStyle else { return style }
+                p.headIndent = nesting.indent
+                p.firstLineHeadIndent = nesting.indent
+                return p
+            }
             s.addAttributes([.font: font(mono: true), .backgroundColor: codeBackground, .typeCode: true,
-                             .typeCodeBlock: true, .paragraphStyle: tightParagraphStyle], range: enclosing)
+                             .typeCodeBlock: true, .paragraphStyle: indented(tightParagraphStyle)], range: enclosing)
             let text = ns.substring(with: line)
             let trimmed = text.trimmingCharacters(in: .whitespaces)
             let isFence = line.location == block.location || ((trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")) && NSMaxRange(line) >= NSMaxRange(block) - 1)
@@ -403,9 +485,10 @@ final class MarkdownStyler {
                 if line.length > 0 { s.addAttribute(.typeAtomic, value: AtomicKind.fence.rawValue, range: line) }
                 let p = NSMutableParagraphStyle()
                 p.lineHeightMultiple = 0.45
-                s.addAttribute(.paragraphStyle, value: p, range: enclosing)
+                s.addAttribute(.paragraphStyle, value: indented(p), range: enclosing)
             }
-            hideRange(s, NSRange(location: line.location, length: zoomHiddenIndent(ns, line: line)), prefix: true)
+            let nestingChars = nesting.map { Self.leadingBlankChars(ns, line, columns: $0.columns) } ?? 0
+            hideRange(s, NSRange(location: line.location, length: max(zoomHiddenIndent(ns, line: line), nestingChars)), prefix: true)
             return
         }
         // A blank line is a full body line (base attributes), so the caret sits
@@ -527,6 +610,15 @@ final class MarkdownStyler {
             var markerWidth = (markerText as NSString).size(withAttributes: [.font: font()]).width
             for i in bullet.location..<NSMaxRange(bullet) {
                 if let kern = s.attribute(.kern, at: i, effectiveRange: nil) as? CGFloat { markerWidth += kern }
+            }
+            // Right to left a glyph's kerning lands on its right, between the margin and the bullet:
+            // there it goes on the space after the bullet instead, so the bullet keeps to the margin
+            // and the gap faces the text, as left to right.
+            let space = NSMaxRange(bullet)
+            if space < NSMaxRange(markerRange), ns.character(at: space) == 32, runsRightToLeft(ns, line),
+               let kern = s.attribute(.kern, at: last.location, effectiveRange: nil) as? CGFloat {
+                s.removeAttribute(.kern, range: last)
+                s.addAttribute(.kern, value: kern, range: NSRange(location: space, length: 1))
             }
             indentList(s, indent: NSRange(location: line.location, length: indentLength), markerWidth: markerWidth, enclosing: enclosing, hidden: hiddenIndent)
             contentStart = NSMaxRange(markerRange)

@@ -53,12 +53,17 @@ extension MarkdownStyler {
     /// indentation every line under the item carries.
     func zoomHiddenIndent(_ ns: NSString, line: NSRange) -> Int {
         guard let zoom = activeListZoom, zoom.holds(line.location) else { return 0 }
+        return Self.leadingBlankChars(ns, line, columns: zoom.columns)
+    }
+
+    /// How many of `line`'s leading blanks fit in `columns` (a tab counts four).
+    static func leadingBlankChars(_ ns: NSString, _ line: NSRange, columns limit: Int) -> Int {
         var chars = 0, columns = 0
         var i = line.location
         while i < NSMaxRange(line) {
             let c = ns.character(at: i)
             let width = c == 32 ? 1 : c == 9 ? 4 : 0
-            guard width > 0, columns + width <= zoom.columns else { break }
+            guard width > 0, columns + width <= limit else { break }
             columns += width
             chars += 1
             i += 1
@@ -127,6 +132,17 @@ extension MarkdownStyler {
         if !owner.title, continuesList(after: enclosing, in: ns) { p.paragraphSpacing = (config.fontSize * 0.2).rounded() }
         s.addAttribute(.paragraphStyle, value: p, range: enclosing)
         return NSMaxRange(blanks)
+    }
+
+    /// A fenced code block nested under a list item (its fence indented under the item): the columns
+    /// of indentation that nest it, which its lines hide as a note's do, and the item's text indent,
+    /// where the block (its background too) then starts. Nil for a block that isn't nested.
+    func nestedCodeIndent(_ s: NSTextStorage, ns: NSString, block: NSRange) -> (columns: Int, indent: CGFloat)? {
+        let fence = ns.lineRange(for: NSRange(location: block.location, length: 0))
+        let lead = Self.leadingBlanks(ns, fence)
+        guard lead.columns > 0, !lead.blank, let owner = continuationOwner(of: fence, columns: lead.columns, in: ns) else { return nil }
+        let indent = owner.title ? 0 : (s.attribute(.paragraphStyle, at: owner.line.location, effectiveRange: nil) as? NSParagraphStyle)?.headIndent ?? 0
+        return (lead.columns, indent)
     }
 
     /// The list item an indented plain line belongs to: the nearest list item above with less
