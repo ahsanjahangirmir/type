@@ -466,7 +466,7 @@ extension TypeTextView {
     }
 
     /// `line` without `columns` columns of its leading blanks (a tab counts four).
-    private static func dropColumns(_ columns: Int, from line: String) -> String {
+    static func dropColumns(_ columns: Int, from line: String) -> String {
         var left = columns
         var rest = Substring(line)
         while left > 0, let c = rest.first, c == " " || c == "\t" {

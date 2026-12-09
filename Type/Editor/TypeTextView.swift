@@ -1145,20 +1145,21 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         }
         guard tableRows.count < lines.count else { NSSound.beep(); return }
 
+        func blank(_ s: String) -> Bool { s.trimmingCharacters(in: .whitespaces).isEmpty }
+        func leading(_ s: String) -> String { String(s.prefix { $0 == " " || $0 == "\t" }) }
+        func width(_ s: String) -> Int { s.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) } }
+        func isItem(_ s: String) -> Bool { MDPattern.list.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil }
         let pattern: NSRegularExpression = switch kind {
         case .heading: MDPattern.heading
         case .quote: MDPattern.quote
         case .list, .task, .numbered: MDPattern.list
         }
+        // Every line has the style (blank lines among others aside): it comes off. A quote is a quote at any depth.
         let allHave = lines.enumerated().allSatisfy { i, line in
-            guard !tableRows.contains(i) else { return true }
+            guard !tableRows.contains(i), !(lines.count > 1 && blank(line)) else { return true }
             guard let m = pattern.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) else { return false }
-            return (line as NSString).substring(with: m.range).trimmingCharacters(in: .whitespaces) == newPrefix.trimmingCharacters(in: .whitespaces) || kind == .numbered && (line as NSString).substring(with: m.range(at: 2)).last == "."
+            return kind == .quote || (line as NSString).substring(with: m.range).trimmingCharacters(in: .whitespaces) == newPrefix.trimmingCharacters(in: .whitespaces) || kind == .numbered && (line as NSString).substring(with: m.range(at: 2)).last == "."
         }
-        func blank(_ s: String) -> Bool { s.trimmingCharacters(in: .whitespaces).isEmpty }
-        func leading(_ s: String) -> String { String(s.prefix { $0 == " " || $0 == "\t" }) }
-        func width(_ s: String) -> Int { s.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) } }
-        func isItem(_ s: String) -> Bool { MDPattern.list.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil }
         // The selected lines so far that a later one could sit under (each less deep than the next, as
         // they were), with what each is now: its indent and whether it's a list item.
         var above: [(width: Int, indent: String, item: Bool)] = []
@@ -1166,17 +1167,41 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         var levels: [(width: Int, next: Int)] = []
         // Fenced code (a diagram's too) keeps its own indentation: its opening fence takes part as any
         // line, and the lines in it move with it (the style's mark at the fence's depth, the code's own
-        // indentation after the mark), nothing in them read as a mark to take off.
+        // indentation after the mark), nothing in them read as a mark to take off. Code the style is on
+        // (its fence no longer reads as one) is found with the style's own mark off each line, once.
         var starts: [Int] = []
         var p = lineRange.location
         for l in lines { starts.append(p); p += (l as NSString).length + 1 }
         let code = MarkdownStyler.scanBlocks(ns).code.filter { NSIntersectionRange($0, lineRange).length > 0 }
+        var unmarked = lines
+        var styledCode = [Int?](repeating: nil, count: lines.count)
+        if allHave {
+            let (own, template): (String, String) = switch kind {
+            case .heading: (#"^#{1,6}[ \t]?"#, "")
+            case .quote: (#"^([ \t]*)>[ \t]?"#, "$1")
+            case .task: (#"^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]?"#, "$1")
+            case .list, .numbered: (#"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]?"#, "$1")
+            }
+            let mark = try! NSRegularExpression(pattern: own)
+            unmarked = lines.map { mark.stringByReplacingMatches(in: $0, range: NSRange(location: 0, length: ($0 as NSString).length), withTemplate: template) }
+            var open: (index: Int, run: String)?
+            for (i, u) in unmarked.enumerated() where !tableRows.contains(i) {
+                let t = u.trimmingCharacters(in: .whitespaces)
+                if let o = open {
+                    styledCode[i] = o.index
+                    if t == o.run { open = nil }
+                } else if let r = t.range(of: #"^(`{3,}|~{3,})"#, options: .regularExpression) {
+                    open = (i, String(t[r]))
+                }
+            }
+        }
         var fences: [Int: (old: String, new: String)] = [:]
         func fence(_ at: Int) -> (old: String, new: String) {
             if let f = fences[at] { return f }
             let f = leading(ns.substring(with: ns.lineRange(for: NSRange(location: at, length: 0))))
             return (f, f)
         }
+        var touchesCode = false
         var updated: [String] = []
         for (i, line) in lines.enumerated() {
             if blank(line) && lines.count > 1 { updated.append(line); continue }
@@ -1184,10 +1209,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             var keep = indent
             var body: String
             var depth: Int?
-            if let block = code.first(where: { NSLocationInRange(starts[i], $0) }), block.location != starts[i] {
-                let base = fence(block.location)
+            let pageCode = code.first { NSLocationInRange(starts[i], $0) && $0.location != starts[i] }
+            if styledCode[i] != nil || pageCode != nil {
+                let base = styledCode[i].map { fence(starts[$0]) } ?? fence(pageCode!.location)
                 keep = base.new
-                body = String(line.dropFirst(line.hasPrefix(base.old) ? base.old.count : indent.count))
+                // Taking a style off takes off its own mark, once, and nothing else of the code's.
+                body = Self.dropColumns(width(base.old), from: allHave ? unmarked[i] : line)
+                touchesCode = true
             } else {
                 let w = width(indent)
                 while let last = above.last, last.width >= w { above.removeLast() }
@@ -1210,7 +1238,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 } else if let owner, !owner.item {
                     keep = owner.indent
                 }
-                if code.contains(where: { $0.location == starts[i] }) { fences[starts[i]] = (indent, keep) }
+                fences[starts[i]] = (indent, keep)
                 depth = w
             }
             var prefix = allHave ? "" : newPrefix
@@ -1226,6 +1254,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             if let depth { above.append((depth, keep, isItem(new))) }
         }
         let result = updated.joined(separator: "\n") + (trailingNewline ? "\n" : "")
+        // Nothing to do (code, whose marks aren't styles, asked to lose one): say so.
+        if touchesCode && result == block { NSSound.beep(); return }
         let caretDelta = (result as NSString).length - lineRange.length
         replace(lineRange, with: result, caret: nil)
         if sel.length == 0 {

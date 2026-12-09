@@ -670,6 +670,43 @@ final class LeftoverFixesTests: XCTestCase {
         }
     }
 
+    /// The fifth review: a style taken off code takes off its own mark and nothing else, so on and off
+    /// again is where it started; a fence indented with a tab counts by columns.
+    func testAStyleOnAndOffCodeIsWhereItStarted() {
+        let yaml = "```yaml\nitems:\n  - a\n  - b\n```\n"
+        let swift = "```swift\nfunc f() {\n    return 1\n}\n# note\n> q\n```\n"
+        let nested = "- Config\n    ```yaml\n    server:\n      port: 80\n    ```\n"
+        for (md, from, style) in [(yaml, "```", "quote"), (swift, "```", "quote"), (swift, "```", "ul"), (swift, "```", "h2"),
+                                  (nested, "    ```", "quote"), ("> a\n\n> b\n", "> a", "quote")] {
+            let e = editor(md)
+            defer { e.close() }
+            let start = e.index(of: from)
+            func apply() {
+                e.select(NSRange(location: start, length: (e.text as NSString).length - 1 - start))
+                e.event {
+                    switch style {
+                    case "quote": e.controller.quote()
+                    case "h2": e.controller.heading(2)
+                    default: e.controller.bulletList()
+                    }
+                }
+            }
+            apply()
+            if md.hasPrefix("> a") {
+                XCTAssertEqual(e.text, "a\n\nb\n", "a blank line among quoted ones doesn't stop the quote coming off")
+                continue
+            }
+            XCTAssertNotEqual(e.text, md, "\(style) on \(md.debugDescription)")
+            apply()
+            XCTAssertEqual(e.text, md, "\(style) on and off \(md.debugDescription)")
+        }
+        let tab = editor("\t```py\n        x = 1\n\t```\n")
+        defer { tab.close() }
+        tab.select(NSRange(location: 0, length: (tab.text as NSString).length - 1))
+        tab.event { tab.controller.quote() }
+        XCTAssertEqual(tab.text, "\t> ```py\n\t>     x = 1\n\t> ```\n", "the code's four columns past its fence stay")
+    }
+
     /// The fourth review: redo refolds on the next undo only an item it opened.
     func testUndoAfterRedoLeavesAnItemOpenedBeforeTheRedo() {
         let e = editor("- item\n    - child\n- next\n")
