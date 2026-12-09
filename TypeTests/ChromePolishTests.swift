@@ -174,6 +174,24 @@ final class ReviewFixTests: XCTestCase {
         }
     }
 
+    /// A "#" line inside a comment or a code block doesn't bound the stretch threads come from, so a
+    /// list commented out on a long page draws none.
+    func testThreadsLeaveCommentedOutListsAlone() {
+        var md = ""
+        for n in 0..<320 { md += "## Section \(n)\n\nSome text for \(n), long enough to fill the page out.\n\n" }
+        md += "<!--\n# Old draft\n- point\n    - sub point\n-->\n\n```\n# shell comment\n- not\n    - an item\n```\n\nend\n"
+        XCTAssertGreaterThan((md as NSString).length, TypeTextView.threadWindowLength)
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.spin(0.3)
+        let ns = md as NSString
+        for probe in ["- point", "- not"] {
+            let visible = NSRange(location: ns.range(of: probe).location, length: 20)
+            XCTAssertEqual(e.tv.threadItems(around: visible).filter { NSIntersectionRange($0.range, visible).length > 0 }.count,
+                           e.tv.blockMap.items.filter { NSIntersectionRange($0.range, visible).length > 0 }.count, probe)
+        }
+    }
+
     /// The page's undo of a board's edit leaves the caret where it was, not the board selected (a
     /// Backspace then would delete it).
     func testThePagesUndoOfABoardEditLeavesTheBoardUnselected() throws {

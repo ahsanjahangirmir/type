@@ -48,7 +48,10 @@ extension TypeTextView {
         // A heading as it is styled: one in a code block or a comment isn't, and a list item zoomed into,
         // styled as the title, doesn't start with "#".
         func isHeading(_ line: NSRange) -> Bool {
-            line.length > 0 && ns.character(at: line.location) == 0x23 && s.attribute(.typeHeading, at: line.location, effectiveRange: nil) != nil
+            guard line.length > 0, ns.character(at: line.location) == 0x23 else { return false }
+            let at = s.attributes(at: line.location, effectiveRange: nil)
+            // (A "#" line in a comment or a code block may keep a heading's styling under theirs.)
+            return at[.typeHeading] != nil && at[.typeComment] == nil && at[.typeCodeBlock] == nil && at[.typeCode] == nil
         }
         var start = ns.lineRange(for: NSRange(location: min(visible.location, ns.length - 1), length: 0)).location
         while start > 0, !isHeading(ns.lineRange(for: NSRange(location: start, length: 0))) {
