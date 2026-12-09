@@ -695,13 +695,17 @@ extension BlockMoveModelTests {
 
     func testASectionNudgesWhereNoSectionOfItsLevelIsBesideIt() {
         let md = "intro\n\n# A\n\nalpha\n\n## A1\n\ndeep\n\n# B\n\nbeta\n"
-        // Its parent's own text above it (it would take that text in).
+        // Its parent's own text above it (it never passes that alone), and no section before its parent to cross
+        // into: A is the first on the page. (Since the user chose crossing, the parent's text alone doesn't stop it.)
         XCTAssertNil(moved(md, "## A1", .up))
         XCTAssertEqual(planned(md, selection(md, "## A1"), .up)?.units, "## A1\n\ndeep", "it nudges whole")
         XCTAssertNotNil(planned(md, selection(md, "## A1"), .up))
         XCTAssertNil(planned(md, selection(md, "## A1"), .up)?.neighbour)
-        // A higher heading below it (it would leave its parent).
-        XCTAssertNil(moved(md, "## A1", .down))
+        // Below it, its parent's next sibling: it crosses into B, after B's own text. (It nudged here before; the
+        // user chose crossing into the neighbouring parent, as Workflowy does.)
+        XCTAssertEqual(moved(md, "## A1", .down)?.text, "intro\n\n# A\n\nalpha\n\n# B\n\nbeta\n\n## A1\n\ndeep\n")
+        // A heading above its parent's level below it: no sibling of the parent there, so it nudges (it would leave Part).
+        XCTAssertNil(moved("# Part\n\n## A\n\n### A1\n\n# Next\n", "### A1", .down))
         // The page's own text before its first heading, and the page's end.
         XCTAssertNil(moved(md, "# A", .up))
         XCTAssertEqual(planned(md, selection(md, "# A"), .up)?.units, "# A\n\nalpha\n\n## A1\n\ndeep")
@@ -759,6 +763,8 @@ extension BlockMoveModelTests {
         XCTAssertEqual(moved(md, selection(md, "## A2"), .up, limit: limit), "intro\n\n# A\n\nalpha\n\n## A2\n\ntwo\n\n## A1\n\none\n\n# B\n\nbeta\n")
         XCTAssertNil(moved(md, selection(md, "## A1"), .up, limit: limit))
         XCTAssertNil(moved(md, selection(md, "## A2"), .down, limit: limit))
+        // On the page, A2 crosses into B (the user's rule since this test was written): the zoom is what stops it.
+        XCTAssertEqual(moved(md, "## A2", .down)?.text, "intro\n\n# A\n\nalpha\n\n## A1\n\none\n\n# B\n\nbeta\n\n## A2\n\ntwo\n")
         // The section's own text and a subsection: on the page the section moves; zoomed into it, it nudges.
         let both = span(md, "alpha", "## A1")
         XCTAssertEqual(moved(md, both, .down)?.text, "intro\n\n# B\n\nbeta\n\n# A\n\nalpha\n\n## A1\n\none\n\n## A2\n\ntwo\n")
@@ -975,5 +981,376 @@ extension MoveFilm {
             best = max(best, run)
         }
         return CGFloat(best) * tv.visibleRect.width / CGFloat(image.width)
+    }
+}
+
+// MARK: - Crossing into the parent's sibling
+
+/// The user's decision after 8b6f80c (where a section nudged at the edge of its parent): at the first or last
+/// subsection of its parent, a section crosses into the parent's sibling, as Workflowy moves an item. Down, it
+/// becomes the first subsection of the parent's next sibling, after that one's own text; up, the last subsection
+/// of the parent's previous sibling, after everything in it, passing its own parent's heading and text as one.
+/// It keeps its level, and nudges where there is no such sibling or the crossing would skip a level.
+extension BlockMoveModelTests {
+    /// `md` moved with the caret at `at`, `direction`, is `expected`; the move back from there gives `md` again,
+    /// byte for byte.
+    private func assertCrosses(_ md: String, _ at: String, _ direction: BlockMover.Direction, _ expected: String,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        guard let there = moved(md, at, direction) else { return XCTFail("\(at) \(direction) nudged", file: file, line: line) }
+        XCTAssertEqual(there.text, expected, "\(at) \(direction)", file: file, line: line)
+        let back: BlockMover.Direction = direction == .up ? .down : .up
+        let returned = BlockMover.move(in: there.text, selection: there.move.selection, direction: back)
+            .map { (there.text as NSString).replacingCharacters(in: $0.range, with: $0.text) }
+        XCTAssertEqual(returned, md, "\(at) \(back) puts it back exactly", file: file, line: line)
+    }
+
+    func testTheLastSubsectionCrossesIntoTheNextParentAndBack() {
+        // The user's example: Chapter 2's own text stays with it, under its heading.
+        let md = "# Chapter 1\n\n## First\n\n## Last\n\n# Chapter 2\n\nintro 2\n\n## Other\n"
+        let crossed = "# Chapter 1\n\n## First\n\n# Chapter 2\n\nintro 2\n\n## Last\n\n## Other\n"
+        assertCrosses(md, "## Last", .down, crossed)
+        assertCrosses(crossed, "## Last", .up, md)
+        let ns = md as NSString
+        guard let down = moved(md, "## Last", .down)?.move, let up = moved(crossed, "## Last", .up)?.move else {
+            return XCTFail("it nudged")
+        }
+        XCTAssertEqual(ns.substring(with: down.oldMoved), "## Last")
+        XCTAssertEqual(ns.substring(with: down.oldNeighbour), "# Chapter 2\n\nintro 2", "it passes the next chapter's heading and text, as one")
+        XCTAssertEqual(down.selection, NSRange(location: (crossed as NSString).range(of: "## Last").location, length: 0),
+                       "the caret stays on its heading")
+        XCTAssertEqual((crossed as NSString).substring(with: up.oldNeighbour), "# Chapter 2\n\nintro 2",
+                       "up, it passes its own parent's heading and text, as one")
+    }
+
+    func testCrossingKeepsEveryBlankLineWhereItIs() {
+        let cases: [(String, String, BlockMover.Direction, String)] = [
+            // Written tight, as the user writes headings.
+            ("# Chapter 1\n## First\n## Last\nlast\n# Chapter 2\nintro 2\n## Other\n", "## Last", .down,
+             "# Chapter 1\n## First\n# Chapter 2\nintro 2\n## Last\nlast\n## Other\n"),
+            // Runs of blank lines, each kept where it is.
+            ("# Chapter 1\n\n\n## Last\n\nlast\n\n\n\n# Chapter 2\n\n\nintro 2\n\nmore\n\n\n## Other\n\n\n", "## Last", .down,
+             "# Chapter 1\n\n\n# Chapter 2\n\n\nintro 2\n\nmore\n\n\n\n## Last\n\nlast\n\n\n## Other\n\n\n"),
+            // At the page's end, without a last newline, into a chapter with no subsections.
+            ("# A\n## A1\ntext\n# B\nbeta", "## A1", .down, "# A\n# B\nbeta\n## A1\ntext"),
+            // A section carrying its own subsection, into a chapter with no text of its own.
+            ("# Chapter 1\n\n## Last\n\n### Deep\n\ndeep\n\n# Chapter 2\n\n## Other\n", "## Last", .down,
+             "# Chapter 1\n\n# Chapter 2\n\n## Last\n\n### Deep\n\ndeep\n\n## Other\n"),
+            // One level deeper, under the same book.
+            ("# Book\n\n## Part 1\n\n### a\n\n### b\n\n## Part 2\n\n### c\n", "### b", .down,
+             "# Book\n\n## Part 1\n\n### a\n\n## Part 2\n\n### b\n\n### c\n"),
+            // Up from a parent with no text of its own, into one with no subsections.
+            ("# A\n\nalpha\n\n# B\n\n## B1\n\nb1\n", "## B1", .up, "# A\n\nalpha\n\n## B1\n\nb1\n\n# B\n"),
+            // Up past the parent's heading and a long text of its own, after everything in the previous chapter.
+            ("# A\n\n## A1\n\n### A1a\n\nx\n\n# B\n\nb one\n\n- b two\n- b three\n\n## B1\n\nb1\n\n## B2\n", "## B1", .up,
+             "# A\n\n## A1\n\n### A1a\n\nx\n\n## B1\n\nb1\n\n# B\n\nb one\n\n- b two\n- b three\n\n## B2\n"),
+        ]
+        for (md, at, direction, expected) in cases { assertCrosses(md, at, direction, expected) }
+    }
+
+    func testSelectedSiblingSectionsCrossTogether() {
+        let md = "# Chapter 1\n\n## One\n\n## Two\n\ntwo\n\n## Three\n\n# Chapter 2\n\nintro 2\n\n## Other\n"
+        let crossed = "# Chapter 1\n\n## One\n\n# Chapter 2\n\nintro 2\n\n## Two\n\ntwo\n\n## Three\n\n## Other\n"
+        let down = moved(md, span(md, "## Two", "## Three"), .down)
+        XCTAssertEqual(down?.text, crossed, "Two and Three cross into Chapter 2 together")
+        XCTAssertEqual(down.map { ($0.text as NSString).substring(with: $0.move.selection) }, "## Two\n\ntwo\n\n## Three", "and stay selected")
+        let up = down.flatMap { moved($0.text, $0.move.selection, .up) }
+        XCTAssertEqual(up?.text, md, "and back, byte for byte")
+        // A selection from inside the first to inside the last lifts to both sections, as before.
+        XCTAssertEqual(moved(md, span(md, "two", "## Three"), .down)?.text, crossed)
+    }
+
+    func testCrossingNudgesWhereThereIsNoParentBesideIt() {
+        // The first chapter on the page (the page's own text above it) and the last.
+        let md = "intro\n\n# A\n\nalpha\n\n## A1\n\n# B\n\n## B1\n\nend\n"
+        XCTAssertNil(moved(md, "## A1", .up), "A is the first chapter: A1 nudges")
+        XCTAssertNil(moved(md, "## B1", .down), "B is the last: B1 nudges")
+        XCTAssertEqual(planned(md, selection(md, "## B1"), .down)?.units, "## B1\n\nend", "whole")
+        XCTAssertNil(planned(md, selection(md, "## B1"), .down)?.neighbour)
+        // A heading above the parent's level next to the parent: no sibling of it under the same heading.
+        let parts = "# Part 1\n\n## A\n\n### A1\n\n# Part 2\n\n## B\n\n### B1\n"
+        XCTAssertNil(moved(parts, "### A1", .down), "A is last in Part 1: A1 never leaves it")
+        XCTAssertNil(moved(parts, "### B1", .up), "B is first in Part 2: B1 never leaves it")
+        // A top-level section has no parent to cross out of.
+        XCTAssertNil(moved(md, "# A", .up))
+        XCTAssertNil(moved(md, "# B", .down))
+    }
+
+    /// A crossing with a skipped level at either end nudges. Where it lands, the section would sit beside a subsection
+    /// at another level, and take it in, go into it or sit deeper than its next sibling; where it leaves one at
+    /// another level, it couldn't cross back. Its level never changes.
+    func testCrossingNudgesRatherThanSkipALevel() {
+        XCTAssertNil(moved("# A\n\n## A1\n\n# B\n\nintro\n\n### odd\n\n## B1\n", "## A1", .down), "it would take in B's ### odd")
+        XCTAssertNil(moved("# A\n\n### a\n\n# B\n\n## B1\n", "### a", .down), "it would sit deeper than B1, its next sibling")
+        XCTAssertNil(moved("# A\n\n### odd\n\n# B\n\n## B1\n", "## B1", .up), "A's last subsection is deeper than it")
+        XCTAssertNil(moved("# A\n\n## A1\n\n# B\n\n### b\n", "### b", .up), "it would go into A1")
+        // Under its parent, a deeper section before its first sibling isn't its sibling (as before): it nudges.
+        let skipped = "# P\n\n### X\n\nx\n\n## Y\n\ny\n\n# Q\n\n## Z\n"
+        XCTAssertNil(moved(skipped, "### X", .down), "Y, not X, is P's last subsection")
+        XCTAssertNil(moved(skipped, "## Y", .up), "X, not Y, is P's first")
+        XCTAssertNil(moved(skipped, "## Y", .down), "leaving X, deeper, behind, it couldn't come back up past it")
+        // Beside subsections at its own level, or where there are none, nothing skips that didn't before.
+        assertCrosses("# A\n\n### a\n\n# B\n\n### b\n", "### a", .down, "# A\n\n# B\n\n### a\n\n### b\n")
+        assertCrosses("# A\n\n### a\n\n# B\n\nbeta\n", "### a", .down, "# A\n\n# B\n\nbeta\n\n### a\n")
+        assertCrosses(skipped, "## Z", .up, "# P\n\n### X\n\nx\n\n## Y\n\ny\n\n## Z\n\n# Q\n")
+    }
+
+    func testAFoldedSectionCrossesLikeAnUnfoldedOne() {
+        let md = "# Chapter 1\n\n## Last\n\nlast\n\n### Deep\n\ndeep\n\n# Chapter 2\n\nintro 2\n\n## Other\n"
+        let crossed = "# Chapter 1\n\n# Chapter 2\n\nintro 2\n\n## Last\n\nlast\n\n### Deep\n\ndeep\n\n## Other\n"
+        let ns = md as NSString, cs = crossed as NSString
+        let last = ns.range(of: "## Last").location, deep = ns.range(of: "### Deep").location
+        for folded in [Set([last]), [deep], [last, deep]] {
+            guard let down = moved(md, "## Last", .down, folded: folded) else { XCTFail("folded \(folded) nudged"); continue }
+            XCTAssertEqual(down.text, crossed, "folded \(folded)")
+            XCTAssertEqual(down.move.map(last), cs.range(of: "## Last").location, "its fold follows it")
+            XCTAssertEqual(down.move.map(deep), cs.range(of: "### Deep").location, "and the one inside it")
+            let back = moved(crossed, NSRange(location: cs.range(of: "## Last").location, length: 0), .up,
+                             folded: Set(folded.map { down.move.map($0) }))
+            XCTAssertEqual(back?.text, md, "folded \(folded), back up")
+        }
+        // A folded parent beside it is passed as its heading and text all the same (its fold opens in the editor).
+        let chapter2 = ns.range(of: "# Chapter 2").location
+        XCTAssertEqual(moved(md, "## Last", .down, folded: [chapter2])?.text, crossed)
+    }
+
+    func testInAZoomedSectionCrossingKeepsInsideIt() {
+        let md = "intro\n\n# Book\n\n## Part 1\n\n### a\n\n### b\n\n## Part 2\n\ntext 2\n\n### c\n\n# Other\n"
+        let ns = md as NSString
+        let heading = ns.lineRange(for: NSRange(location: ns.range(of: "# Book").location, length: 0))
+        let limit = NSRange(location: NSMaxRange(heading), length: ns.range(of: "# Other").location - NSMaxRange(heading))
+        // Inside the zoom, a sub-subsection crosses between its subsections.
+        let crossed = "intro\n\n# Book\n\n## Part 1\n\n### a\n\n## Part 2\n\ntext 2\n\n### b\n\n### c\n\n# Other\n"
+        XCTAssertEqual(moved(md, selection(md, "### b"), .down, limit: limit), crossed)
+        XCTAssertEqual(moved(crossed, selection(crossed, "### b"), .up, limit: limit), md)
+        // A subsection never crosses out of the zoomed section; on the page, Part 2 crosses into Other.
+        XCTAssertNil(moved(md, selection(md, "## Part 2"), .down, limit: limit))
+        XCTAssertEqual(moved(md, "## Part 2", .down)?.text, "intro\n\n# Book\n\n## Part 1\n\n### a\n\n### b\n\n# Other\n\n## Part 2\n\ntext 2\n\n### c\n")
+        XCTAssertNil(moved(md, selection(md, "## Part 1"), .up, limit: limit))
+        XCTAssertEqual(planned(md, selection(md, "## Part 1"), .up, limit: limit)?.units, "## Part 1\n\n### a\n\n### b", "it nudges whole")
+    }
+
+    /// Paragraphs and list items still pass a heading as its line, stepping into or out of its section.
+    func testParagraphsAndListsStillPassHeadingsAsLines() {
+        let md = "# Chapter 1\n\n## Last\n\nlast text\n\n- a\n- b\n\n# Chapter 2\n\nintro 2\n\n## Other\n"
+        XCTAssertEqual(moved(md, "- a", length: 7, .down)?.text, "# Chapter 1\n\n## Last\n\nlast text\n\n# Chapter 2\n\n- a\n- b\n\nintro 2\n\n## Other\n",
+                       "the whole list passes Chapter 2's heading line")
+        XCTAssertEqual(moved(md, "intro 2", .up)?.text, "# Chapter 1\n\n## Last\n\nlast text\n\n- a\n- b\n\nintro 2\n\n# Chapter 2\n\n## Other\n",
+                       "a chapter's text passes its heading line")
+        XCTAssertEqual(moved(md, "last text", .down)?.text, "# Chapter 1\n\n## Last\n\n- a\n- b\n\nlast text\n\n# Chapter 2\n\nintro 2\n\n## Other\n")
+        XCTAssertNil(moved(md, "- b", .down), "the last item stays in its list")
+        XCTAssertNil(moved(md, "- a", .up), "and the first")
+    }
+}
+
+// MARK: Crossing in the editor
+
+extension BlockMoveEditorTests {
+    private func settled(_ md: String) -> LiveEditor {
+        let e = LiveEditor(md)
+        e.spin(0.5)   // LiveEditor binds `.constant(text)`: an edit before its first update would be put back
+        return e
+    }
+
+    /// What each fold hides, in order of the folds.
+    private func hides(_ e: LiveEditor) -> [String] {
+        e.tv.outlining.folds.sorted().map { a in e.tv.foldedRange(at: a).map { (e.text as NSString).substring(with: $0) } ?? "?" }
+    }
+
+    /// A crossing section carries its folds closed, hiding the same lines; undo and redo are one step each.
+    func testASectionCrossesWithItsFoldsAndUndoesInOneStep() {
+        let md = "# Chapter 1\n\n## First\n\none\n\n## Last\n\n- item\n    - child\n\n### Deep\n\ndeep text\n\n# Chapter 2\n\nintro 2\n\n## Other\n\nother\n"
+        let crossed = "# Chapter 1\n\n## First\n\none\n\n# Chapter 2\n\nintro 2\n\n## Last\n\n- item\n    - child\n\n### Deep\n\ndeep text\n\n## Other\n\nother\n"
+        let e = settled(md)
+        defer { e.close() }
+        let tv = e.tv, um = tv.undoManager!
+        tv.fold(at("- item", in: e), animated: false)
+        tv.fold(at("### Deep", in: e), animated: false)
+        e.spin(0.1)
+        let hidden = hides(e)
+        XCTAssertEqual(hidden, ["    - child\n", "\ndeep text\n"])
+        e.caret(at: at("## Last", in: e))
+        let offset = tv.selectedRange().location - at("## Last", in: e)
+        XCTAssertTrue(step(e) { tv.moveBlocks(.down) })
+        XCTAssertEqual(e.text, crossed)
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: at("## Last", in: e) + offset, length: 0), "the caret stays on its heading")
+        XCTAssertEqual(tv.outlining.folds, [at("- item", in: e), at("### Deep", in: e)], "both folds stay closed")
+        XCTAssertEqual(hides(e), hidden, "hiding the same lines")
+        XCTAssertFalse(tv.isCollapsed(at("intro 2", in: e)))
+        XCTAssertFalse(tv.isCollapsed(at("## Last", in: e)))
+        um.undo(); tv.finishOutlineMotion()
+        XCTAssertEqual(e.text, md, "one undo")
+        XCTAssertEqual(tv.outlining.folds, [at("- item", in: e), at("### Deep", in: e)])
+        XCTAssertEqual(hides(e), hidden)
+        um.redo(); tv.finishOutlineMotion()
+        XCTAssertEqual(e.text, crossed, "one redo")
+        XCTAssertEqual(hides(e), hidden)
+        // Folded itself, it crosses back up, its folds inside it as they were.
+        tv.fold(at("## Last", in: e), animated: false)
+        e.spin(0.1)
+        e.caret(at: at("## Last", in: e))
+        XCTAssertTrue(step(e) { tv.moveBlocks(.up) })
+        XCTAssertEqual(e.text, md, "back, byte for byte")
+        XCTAssertTrue(tv.isFolded(at("## Last", in: e)), "still folded")
+        XCTAssertEqual(tv.outlining.folds, [at("## Last", in: e), at("- item", in: e), at("### Deep", in: e)])
+        XCTAssertTrue(tv.isCollapsed(at("deep text", in: e)))
+        XCTAssertFalse(tv.isCollapsed(at("## First", in: e)))
+        um.undo(); tv.finishOutlineMotion()
+        XCTAssertEqual(e.text, crossed)
+        XCTAssertTrue(tv.isFolded(at("## Last", in: e)))
+    }
+
+    /// Crossing into a folded chapter opens it, so the section stays in sight; undo folds it again.
+    func testCrossingIntoAFoldedParentOpensIt() {
+        for (md, caret, direction, crossed, folded) in [
+            ("# Chapter 1\n\n## Last\n\nlast\n\n# Chapter 2\n\nintro 2\n\n## Other\n", "## Last", BlockMover.Direction.down,
+             "# Chapter 1\n\n# Chapter 2\n\nintro 2\n\n## Last\n\nlast\n\n## Other\n", "# Chapter 2"),
+            ("# Chapter 1\n\n## First\n\n# Chapter 2\n\nintro 2\n\n## Last\n\nlast\n\n## Other\n", "## Last", .up,
+             "# Chapter 1\n\n## First\n\n## Last\n\nlast\n\n# Chapter 2\n\nintro 2\n\n## Other\n", "# Chapter 1"),
+        ] {
+            let e = settled(md)
+            defer { e.close() }
+            let tv = e.tv
+            tv.fold(at(folded, in: e), animated: false)
+            e.spin(0.1)
+            e.caret(at: at(caret, in: e))
+            XCTAssertTrue(step(e) { tv.moveBlocks(direction) }, "\(direction)")
+            XCTAssertEqual(e.text, crossed)
+            XCTAssertFalse(tv.isFolded(at(folded, in: e)), "\(folded) opens")
+            XCTAssertFalse(tv.isCollapsed(at("last", in: e)), "the section stays in sight")
+            tv.undoManager!.undo(); tv.finishOutlineMotion()
+            XCTAssertEqual(e.text, md)
+            XCTAssertTrue(tv.isFolded(at(folded, in: e)), "undo folds \(folded) again")
+        }
+    }
+
+    /// Zoomed into a section, subsections never cross out of it, its sub-subsections cross between them, and the
+    /// zoom keeps all of the section (a crossing that reaches the zoom's last line too), through undo.
+    func testCrossingStaysInsideTheZoomAndTheZoomKeepsItsSection() {
+        let md = "intro\n\n# Book\n\n## Part 1\n\n### a\n\n### b\n\n## Part 2\n\ntext 2\n\n### c\n\n# Other\n\nother\n"
+        let e = settled(md)
+        defer { e.close() }
+        let tv = e.tv
+        XCTAssertTrue(tv.zoom(into: at("# Book", in: e), animated: false))
+        e.spin(0.5)
+        /// The zoom holds all of Book, from its heading to the next chapter's.
+        func holdsBook(_ message: String, line: UInt = #line) {
+            let ns = e.text as NSString
+            let book = NSRange(location: at("# Book", in: e), length: at("# Other", in: e) - at("# Book", in: e))
+            XCTAssertEqual(tv.zoomedRange.map { ns.substring(with: $0) }, ns.substring(with: book), message, line: line)
+        }
+        holdsBook("zoomed")
+        e.caret(at: at("### b", in: e))
+        XCTAssertTrue(step(e) { tv.moveBlocks(.down) })
+        XCTAssertEqual(e.text, "intro\n\n# Book\n\n## Part 1\n\n### a\n\n## Part 2\n\ntext 2\n\n### b\n\n### c\n\n# Other\n\nother\n")
+        holdsBook("b crossed into Part 2")
+        XCTAssertTrue(step(e) { tv.moveBlocks(.up) })
+        XCTAssertEqual(e.text, md, "and back")
+        holdsBook("b crossed back")
+        // c is the zoom's last line: crossing up, the edit reaches the zoom's end.
+        e.caret(at: at("### c", in: e))
+        XCTAssertTrue(step(e) { tv.moveBlocks(.up) })
+        let crossed = "intro\n\n# Book\n\n## Part 1\n\n### a\n\n### b\n\n### c\n\n## Part 2\n\ntext 2\n\n# Other\n\nother\n"
+        XCTAssertEqual(e.text, crossed)
+        holdsBook("c crossed into Part 1")
+        // Book's subsections never cross out of it.
+        e.caret(at: at("## Part 2", in: e))
+        XCTAssertFalse(step(e) { tv.moveBlocks(.down) }, "Part 2 would leave the zoom: it nudges")
+        e.caret(at: at("## Part 1", in: e))
+        XCTAssertFalse(step(e) { tv.moveBlocks(.up) }, "Part 1 too")
+        XCTAssertEqual(e.text, crossed)
+        holdsBook("after the nudges")
+        // (Each nudge left an empty group behind, from `step`: undo goes on until the text changes.)
+        let um = tv.undoManager!
+        while e.text == crossed && um.canUndo { um.undo(); tv.finishOutlineMotion() }
+        XCTAssertEqual(e.text, md)
+        holdsBook("undone")
+        while um.canUndo { um.undo(); tv.finishOutlineMotion() }
+        XCTAssertEqual(e.text, md)
+        holdsBook("all undone")
+    }
+}
+
+// MARK: Crossing on film
+
+extension BlockMoveFilmTests {
+    /// Crossing into the next chapter and back: the first frame is the page as it was and the last the page as it
+    /// is, to the pixel, in the user's own setting and the system font, light and dark.
+    func testEveryCrossingSlideLandsExactly() {
+        let md = "Opening paragraph.\n\n# Chapter 1\n\n## First\n\nFirst text.\n\n## Last\n\n"
+            + "A paragraph long enough to wrap onto a second line at this width, with words and more words, still going on.\n\n"
+            + "- a list\n    - nested\n\n# Chapter 2\n\nIntro two.\n\n> a quote\n\n## Other\n\nOther text.\n"
+        let crossed = "Opening paragraph.\n\n# Chapter 1\n\n## First\n\nFirst text.\n\n# Chapter 2\n\nIntro two.\n\n> a quote\n\n## Last\n\n"
+            + "A paragraph long enough to wrap onto a second line at this width, with words and more words, still going on.\n\n"
+            + "- a list\n    - nested\n\n## Other\n\nOther text.\n"
+        XCTAssertEqual(BlockMover.move(in: md, selection: NSRange(location: (md as NSString).range(of: "## Last").location, length: 0),
+                                       direction: .down).map { (md as NSString).replacingCharacters(in: $0.range, with: $0.text) }, crossed)
+        let fonts: [(String, (inout EditorConfig) -> Void)] = [
+            ("founders", { c in
+                c.fontChoice = .custom; c.customFontFamily = "Founders Grotesk"; c.fontSize = 14; c.lineHeight = 1.2
+                c.headingFamily = "Financier Text VF"; c.codeFamily = "Venice Mono"; c.theme = .ink
+            }),
+            ("sf", { c in c.fontChoice = .sans; c.fontSize = 16 }),
+        ]
+        var failures: [String] = []
+        for (font, configure) in fonts {
+            for dark in [false, true] {
+                for (page, dir) in [(md, BlockMover.Direction.down), (crossed, .up)] {
+                    let r = MoveFilm.run(page, caret: "## Last", dir, dark: dark, configure: configure)
+                    if r.start != 0 || r.end != 0 { failures.append("\(font)\(dark ? "-dark" : "") \(dir): start \(r.start) end \(r.end)") }
+                }
+            }
+        }
+        XCTAssertEqual(failures, [], "the first frame is the page as it was and the last the page as it is")
+    }
+
+    /// A section taller than the window crosses into the next chapter and back without a jump.
+    func testATallSectionCrossesWithoutAJump() {
+        let head = "Opening paragraph.\n\n# Chapter 1\n\n## First\n\nFirst text.\n\n"
+        let last = "## Last\n\n" + Self.paragraphs("Long", 30) + "\n\n"
+        let next = "# Chapter 2\n\nIntro two.\n\n"
+        let tail = "## Other\n\n" + Self.paragraphs("Closing", 12) + "\n"
+        assertTallMoveFilms(head + last + next + tail, caret: "## Last", .down, scrolls: false)
+        assertTallMoveFilms(head + next + last + tail, caret: "## Last", .up, scrolls: false)
+    }
+
+    /// A short section crossing past a chapter whose own text is screens tall: the page glides the whole way, both
+    /// ways, and lands the section where the page shows it. Going down, the section was measured before the text it
+    /// passed was laid out, at a place guessed 1741 pt short: the page scrolled to the guess and the section, landing
+    /// there, then showed screens below (the same for a short section passing a tall sibling, since 8b6f80c).
+    func testAShortSectionCrossingPastATallChapterGlides() {
+        let head = "# Chapter 1\n\n## First\n\nFirst text.\n\n"
+        let last = "## Last\n\nA short section.\n\n"
+        let next = "# Chapter 2\n\n" + Self.paragraphs("Intro", 80) + "\n\n"
+        let tail = "## Other\n\n" + Self.paragraphs("Closing", 12) + "\n"
+        assertTallMoveFilms(head + last + next + tail, caret: "## Last", .down, scrolls: true)
+        assertTallMoveFilms(head + next + last + tail, caret: "## Last", .up, scrollTo: "## Last", above: 300, scrolls: true)
+        let sibling = "## Big\n\n" + Self.paragraphs("Big", 80) + "\n\n"
+        assertTallMoveFilms(head + last + sibling + tail, caret: "## Last", .down, scrolls: true)
+    }
+
+    /// A held key carries a section across chapters and past their subsections with no seam between presses.
+    func testAHeldKeyCarriesASectionAcrossChapters() {
+        let md = "# One\n\n## Moving\n\nmoving text\n\n# Two\n\ntwo text\n\n## Two a\n\n# Three\n\nthree text\n\n## Three a\n\nend\n"
+        // Four presses: into Two, past Two a, into Three, past Three a (and the same up, from Three a).
+        for (caret, dir, landed) in [
+            ("## Moving", BlockMover.Direction.down,
+             "# One\n\n# Two\n\ntwo text\n\n## Two a\n\n# Three\n\nthree text\n\n## Three a\n\nend\n\n## Moving\n\nmoving text\n"),
+            ("## Three a", .up,
+             "# One\n\n## Three a\n\nend\n\n## Moving\n\nmoving text\n\n# Two\n\ntwo text\n\n## Two a\n\n# Three\n\nthree text\n"),
+        ] {
+            var text = md, selection = NSRange(location: (md as NSString).range(of: caret).location, length: 0)
+            for _ in 0..<4 {
+                guard let m = BlockMover.move(in: text, selection: selection, direction: dir) else { break }
+                text = (text as NSString).replacingCharacters(in: m.range, with: m.text)
+                selection = m.selection
+            }
+            XCTAssertEqual(text, landed, "\(caret) \(dir)")
+        }
+        for (caret, dir, interval) in [("## Moving", BlockMover.Direction.down, 0.052), ("## Three a", .up, 0.033)] {
+            let r = MoveFilm.held(md, caret: caret, dir, count: 4, interval: interval, select: 0)
+            XCTAssertEqual(r.seams, [0, 0, 0, 0], "\(caret): the first frame of each press is the last of the one before")
+            XCTAssertEqual(r.end, 0, "\(caret): the last lands on the text")
+            XCTAssertTrue(r.applied, "\(caret): every press moves once, in order")
+        }
     }
 }
