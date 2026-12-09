@@ -14,7 +14,12 @@ extension TypeTextView {
         guard let s = textStorage, line.length > 0, line.location < s.length else { return line.location }
         for key in [NSAttributedString.Key.typeCodeBlock, .typeAtomic, .typeTable]
         where s.attribute(key, at: line.location, effectiveRange: nil) != nil { return line.location }
-        return line.location + InlineFormatter.contentStart(of: (string as NSString).substring(with: line))
+        var start = line.location + InlineFormatter.contentStart(of: (string as NSString).substring(with: line))
+        // The hidden indentation of a line nested under a list item (see MarkdownStyler+Outline).
+        let ns = string as NSString
+        while start < NSMaxRange(line), ns.character(at: start) == 32 || ns.character(at: start) == 9,
+              s.attribute(.typeHiddenPrefix, at: start, effectiveRange: nil) != nil { start += 1 }
+        return start
     }
 
     /// Images, dividers, code fences and table rows: drawn as a unit, never cut.
@@ -96,6 +101,11 @@ extension TypeTextView {
             for i in max(0, lo - 1)...hi where ns.character(at: i) == 92 && isEscapeBackslash(i) {
                 if del.contains(i + 1) { del.insert(i) } else { del.remove(i) }
             }
+        }
+        // The heading or list item zoomed into keeps its prefix: the zoom shows it, as the title.
+        if let zoom = outlining.zoom, zoom.location < ns.length {
+            let title = contentLineRange(at: zoom.location)
+            del.remove(integersIn: title.location..<max(title.location, blockPrefixEnd(of: title)))
         }
         return del
     }

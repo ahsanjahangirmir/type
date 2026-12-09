@@ -19,7 +19,7 @@ struct OutlineCommands: Commands {
             }
             Divider()
             Group {
-                Button("Zoom Into Section") { editor?.zoomIntoSectionAtCaret() }
+                Button("Zoom Into Item or Section") { editor?.zoomIntoSectionAtCaret() }
                     .keyboardShortcut(.return, modifiers: [.command, .option])
                 Button("Show Whole Page") { editor?.zoomOut() }
                     .disabled(editor?.isZoomed != true)

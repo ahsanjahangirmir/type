@@ -441,12 +441,16 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if selector == #selector(insertNewline(_:)), newlineBeforeHeading() { return }
         if selector == #selector(insertNewline(_:)), newlineInLinkLabel() { return }
         if selector == #selector(insertNewline(_:)), newlineInComment() { return }
+        if selector == #selector(insertNewline(_:)), newlineInZoomedItem() { return }
+        if selector == #selector(insertTab(_:)), indentInZoomedItem(outdent: false) { return }
+        if selector == #selector(insertBacktab(_:)), indentInZoomedItem(outdent: true) { return }
         if selector == #selector(insertTab(_:)), moveToTableCell(forward: true) { return }
         if selector == #selector(insertBacktab(_:)), moveToTableCell(forward: false) { return }
         if selector == #selector(insertNewline(_:)), breakLineOutsideSpans(continuingList: { [self] closers, openers in
-            config?.continueLists == true && continueListOnNewline(closers: closers, openers: openers)
+            config?.continueLists == true && continueListOnNewline(closers: closers, openers: openers) || continueNoteOnNewline(openers: openers)
         }) { return }
         if selector == #selector(insertNewline(_:)), config?.continueLists == true, continueListOnNewline() { return }
+        if selector == #selector(insertNewline(_:)), continueNoteOnNewline() { return }
         if selector == #selector(insertTab(_:)), indentListItem(outdent: false) { return }
         if selector == #selector(insertBacktab(_:)), indentListItem(outdent: true) { return }
         super.doCommand(by: selector)
@@ -1101,12 +1105,23 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         return action
     }
 
-    /// A collapsed line (see TypeTextView+Collapse) takes no room.
+    /// A collapsed line (see TypeTextView+Collapse) takes no room; the first line a zoom shows has none above it.
     func layoutManager(_ layoutManager: NSLayoutManager, shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
                        lineFragmentUsedRect: UnsafeMutablePointer<NSRect>, baselineOffset: UnsafeMutablePointer<CGFloat>,
                        in textContainer: NSTextContainer, forGlyphRange glyphRange: NSRange) -> Bool {
         guard glyphRange.length > 0 else { return false }
         let chars = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        if chars.location == outlining.zoom?.location, chars.location > 0 {
+            // The first line a zoom shows tops the page: no paragraph spacing above it. (TextKit leaves
+            // it out after the collapsed lines at first, but adds it when it lays the page out again, as
+            // when the window is resized, and the title would drop.)
+            let above = lineFragmentUsedRect.pointee.minY - lineFragmentRect.pointee.minY
+            guard above > 0 else { return false }
+            lineFragmentRect.pointee.size.height -= above
+            lineFragmentUsedRect.pointee.origin.y -= above
+            baselineOffset.pointee -= above
+            return true
+        }
         guard chars.length > 0, isCollapsed(chars.location), isCollapsed(NSMaxRange(chars) - 1) else { return false }
         lineFragmentRect.pointee.size.height = 0
         lineFragmentUsedRect.pointee.size.height = 0
@@ -1165,7 +1180,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             var loc = r.location
             let ns = string as NSString
             let lineStart = ns.lineRange(for: NSRange(location: min(loc, ns.length), length: 0)).location
-            if isHiddenPrefix(loc) && (loc == lineStart || !isHiddenPrefix(loc - 1)) {
+            // (Left onto a one-character prefix, as a tab nesting a line under a list item, goes on
+            // to the line above, below.)
+            if isHiddenPrefix(loc) && (loc == lineStart || !isHiddenPrefix(loc - 1)) && !(steppingByCharacter && loc < old) {
                 // Never type in front of a hidden heading / quote / checklist prefix.
                 while isHiddenPrefix(loc) { loc += 1 }
             } else if isHidden(loc) && isHidden(loc - 1) {
@@ -1448,6 +1465,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if deleteSelectedAtomicLine(sel) { return }
         if deleteKeepingTables(sel) { return }
         if sel.length > 0, needsVisibleDeletion(sel) { deleteVisible(sel); return }
+        if sel.length == 0, backspaceInZoom(at: sel.location) { return }
         if sel.length == 0, removeLinePrefix(at: sel.location) { return }
         if sel.length == 0, backspaceInComment(at: sel.location) { return }
         if sel.length == 0, backspaceAfterBoard(at: sel.location) { return }
@@ -1566,7 +1584,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
         let loc = lm.location(forGlyphAt: g)
         let font = (textStorage?.attribute(.font, at: index, effectiveRange: nil) as? NSFont) ?? .systemFont(ofSize: config.fontSize)
-        let size = (config.fontSize * 0.95).rounded()
+        let size = MarkdownStyler.taskBoxSide(bodySize: config.fontSize, font: font)
         let baseline = frag.minY + loc.y
         let midY = baseline - font.capHeight / 2
         let rect = NSRect(x: frag.minX + loc.x + textContainerOrigin.x, y: midY - size / 2 + textContainerOrigin.y, width: size, height: size)
@@ -1635,6 +1653,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             guard let table = tableBlock(at: run.location), !isCollapsed(table.location), drawnTables.insert(table.location).inserted else { continue }
             drawTableGrid(table)
         }
+
+        // The threads from list items down to what is nested under them
+        drawListThreads(in: visible, rect: rect)
 
         // Checkboxes
         for (range, value) in attributeRuns(.typeTaskBox, in: visible) where !isCollapsed(range.location) {
@@ -1834,8 +1855,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 if prefix > 0 { normalized = (normalized as NSString).substring(from: prefix) }
             }
         }
-        let inserted = raw != nil && !inCell && !intoCode ? normalized
+        var inserted = raw != nil && !inCell && !intoCode ? normalized
             : intoCode || inCell ? literalText(normalized, replacing: range) : literalKeepingDiagrams(normalized, replacing: range)
+        if !inCell { inserted = pastedIntoZoomedItem(inserted, at: range.location) }
         replace(range, with: inserted, caret: range.location + (inserted as NSString).length)
         return true
     }
@@ -2007,6 +2029,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                                        withinSelectedCharacterRange: NSRange(location: loc, length: 0), in: tc, rectCount: &count),
               count > 0 else { return nil }
         let native = rects[0]
+        var x = native.minX
         var baseline: CGFloat
         // TextKit puts an empty line's newline at the bottom of the line, not on its baseline; the caret
         // goes where the first character typed there will sit (the font's baseline in a full line).
@@ -2025,9 +2048,16 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 // Short lines: center the caret on the line.
                 baseline = used.midY + (ascent - descent) / 2
             }
+            // A line of nothing but hidden characters (an empty heading, a blank line under a list
+            // item): TextKit gives them a point of width and ends the line after it. The caret goes
+            // where typing starts.
+            if loc < len, ns.character(at: loc) == 10, used.width <= 1, native.minX > used.minX,
+               (contentLineRange(at: loc).location..<loc).allSatisfy({ isHidden($0) }) {
+                x = used.minX
+            }
         }
         let width: CGFloat = 2
-        return NSRect(x: native.minX - tableFill(before: loc) - width / 2 + textContainerOrigin.x, y: baseline - ascent + textContainerOrigin.y,
+        return NSRect(x: x - tableFill(before: loc) - width / 2 + textContainerOrigin.x, y: baseline - ascent + textContainerOrigin.y,
                       width: width, height: ascent + descent)
     }
 
@@ -2125,6 +2155,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         }
         if let baseline, !healingSuspended { healLine(afterEditWithStrays: baseline) }
         if let blockBefore, programmaticDepth == 0 || userEditDepth > 0 { keepNewBlockSyntaxLiteral(wasBlock: blockBefore) }
+        keepWritingInZoomedItem()
 
     }
 

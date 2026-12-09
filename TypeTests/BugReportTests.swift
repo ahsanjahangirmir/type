@@ -376,8 +376,12 @@ final class BugReportTests: XCTestCase {
         XCTAssertFalse(e.tv.outlining.bulletHalo.isShown, "a checkbox ticks; it doesn't zoom")
         let one = anchor(e, "- one")
         XCTAssertTrue(e.tv.zoom(into: one, animated: false))
-        let ring = try XCTUnwrap(e.tv.foldedBulletRingRect(one))
-        XCTAssertNil(e.tv.bulletAnchor(at: NSPoint(x: ring.ink.midX, y: ring.ink.midY)), "the zoomed item's bullet does nothing")
+        // Zoomed into, the item is drawn as the title, without its bullet: where it was does nothing.
+        XCTAssertNil(e.tv.foldedBulletRingRect(one), "the title shows no bullet")
+        let lm = try XCTUnwrap(e.tv.layoutManager)
+        let frag = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: one), effectiveRange: nil)
+        let start = NSPoint(x: frag.minX + e.tv.textContainerOrigin.x + 4, y: frag.midY + e.tv.textContainerOrigin.y)
+        XCTAssertNil(e.tv.bulletAnchor(at: start), "the zoomed item's bullet does nothing")
     }
 
     /// The halo goes at once when the text changes, scrolls or zooms under it (the bullet it was

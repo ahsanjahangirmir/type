@@ -61,6 +61,11 @@ struct EditorTextView: NSViewRepresentable {
         }
         coordinator.styler.diagramSize = { [weak tv] code in tv?.diagramDisplaySize(for: code) ?? .zero }
         coordinator.styler.diagramShowsCode = { [weak tv] location in tv?.diagramShowingCode == location }
+        coordinator.styler.listZoom = { [weak tv] in MainActor.assumeIsolated { tv?.listZoomStyle() } }
+        tv.outlining.restyle = { [weak tv, weak coordinator] range in
+            guard let tv, let coordinator else { return }
+            coordinator.restyle(tv, range: range)
+        }
         tv.onDiagramRestyle = { [weak tv, weak coordinator] in
             guard let tv, let coordinator else { return }
             coordinator.restyle(tv, range: nil)
