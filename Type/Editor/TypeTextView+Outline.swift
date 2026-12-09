@@ -610,7 +610,7 @@ extension TypeTextView {
         outlining.hidden = hidden
         outlining.folds = folds
         if !folds.isEmpty { startOutlineTracking() }
-        outlining.onOutlineEdit?(lines)
+        outlining.onOutlineEdit?(written.lines)
         refreshOutline()
         setSelectedRange(selection)
         // Zoomed out by the edit (undoing a move made outside the zoom): what changed comes into sight.
