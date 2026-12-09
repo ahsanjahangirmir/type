@@ -364,6 +364,33 @@ final class FoldingTests: XCTestCase {
         XCTAssertEqual(hidden("## A", e), "text\nhi\n")
     }
 
+    /// A fold that hides less than its section (lines were written below it since) stays folded through
+    /// a move elsewhere on the page and through that move's undo, hiding exactly its lines.
+    func testAFoldKeepsToItsLinesThroughAMoveElsewhere() {
+        let e = RegressionEditor("one\n\ntwo\n\n## A\ntext\n\n## B\n")
+        defer { e.close() }
+        fold("## A", e)
+        e.caret(at("\n\n## B", e) + 1)
+        e.type("hi")
+        settle(e)
+        XCTAssertEqual(e.text, "one\n\ntwo\n\n## A\ntext\nhi\n## B\n")
+        XCTAssertEqual(hidden("## A", e), "text\n")
+
+        e.caret(0)
+        e.event { XCTAssertTrue(e.tv.moveBlocks(.down)) }
+        e.tv.finishOutlineMotion()
+        settle(e)
+        XCTAssertEqual(e.text, "two\n\none\n\n## A\ntext\nhi\n## B\n")
+        XCTAssertEqual(hidden("## A", e), "text\n", "a move elsewhere leaves the fold closed, hiding the same lines")
+        XCTAssertTrue(shown("hi", e), "what was written below it still shows")
+
+        e.undo.undo()
+        e.tv.finishOutlineMotion()
+        settle(e)
+        XCTAssertEqual(e.text, "one\n\ntwo\n\n## A\ntext\nhi\n## B\n")
+        XCTAssertEqual(hidden("## A", e), "text\n", "and so does its undo")
+    }
+
     func testLeftArrowFromTheNextItemStopsAtTheEndOfTheFoldedLine() {
         for page in ["- a\n    - x\n- b\n", "## A\ntext\n## B\n", "- a\n    - x\n    - y\n- [ ] b\n"] {
             let e = RegressionEditor(page)

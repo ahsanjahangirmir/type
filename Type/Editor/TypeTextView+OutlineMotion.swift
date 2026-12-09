@@ -52,7 +52,7 @@ extension TypeTextView {
             let going = overlay.slice(before, top: y0, height: max(0, min(pixel(travel + carry), h - y0)))
             overlay.fade(going, from: 1, to: 0, duration: 0.18)
             let below = overlay.slice(after, top: y0, height: h - y0, background: pageColor)
-            overlay.slide(below, fromTop: y0 + travel + carry, toTop: y0, spring: spring)
+            overlay.slide(below, fromTop: y0 + travel, toTop: y0, spring: spring, carry: carry)
             overlay.sliding = (below, y0)
         } else {
             let coming = overlay.slice(after, top: y0, height: min(travel, h - y0))
@@ -284,13 +284,16 @@ final class OutlineMotionView: NSView {
         return l
     }
 
-    func slide(_ l: CALayer, fromTop: CGFloat, toTop: CGFloat, spring: CASpringAnimation) {
-        guard fromTop.isFinite, toTop.isFinite else { l.isHidden = true; return }
+    /// Slides `l` from `fromTop` to `toTop`, both on the pixel grid. `carry` starts it that much further
+    /// down, as it is: a band taking over from one still sliding starts where that one shows, between
+    /// pixels, so it goes on without a snap.
+    func slide(_ l: CALayer, fromTop: CGFloat, toTop: CGFloat, spring: CASpringAnimation, carry: CGFloat = 0) {
+        guard fromTop.isFinite, toTop.isFinite, carry.isFinite else { l.isHidden = true; return }
         let h = l.bounds.height
         let from = frame(top: fromTop, height: h), to = frame(top: toTop, height: h)
         let a = spring.copy() as! CASpringAnimation
         a.keyPath = "position.y"
-        a.fromValue = from.midY
+        a.fromValue = from.midY - carry
         a.toValue = to.midY
         a.duration = a.settlingDuration
         l.position.y = to.midY
