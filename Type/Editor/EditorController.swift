@@ -197,7 +197,12 @@ final class EditorController: ObservableObject {
         }
     }
 
-    func codeBlock() { textView?.insertSnippet("```\n\n```\n", caretOffset: 4) }
+    /// Insert Code Block. In a table, the cell's text becomes inline code instead (a fenced block
+    /// there would split the table): see `TypeTextView.codeInTable`.
+    func codeBlock() {
+        guard let tv = textView, !tv.codeInTable() else { return }
+        tv.insertSnippet("```\n\n```\n", caretOffset: 4)
+    }
     func divider() { textView?.insertSnippet("\n---\n") }
     static let tableSnippet = "|  |  |  |\n| --- | --- | --- |\n|  |  |  |"
     func table() {
@@ -284,13 +289,13 @@ final class EditorController: ObservableObject {
     // MARK: Slash menu
 
     static let slashCommands: [SlashCommand] = [
-        SlashCommand(id: "h1", title: "Heading 1", subtitle: "Large section title", symbol: "textformat.size.larger", keywords: ["title", "h1"]) { c, r in c.applySlash(r, "# ") },
-        SlashCommand(id: "h2", title: "Heading 2", subtitle: "Medium section title", symbol: "textformat.size", keywords: ["subtitle", "h2"]) { c, r in c.applySlash(r, "## ") },
-        SlashCommand(id: "h3", title: "Heading 3", subtitle: "Small section title", symbol: "textformat.size.smaller", keywords: ["h3"]) { c, r in c.applySlash(r, "### ") },
-        SlashCommand(id: "ul", title: "Bulleted List", subtitle: "Simple bullet points", symbol: "list.bullet", keywords: ["bullet", "unordered", "ul"]) { c, r in c.applySlash(r, "- ") },
-        SlashCommand(id: "ol", title: "Numbered List", subtitle: "Ordered steps", symbol: "list.number", keywords: ["ordered", "ol", "number"]) { c, r in c.applySlash(r, "1. ") },
-        SlashCommand(id: "todo", title: "Checklist", subtitle: "Track tasks", symbol: "checklist", keywords: ["task", "todo", "check"]) { c, r in c.applySlash(r, "- [ ] ") },
-        SlashCommand(id: "quote", title: "Quote", subtitle: "Call out a passage", symbol: "text.quote", keywords: ["blockquote", "cite"]) { c, r in c.applySlash(r, "> ") },
+        SlashCommand(id: "h1", title: "Heading 1", subtitle: "Large section title", symbol: "textformat.size.larger", keywords: ["title", "h1"]) { c, r in c.applySlashPrefix(r, "# ", kind: .heading) },
+        SlashCommand(id: "h2", title: "Heading 2", subtitle: "Medium section title", symbol: "textformat.size", keywords: ["subtitle", "h2"]) { c, r in c.applySlashPrefix(r, "## ", kind: .heading) },
+        SlashCommand(id: "h3", title: "Heading 3", subtitle: "Small section title", symbol: "textformat.size.smaller", keywords: ["h3"]) { c, r in c.applySlashPrefix(r, "### ", kind: .heading) },
+        SlashCommand(id: "ul", title: "Bulleted List", subtitle: "Simple bullet points", symbol: "list.bullet", keywords: ["bullet", "unordered", "ul"]) { c, r in c.applySlashPrefix(r, "- ", kind: .list) },
+        SlashCommand(id: "ol", title: "Numbered List", subtitle: "Ordered steps", symbol: "list.number", keywords: ["ordered", "ol", "number"]) { c, r in c.applySlashPrefix(r, "1. ", kind: .numbered) },
+        SlashCommand(id: "todo", title: "Checklist", subtitle: "Track tasks", symbol: "checklist", keywords: ["task", "todo", "check"]) { c, r in c.applySlashPrefix(r, "- [ ] ", kind: .task) },
+        SlashCommand(id: "quote", title: "Quote", subtitle: "Call out a passage", symbol: "text.quote", keywords: ["blockquote", "cite"]) { c, r in c.applySlashPrefix(r, "> ", kind: .quote) },
         SlashCommand(id: "code", title: "Code Block", subtitle: "Monospaced code", symbol: "chevron.left.forwardslash.chevron.right", keywords: ["code", "pre", "snippet"]) { c, r in c.applySlash(r, "```\n\n```", caret: 4) },
         SlashCommand(id: "table", title: "Table", subtitle: "3 × 3 grid", symbol: "tablecells", keywords: ["grid", "table"]) { c, r in
             c.applySlash(r, EditorController.tableSnippet, caret: 2)
@@ -395,8 +400,30 @@ final class EditorController: ObservableObject {
         command.run(self, range)
     }
 
+    /// A line style from the slash menu: on a list item's line (after its bullet) it is the Format
+    /// menu's for the line, without turning off a style the line already has; elsewhere, its prefix.
+    fileprivate func applySlashPrefix(_ range: NSRange, _ prefix: String, kind: TypeTextView.LinePrefixKind) {
+        guard let tv = textView else { return }
+        guard tv.blockPlaceUnderItem(for: range) != nil else { return applySlash(range, prefix) }
+        tv.replace(range, with: "", caret: range.location)
+        let ns = tv.string as NSString
+        let line = ns.substring(with: tv.contentLineRange(at: range.location))
+        let marker = MDPattern.list.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length))
+        let numbered = marker.map { (line as NSString).substring(with: $0.range(at: 2)).first?.isNumber == true }
+        let boxed = marker.map { $0.range(at: 3).location != NSNotFound } ?? false
+        let has: Bool = switch kind {
+        case .list: numbered == false && !boxed
+        case .task: boxed
+        case .numbered: numbered == true
+        case .heading, .quote: false
+        }
+        if !has { tv.setLinePrefix(prefix, kind: kind) }
+    }
+
     fileprivate func applySlash(_ range: NSRange, _ text: String, caret: Int? = nil) {
         guard let tv = textView else { return }
+        // A block asked for on a list item's line goes under the item, nested; the line keeps its text.
+        if text.contains("\n"), tv.insertBlockUnderItem(text, caret: caret, replacing: range) { return }
         // A block written where the line's indentation is hidden (in a zoomed item, under an item) stays there whole.
         let block = tv.indentedTemplate(text, at: range.location, caret: caret ?? (text as NSString).length)
         tv.replace(range, with: block.text, caret: range.location + block.caret)

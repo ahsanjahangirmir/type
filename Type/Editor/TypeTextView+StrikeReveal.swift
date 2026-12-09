@@ -136,10 +136,10 @@ extension TypeTextView {
 
     /// How much of each line of a strikethrough shows at `progress`: the lines fill in order,
     /// from the start of the text (its right end in right-to-left text).
-    func strikeShown(_ segments: [NSRect], progress: CGFloat) -> [NSRect] {
+    func strikeShown(_ segments: [NSRect], progress: CGFloat, rightToLeft: Bool? = nil) -> [NSRect] {
         let total = segments.reduce(0) { $0 + $1.width }
         var left = total * min(1, max(0, progress))
-        let rtl = baseWritingDirection == .rightToLeft
+        let rtl = rightToLeft ?? (config?.direction == .rightToLeft)
         var shown: [NSRect] = []
         for seg in segments {
             let w = min(seg.width, max(0, left))
@@ -160,7 +160,8 @@ extension TypeTextView {
         guard let reveal = strikeReveals.last(where: { NSIntersectionRange($0.range, chars).length > 0 }) else { return nil }
         let p = reveal.progress(at: CACurrentMediaTime())
         let segments = strikeSegments(reveal.range)
-        let shown = strikeShown(segments, progress: reveal.striking ? p : 1 - p)
+        // From the start of the item's text: its right end when its line runs right to left.
+        let shown = strikeShown(segments, progress: reveal.striking ? p : 1 - p, rightToLeft: lineRunsRightToLeft(reveal.range.location))
         guard let i = segments.firstIndex(where: { $0.midY >= lineFragmentRect.minY && $0.midY <= lineFragmentRect.maxY }) else { return nil }
         let r = shown[i]
         return NSRect(x: r.minX + containerOrigin.x, y: lineFragmentRect.minY + containerOrigin.y, width: r.width, height: lineFragmentRect.height)

@@ -6,6 +6,17 @@ extension EditorController {
     /// under an item) the board is indented with it, whole.
     func insertBoard(_ range: NSRange) {
         guard let tv = textView else { return }
+        // On a list item's line: under the item, nested, a blank line after it (else the lines below,
+        // the list's next items, would be read as more of its cards).
+        if let place = tv.blockPlaceUnderItem(for: range) {
+            tv.insertBlockUnderItem(Board.template, caret: nil, replacing: range, trailingBlank: true)
+            tv.undoManager?.setActionName("Insert Board")
+            let start = NSMaxRange(tv.contentLineRange(at: place.line.location)) + 1
+            DispatchQueue.main.async { [weak tv] in
+                tv?.focusBoard(at: start, line: Board.templateFirstCard)
+            }
+            return
+        }
         let ns = tv.string as NSString
         let line = ns.lineRange(for: NSRange(location: range.location, length: 0))
         // Something drawn before it on the line: the board starts on the next one.

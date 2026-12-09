@@ -260,7 +260,8 @@ final class ImageBlockView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard drag != .none, let tv = textView else { return }
-        let rtl = tv.baseWritingDirection == .rightToLeft
+        // The side the image keeps to is its own (its page's, or its list's when nested), not the view's.
+        let rtl = spec?.rightToLeft ?? false
         var dx = event.locationInWindow.x - dragStart.x
         if rtl { dx = -dx }
         if drag == .corner {
@@ -268,7 +269,7 @@ final class ImageBlockView: NSView {
             let dy = -(event.locationInWindow.y - dragStart.y)
             if abs(dy / max(aspect, 0.01)) > abs(dx) { dx = dy / max(aspect, 0.01) }
         }
-        let width = min(max(80, startWidth + dx), tv.columnWidth).rounded()
+        let width = min(max(80, startWidth + dx), tv.columnWidth - (spec?.inset ?? 0)).rounded()
         let newSize = NSSize(width: width, height: (width * aspect).rounded())
         var f = frame
         if rtl { f.origin.x = f.maxX - newSize.width }
@@ -289,7 +290,7 @@ final class ImageBlockView: NSView {
         guard let spec, let tv = textView else { return nil }
         let menu = NSMenu()
         menu.addItem(ClosureMenuItem(title: "Actual Size") { tv.commitImageWidth(nil, spec: spec, range: self.sourceRange) })
-        menu.addItem(ClosureMenuItem(title: "Fit Width") { tv.commitImageWidth(Int(tv.columnWidth), spec: spec, range: self.sourceRange) })
+        menu.addItem(ClosureMenuItem(title: "Fit Width") { tv.commitImageWidth(Int(tv.columnWidth - spec.inset), spec: spec, range: self.sourceRange) })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem(title: "Copy Image") {
             if let img = self.imageLayer.contents as? NSImage {

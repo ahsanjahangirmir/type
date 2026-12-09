@@ -96,8 +96,9 @@ extension TypeTextView {
                         ? NSIntersectionRange(cell.content, range) == cell.content
                         : NSLocationInRange(cell.content.location, range) && NSIntersectionRange(cell.segment, range) == cell.segment
                     if spans, whole, n + 1 < borders.count {
-                        let r = NSRect(x: borders[n] + 2, y: rowRect.minY - pad + 2,
-                                       width: borders[n + 1] - borders[n] - 4, height: rowRect.height + 2 * pad - 4)
+                        // (A table laid out right to left has its borders from the right.)
+                        let r = NSRect(x: min(borders[n], borders[n + 1]) + 2, y: rowRect.minY - pad + 2,
+                                       width: abs(borders[n + 1] - borders[n]) - 4, height: rowRect.height + 2 * pad - 4)
                         path.append(NSBezierPath(roundedRect: r, xRadius: radius + 1, yRadius: radius + 1))
                     } else if cell.content.length > 0 {
                         let part = NSIntersectionRange(cell.content, range)

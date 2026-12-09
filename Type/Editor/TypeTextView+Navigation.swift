@@ -88,12 +88,43 @@ extension TypeTextView {
 
     // MARK: Option-arrows
 
-    private var rightIsForward: Bool { baseWritingDirection != .rightToLeft }
+    /// Whether the paragraph holding `location` is laid out right to left: as it is set (a list's line
+    /// as its list runs), or under Automatic as its first strong letter makes it. ⌥← and ⌥→ go the way
+    /// that paragraph reads, as macOS does in right-to-left text, not the way the page as a whole does
+    /// (the view's own `baseWritingDirection` says nothing about one paragraph of an Automatic page).
+    func paragraphRunsRightToLeft(at location: Int) -> Bool {
+        let ns = string as NSString
+        guard ns.length > 0 else { return config?.direction == .rightToLeft }
+        // After the final newline: the empty last line, set as the page is.
+        if location >= ns.length, ns.character(at: ns.length - 1) == 10 { return config?.direction == .rightToLeft }
+        return lineRunsRightToLeft(min(location, ns.length - 1))
+    }
+
+    /// Whether a step right goes on in the text from `location` (a step left back).
+    private func rightIsForward(at location: Int) -> Bool { !paragraphRunsRightToLeft(at: location) }
+
+    /// The paragraph a word move is decided in: the caret's, or the selection's start's.
+    private var wordMoveHead: Int { selectedRange().location }
+
+    /// Where a word extension moves the selection from: its moving end (see `extendByVisibleWord`).
+    private var wordExtensionHead: Int {
+        let sel = selectedRange()
+        guard sel.length > 0, let made = wordSelection, made.range == sel else { return sel.location }
+        return made.anchor == sel.location ? NSMaxRange(sel) : sel.location
+    }
 
     override func moveWordForward(_ sender: Any?) { steppingAWord { if !moveByVisibleWord(forward: true) { super.moveWordForward(sender) } } }
     override func moveWordBackward(_ sender: Any?) { steppingAWord { if !moveByVisibleWord(forward: false) { super.moveWordBackward(sender) } } }
-    override func moveWordRight(_ sender: Any?) { steppingAWord { if !moveByVisibleWord(forward: rightIsForward) { super.moveWordRight(sender) } } }
-    override func moveWordLeft(_ sender: Any?) { steppingAWord { if !moveByVisibleWord(forward: !rightIsForward) { super.moveWordLeft(sender) } } }
+    override func moveWordRight(_ sender: Any?) { moveWord(forward: rightIsForward(at: wordMoveHead), sender) }
+    override func moveWordLeft(_ sender: Any?) { moveWord(forward: !rightIsForward(at: wordMoveHead), sender) }
+
+    /// ⌥← / ⌥→ as a step on in the text or back, which AppKit takes over at a line's edge.
+    private func moveWord(forward: Bool, _ sender: Any?) {
+        steppingAWord {
+            guard !moveByVisibleWord(forward: forward) else { return }
+            if forward { super.moveWordForward(sender) } else { super.moveWordBackward(sender) }
+        }
+    }
 
     /// A word step back from the start of an item's text goes on to the line above, as a character's does.
     private func steppingAWord(_ move: () -> Void) {
@@ -109,10 +140,16 @@ extension TypeTextView {
         if !extendByVisibleWord(forward: false) { super.moveWordBackwardAndModifySelection(sender) }
     }
     override func moveWordRightAndModifySelection(_ sender: Any?) {
-        if !extendByVisibleWord(forward: rightIsForward) { super.moveWordRightAndModifySelection(sender) }
+        extendWord(forward: rightIsForward(at: wordExtensionHead), sender)
     }
     override func moveWordLeftAndModifySelection(_ sender: Any?) {
-        if !extendByVisibleWord(forward: !rightIsForward) { super.moveWordLeftAndModifySelection(sender) }
+        extendWord(forward: !rightIsForward(at: wordExtensionHead), sender)
+    }
+
+    /// ⌥⇧← / ⌥⇧→ as an extension on in the text or back (AppKit's from a selection made otherwise).
+    private func extendWord(forward: Bool, _ sender: Any?) {
+        guard !extendByVisibleWord(forward: forward) else { return }
+        if forward { super.moveWordForwardAndModifySelection(sender) } else { super.moveWordBackwardAndModifySelection(sender) }
     }
 
     /// Moves the caret to the next drawn word boundary. False at a line's or cell's edge (AppKit moves on from there).

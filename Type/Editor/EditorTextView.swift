@@ -59,7 +59,7 @@ struct EditorTextView: NSViewRepresentable {
         coordinator.styler.boardHeightProvider = { [weak tv] ordinal, source in
             MainActor.assumeIsolated { tv?.boardReservedHeight(ordinal: ordinal, source: source) ?? 200 }
         }
-        coordinator.styler.diagramSize = { [weak tv] code in tv?.diagramDisplaySize(for: code) ?? .zero }
+        coordinator.styler.diagramSize = { [weak tv] code, inset in tv?.diagramDisplaySize(for: code, inset: inset) ?? .zero }
         coordinator.styler.diagramShowsCode = { [weak tv] location in tv?.diagramShowingCode == location }
         coordinator.styler.listZoom = { [weak tv] in MainActor.assumeIsolated { tv?.listZoomStyle() } }
         tv.outlining.restyle = { [weak tv, weak coordinator] range in

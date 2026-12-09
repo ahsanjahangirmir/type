@@ -181,7 +181,8 @@ extension TypeTextView {
             i == TableContext.divider || tableCells(in: row).allSatisfy { $0.content.length == 0 }
         }
         if empty {
-            replace(at.table.block, with: "", caret: at.table.block.location)
+            let indent = tableIndent(at.table)
+            replace(at.table.block, with: indent, caret: at.table.block.location + (indent as NSString).length)
         } else {
             setSelectedRange(at.table.block)
         }
@@ -291,7 +292,9 @@ extension TypeTextView {
         let row = table.rows[index]
         let empty = tableCells(in: row).allSatisfy { $0.content.length == 0 }
         if empty, index == table.rows.count - 1, index > TableContext.divider {
-            replace(row, with: "", caret: row.location)
+            // Nested under a list item, the line left is one written under the item (as a note's is).
+            let indent = tableIndent(table)
+            replace(row, with: indent, caret: row.location + (indent as NSString).length)
             return true
         }
         appendTableRow(after: max(index, TableContext.divider), in: table)
@@ -300,9 +303,18 @@ extension TypeTextView {
 
     private func appendTableRow(after index: Int, in table: TableContext) {
         let columns = max(1, table.rows.map { tableCells(in: $0).count }.max() ?? 1)
-        let row = "|" + String(repeating: "   |", count: columns)
+        // As indented as the table (nested under a list item, it stays there).
+        let indent = tableIndent(table)
+        let row = indent + "|" + String(repeating: "   |", count: columns)
         let at = NSMaxRange(table.rows[index])
-        replace(NSRange(location: at, length: 0), with: "\n" + row, caret: at + 3)
+        replace(NSRange(location: at, length: 0), with: "\n" + row, caret: at + 3 + (indent as NSString).length)
+    }
+
+    /// The blanks that nest `table` (its first row's), empty for a table at the margin.
+    func tableIndent(_ table: TableContext) -> String {
+        let ns = string as NSString
+        let first = ns.lineRange(for: NSRange(location: table.block.location, length: 0))
+        return ns.substring(with: NSRange(location: first.location, length: MarkdownStyler.leadingBlanks(ns, first).chars))
     }
 
     /// Backspace / Delete next to a cell border moves over it instead of
@@ -313,6 +325,75 @@ extension TypeTextView {
         guard i >= 0, i < ns.length, ns.character(at: i) == 124, !isEscapeBackslash(i - 1), let table = tableContext(at: location) else { return false }
         guard table.rows.contains(where: { NSLocationInRange(i, $0) }) else { return false }
         setSelectedRange(NSRange(location: backward ? i : i + 1, length: 0))
+        return true
+    }
+
+    // MARK: Blocks asked for in a table
+
+    /// The table `range` (a caret or a selection) is in or reaches into, if any: the first one.
+    func tableTouched(by range: NSRange) -> TableContext? {
+        if let table = tableContext(at: range.location) { return table }
+        guard range.length > 0, let s = textStorage, range.location < s.length else { return nil }
+        var found: TableContext?
+        s.enumerateAttribute(.typeTable, in: NSIntersectionRange(range, NSRange(location: 0, length: s.length))) { value, run, stop in
+            guard value != nil, let block = tableBlock(at: run.location), let table = tableContext(at: block.location) else { return }
+            found = table
+            stop.pointee = true
+        }
+        return found
+    }
+
+    /// Code Block with the selection in a table: a fenced block there would split the row it is in,
+    /// and so the table. The cell's own text becomes inline code instead: the selection, or with none
+    /// the word at the caret (an empty cell, or a caret between words, types code next, as Inline Code
+    /// does there). Asked again over code, it turns back. One undo step. False outside tables.
+    func codeInTable() -> Bool {
+        let sel = selectedRange()
+        guard tableTouched(by: sel) != nil else { return false }
+        if sel.length == 0 {
+            let word = wordRange(at: sel.location)
+            if word.length > 0 { setSelectedRange(word) }
+        }
+        toggleFormat(.code)
+        return true
+    }
+
+    /// Where a block asked for at `range` goes when that is in a table (a block can't go in one): on
+    /// its own after the table, at the end of its last row. Nil outside tables.
+    func blockPlaceAfterTable(for range: NSRange) -> (location: Int, indent: String)? {
+        guard let table = tableTouched(by: range) else { return nil }
+        let ns = string as NSString
+        let first = ns.lineRange(for: NSRange(location: table.block.location, length: 0))
+        let blanks = MarkdownStyler.leadingBlanks(ns, first).chars
+        // A table nested under a list item keeps what follows it there, as nested as itself.
+        return (NSMaxRange(table.block), ns.substring(with: NSRange(location: first.location, length: blanks)))
+    }
+
+    /// Puts a block template in after the table `range` is in: a blank line between them (two
+    /// tables side by side would be read as one), every line of it as indented as the table.
+    /// `caret` is an offset in `snippet`; nil leaves the selection where it is. One undo step.
+    /// False when `range` isn't in a table.
+    func insertBlockAfterTable(_ snippet: String, caret: Int?, for range: NSRange) -> Bool {
+        guard let place = blockPlaceAfterTable(for: range) else { return false }
+        var body = snippet as NSString
+        var offset = caret ?? 0
+        while body.hasPrefix("\n") { body = body.substring(from: 1) as NSString; offset -= 1 }
+        // The newline after the table ends the block's last line.
+        while body.hasSuffix("\n") { body = body.substring(to: body.length - 1) as NSString }
+        offset = min(max(0, offset), body.length)
+        var text = "\n"   // ends the table's last row; a blank line follows
+        var mapped: Int?
+        var consumed = 0
+        for line in (body as String).components(separatedBy: "\n") {
+            let length = (line as NSString).length
+            text += "\n" + place.indent
+            if mapped == nil, offset <= consumed + length { mapped = (text as NSString).length + offset - consumed }
+            text += line
+            consumed += length + 1
+        }
+        // Without a caret for it (a divider, images, a diagram), the selection stays in the table.
+        let at = NSRange(location: place.location, length: 0)
+        if caret == nil { replace(at, with: text, caret: nil, select: range) } else { replace(at, with: text, caret: place.location + (mapped ?? 0)) }
         return true
     }
 
@@ -361,7 +442,15 @@ extension TypeTextView {
             deleteLine(containing: table.block)
             return
         }
-        let (text, cellStarts) = Self.serializeTable(matrix, aligns: aligns)
+        var (text, cellStarts) = Self.serializeTable(matrix, aligns: aligns)
+        // Nested under a list item, every line keeps the table's indentation.
+        let indent = tableIndent(table)
+        if !indent.isEmpty {
+            let length = (indent as NSString).length
+            text = text.components(separatedBy: "\n").map { indent + $0 }.joined(separator: "\n")
+            // Row r is line r (the header) or r + 1 (past the divider); each line before it and its own carry the indent.
+            cellStarts = cellStarts.enumerated().map { r, starts in starts.map { $0 + length * (r == 0 ? 1 : r + 2) } }
+        }
         replace(table.block, with: text, caret: table.block.location + cellStarts[r][c])
     }
 
@@ -416,12 +505,18 @@ extension TypeTextView {
         return rows
     }
 
-    /// The x of each column border of `table`, in view coordinates (only those inside the text column).
+    /// The x of each column border of `table`, in view coordinates (only those inside the text
+    /// column), in the table's order: from the left, or from the right in a table laid out right to
+    /// left. Nested under a list item, the table starts at the item's text.
     func tableBorders(_ table: NSRange) -> [CGFloat] {
         guard let s = textStorage, let tc = textContainer, table.location < s.length,
               let layout = s.attribute(.typeTableLayout, at: table.location, effectiveRange: nil) as? TableLayout else { return [] }
-        let limit = (textContainerOrigin.x + tc.size.width).rounded()
-        return layout.borders.map { ($0 + textContainerOrigin.x).rounded() }.filter { $0 <= limit }
+        let left = textContainerOrigin.x + tc.lineFragmentPadding
+        let right = textContainerOrigin.x + tc.size.width - tc.lineFragmentPadding
+        if layout.rightToLeft {
+            return layout.borders.map { (right - layout.indent - $0).rounded() }.filter { $0 >= left.rounded() }
+        }
+        return layout.borders.map { (left + layout.indent + $0).rounded() }.filter { $0 <= right.rounded() }
     }
 
     /// Draws a hidden-syntax table as a grid: rounded outline, a tinted header
@@ -458,6 +553,7 @@ extension TypeTextView {
         let pad = MarkdownStyler.tableRowPadding(fontSize: config.fontSize)
         let top = (firstRow.minY - pad).rounded()
         let bottom = (lastRow.maxY + pad).rounded()
-        return NSRect(x: columns.first!, y: top, width: columns.last! - columns.first!, height: bottom - top)
+        let lo = min(columns.first!, columns.last!), hi = max(columns.first!, columns.last!)
+        return NSRect(x: lo, y: top, width: hi - lo, height: bottom - top)
     }
 }

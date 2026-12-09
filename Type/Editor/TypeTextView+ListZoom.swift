@@ -346,6 +346,73 @@ extension TypeTextView {
         return (out, mapped)
     }
 
+    // MARK: Blocks asked for on an item's line
+
+    /// Where a block (a table, a code block, a diagram, images…) asked for at `range` goes when that
+    /// is in a list item's text, on the item's own line: under the item, right below its line, nested
+    /// as the item's other lines are (four columns in from the item when nothing is nested under it
+    /// yet). So it starts at the item's text, and folds, moves, zooms and indents with the item, as
+    /// a code block written under it does. Nil anywhere else, and for a range reaching off the line.
+    func blockPlaceUnderItem(for range: NSRange) -> (line: NSRange, text: Int, indent: String)? {
+        let ns = string as NSString
+        guard let s = textStorage, range.location < ns.length || range.location == ns.length && ns.length > 0 else { return nil }
+        let line = contentLineRange(at: range.location)
+        guard NSMaxRange(range) <= NSMaxRange(line), line.length > 0,
+              let m = MDPattern.list.firstMatch(in: ns.substring(with: line), range: NSRange(location: 0, length: line.length)),
+              range.location >= line.location + m.range.length else { return nil }
+        // A list in code, a comment or a board's card is no item to nest under.
+        let at = min(line.location, s.length - 1)
+        guard ![NSAttributedString.Key.typeCodeBlock, .typeCode, .typeComment, .typeBoard, .typeTable, .typeAtomic]
+            .contains(where: { s.attribute($0, at: at, effectiveRange: nil) != nil }) else { return nil }
+        let own = MarkdownStyler.leadingBlanks(ns, line)
+        var indent = ns.substring(with: NSRange(location: line.location, length: own.chars)) + "    "
+        var next = NSMaxRange(ns.lineRange(for: NSRange(location: line.location, length: 0)))
+        while next < ns.length {
+            let below = ns.lineRange(for: NSRange(location: next, length: 0))
+            let lead = MarkdownStyler.leadingBlanks(ns, below)
+            if lead.blank { next = NSMaxRange(below); continue }
+            if lead.columns > own.columns { indent = ns.substring(with: NSRange(location: below.location, length: lead.chars)) }
+            break
+        }
+        return (line, line.location + m.range.length, indent)
+    }
+
+    /// Puts block `snippet` (`caret` an offset in it; nil leaves the caret where `range` was) under
+    /// the list item whose text `range` is in (see `blockPlaceUnderItem`), in place of `range` (a
+    /// slash command, a selection): the item's line keeps the rest of its text, and an item left
+    /// with none keeps its bullet, the block under it. `trailingBlank` leaves a blank line under the
+    /// block (a board, which would otherwise take the lines below it as more cards). One undo step.
+    /// False when `range` isn't in an item's text.
+    @discardableResult
+    func insertBlockUnderItem(_ snippet: String, caret: Int?, replacing range: NSRange, trailingBlank: Bool = false) -> Bool {
+        guard let place = blockPlaceUnderItem(for: range) else { return false }
+        let ns = string as NSString
+        var body = snippet as NSString
+        var offset = caret
+        while body.hasPrefix("\n") { body = body.substring(from: 1) as NSString; offset = offset.map { $0 - 1 } }
+        while body.hasSuffix("\n") { body = body.substring(to: body.length - 1) as NSString }
+        // What stays on the item's line: its text without `range` (nor blanks it leaves at the end).
+        let rest = ns.substring(with: NSRange(location: NSMaxRange(range), length: NSMaxRange(place.line) - NSMaxRange(range)))
+        var start = range.location
+        let restIsBlank = rest.trimmingCharacters(in: .whitespaces).isEmpty
+        if restIsBlank { while start > place.text, [32, 9].contains(ns.character(at: start - 1)) { start -= 1 } }
+        var text = restIsBlank ? "" : rest
+        var mapped: Int?
+        var consumed = 0
+        for line in (body as String).components(separatedBy: "\n") {
+            let length = (line as NSString).length
+            text += "\n" + place.indent
+            if let o = offset, mapped == nil, o >= consumed, o <= consumed + length { mapped = (text as NSString).length + o - consumed }
+            text += line
+            consumed += length + 1
+        }
+        let span = NSRange(location: start, length: NSMaxRange(place.line) - start)
+        // (The item line's newline ends the block's last line; a line after that is what follows.)
+        if trailingBlank, NSMaxRange(span) + 1 < ns.length, ns.character(at: NSMaxRange(span) + 1) != 10 { text += "\n" }
+        replace(span, with: text, caret: start + (mapped ?? 0))
+        return true
+    }
+
     /// Whether `location` starts a line as it is drawn: nothing before it on the line but indentation
     /// that is hidden (see `hiddenIndent`).
     func startsDrawnLine(_ location: Int) -> Bool {

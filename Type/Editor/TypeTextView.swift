@@ -596,7 +596,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
         commit(literal, replacing: replacementRange.location != NSNotFound ? replacementRange : selectedRange())
 
-        if typed == "/" && linePrefix.trimmingCharacters(in: .whitespaces).isEmpty && !inCode {
+        // The slash menu opens at a line's start, or at the start of a list item's text (its blocks then go under the item).
+        let prefixLength = (linePrefix as NSString).length
+        let atItemText = MDPattern.list.firstMatch(in: linePrefix, range: NSRange(location: 0, length: prefixLength))?.range.length == prefixLength
+        if typed == "/" && (linePrefix.trimmingCharacters(in: .whitespaces).isEmpty || atItemText) && !inCode {
             events?.textView(self, didBeginSlashAt: loc)
         }
     }
@@ -1129,18 +1132,28 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         var lines = block.components(separatedBy: "\n")
         let trailingNewline = block.hasSuffix("\n")
         if trailingNewline { lines.removeLast() }
+        // A table's rows keep no heading, list or quote prefix (one would break the table up): they stay as they are.
+        var tableRows = Set<Int>()
+        var at = lineRange.location
+        for (i, line) in lines.enumerated() {
+            if let s = textStorage, at < s.length, s.attribute(.typeTable, at: at, effectiveRange: nil) != nil { tableRows.insert(i) }
+            at += (line as NSString).length + 1
+        }
+        guard tableRows.count < lines.count else { NSSound.beep(); return }
 
         let pattern: NSRegularExpression = switch kind {
         case .heading: MDPattern.heading
         case .quote: MDPattern.quote
         case .list, .task, .numbered: MDPattern.list
         }
-        let allHave = lines.allSatisfy { line in
+        let allHave = lines.enumerated().allSatisfy { i, line in
+            guard !tableRows.contains(i) else { return true }
             guard let m = pattern.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) else { return false }
             return (line as NSString).substring(with: m.range).trimmingCharacters(in: .whitespaces) == newPrefix.trimmingCharacters(in: .whitespaces) || kind == .numbered && (line as NSString).substring(with: m.range(at: 2)).last == "."
         }
         var n = 1
-        let updated = lines.map { line -> String in
+        let updated = lines.enumerated().map { i, line -> String in
+            guard !tableRows.contains(i) else { return line }
             var body = line
             for r in [MDPattern.heading, MDPattern.quote, MDPattern.list] {
                 body = r.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: "")
@@ -1163,6 +1176,12 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     func insertSnippet(_ snippet: String, caretOffset: Int? = nil, at range: NSRange? = nil) {
         let r = range ?? selectedRange()
+        if snippet.contains("\n") {
+            // A block can't go in a table (it would split the row, so the table): it goes after it.
+            if insertBlockAfterTable(snippet, caret: caretOffset, for: r) { return }
+            // Nor in a list item's line (it would end the item there): it goes under the item, nested.
+            if insertBlockUnderItem(snippet, caret: caretOffset, replacing: r) { return }
+        }
         let ns = string as NSString
         var text = snippet
         var offset = caretOffset ?? (snippet as NSString).length
@@ -1878,7 +1897,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let y = frag.midY + textContainerOrigin.y
             let selected = selection.length > 0 && NSIntersectionRange(selection, range).length > 0
             (selected ? palette.accent : palette.rule).setFill()
-            NSRect(x: textContainerOrigin.x, y: y.rounded() - (selected ? 0.5 : 0), width: columnWidth, height: selected ? 2 : 1).fill()
+            // Nested under a list item: from the item's text to the column's other edge.
+            let indent = (textStorage?.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle)?.headIndent ?? 0
+            let x = textContainerOrigin.x + (indent > 0 && !lineRunsRightToLeft(range.location) ? indent : 0)
+            NSRect(x: x, y: y.rounded() - (selected ? 0.5 : 0), width: columnWidth - indent, height: selected ? 2 : 1).fill()
         }
 
         // Tables
@@ -1982,9 +2004,11 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let g = lm.glyphIndexForCharacter(at: range.location)
             let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
             let size = spec.displaySize
-            let x = baseWritingDirection == .rightToLeft
-                ? textContainerOrigin.x + columnWidth - size.width
-                : textContainerOrigin.x + frag.minX
+            // From the column's edge, or nested under a list item from the item's text; on the right
+            // when its page or list runs right to left (the view's own direction is the page's whole).
+            let x = spec.rightToLeft
+                ? textContainerOrigin.x + columnWidth - spec.inset - size.width
+                : textContainerOrigin.x + frag.minX + spec.inset
             let frame = NSRect(x: x.rounded(), y: (textContainerOrigin.y + frag.minY + 8).rounded(), width: size.width, height: size.height)
             if view.frame != frame { view.frame = frame }
             let collapsed = isCollapsed(range.location)
@@ -2025,13 +2049,30 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let ns = string as NSString
         var range = location.map { NSRange(location: $0, length: 0) } ?? selectedRange()
         range.location = min(range.location, ns.length)
+        // Where the line's indentation is hidden (a line written under a list item, a zoomed item's), the
+        // images are nested with it and get the room from there to the column's edge. In a table they
+        // go after it, in an item's line under the item (nested), as any block does.
+        let table = blockPlaceAfterTable(for: range)
+        let item = table == nil ? blockPlaceUnderItem(for: range) : nil
+        var room = columnWidth
+        func roomLess(indentOf line: Int) {
+            guard let s = textStorage, line < s.length,
+                  let style = s.attribute(.paragraphStyle, at: contentLineRange(at: line).location, effectiveRange: nil) as? NSParagraphStyle else { return }
+            room -= style.headIndent
+        }
+        if let table, !table.indent.isEmpty { roomLess(indentOf: table.location) }
+        else if let item { roomLess(indentOf: item.line.location) }   // the item's line: indented to its text
+        else if table == nil, hiddenIndent(forInsertionAt: range.location) != nil { roomLess(indentOf: range.location) }
         let lines = saved.map { s in
-            let width = ImageStore.defaultWidth(for: s.size, column: columnWidth)
+            let width = ImageStore.defaultWidth(for: s.size, column: max(80, room))
             let alt = s.fileURL.deletingPathExtension().lastPathComponent
             return ImageSpec.markdown(alt: alt, path: s.markdownPath, width: width)
         }
         var text = lines.joined(separator: "\n")
-        if range.location > 0, ns.character(at: range.location - 1) != 10 { text = "\n" + text }
+        if table != nil, insertBlockAfterTable(text, caret: nil, for: range) { return }
+        if item != nil, insertBlockUnderItem(text, caret: nil, replacing: range) { return }
+        if range.location > 0, ns.character(at: range.location - 1) != 10, !startsDrawnLine(range.location) { text = "\n" + text }
+        text = indentedTemplate(text, at: range.location, caret: 0).text
         let end = NSMaxRange(range)
         if end >= ns.length || ns.character(at: end) != 10 { text += "\n" }
         replace(range, with: text, caret: range.location + (text as NSString).length)
@@ -2339,7 +2380,14 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let lineHeight = lm.defaultLineHeight(for: font) * max(1, config.lineHeight)
         let top = (above ? frag.minY - lineHeight : frag.maxY) + (lineHeight - ascent - descent) / 2
         let width: CGFloat = 2
-        let x = baseWritingDirection == .rightToLeft ? frag.maxX - width / 2 : frag.minX - width / 2
+        // At the start of the line typing there makes: the side the block keeps to (an image's or a
+        // diagram's own, nested under a list item at the item's text), else the line's direction.
+        let s = textStorage
+        let image = s?.attribute(.typeImage, at: line.location, effectiveRange: nil) as? ImageSpec
+        let diagram = s?.attribute(.typeDiagram, at: line.location, effectiveRange: nil) as? DiagramSpec
+        let inset = image?.inset ?? diagram?.inset ?? 0
+        let rightToLeft = image?.rightToLeft ?? diagram?.rightToLeft ?? lineRunsRightToLeft(line.location)
+        let x = rightToLeft ? frag.maxX - inset - width / 2 : frag.minX + inset - width / 2
         return NSRect(x: x + textContainerOrigin.x, y: top + textContainerOrigin.y, width: width, height: ascent + descent)
     }
 

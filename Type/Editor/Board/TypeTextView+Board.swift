@@ -20,7 +20,7 @@ extension TypeTextView {
                 let range = NSRange(location: run.location, length: spec.range.length)
                 guard NSMaxRange(range) <= ns.length,
                       BoardScanner.isMarker(ns.substring(with: ns.lineRange(for: NSRange(location: range.location, length: 0))).trimmingCharacters(in: .newlines)) else { return }
-                specs.append(range == spec.range ? spec : BoardSpec(range: range, height: spec.height))
+                specs.append(range == spec.range ? spec : BoardSpec(range: range, height: spec.height, inset: spec.inset))
             }
             let old = boardSpecs.map(\.range)
             boardSpecs = specs
@@ -38,8 +38,8 @@ extension TypeTextView {
             boardViews.append(v)
         }
         while boardViews.count > specs.count { boardViews.removeLast().removeFromSuperview() }
-        let left = textContainerOrigin.x - BoardMetrics.columnInset
         for (i, spec) in specs.enumerated() {
+            let left = textContainerOrigin.x + spec.inset - BoardMetrics.columnInset
             let view = boardViews[i]
             view.update(source: ns.substring(with: spec.range), range: spec.range, ordinal: i, config: config)
             let g = lm.glyphIndexForCharacter(at: spec.range.location)

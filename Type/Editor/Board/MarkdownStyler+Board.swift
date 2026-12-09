@@ -11,10 +11,13 @@ final class BoardSpec: NSObject {
     let range: NSRange
     /// The room reserved for the board view.
     let height: CGFloat
-    init(range: NSRange, height: CGFloat) { self.range = range; self.height = height }
+    /// Nested under a list item (in a list laid out left to right): how far in from the margin the
+    /// item's text starts, where the board then does.
+    let inset: CGFloat
+    init(range: NSRange, height: CGFloat, inset: CGFloat = 0) { self.range = range; self.height = height; self.inset = inset }
     override func isEqual(_ object: Any?) -> Bool {
         guard let o = object as? BoardSpec else { return false }
-        return o.range == range && o.height == height
+        return o.range == range && o.height == height && o.inset == inset
     }
     override var hash: Int { range.location ^ Int(height) }
 }
@@ -45,9 +48,15 @@ extension MarkdownStyler {
                 s.removeAttribute(key, range: markerLine)
             }
             s.removeAttribute(.typeComment, range: markerLine)
+            // Nested under an item of a list laid out left to right (as its line runs, the list's), the
+            // board starts at the item's text. The board itself is laid out left to right, so in a list
+            // laid out right to left it keeps to the margin.
+            let runs = (s.attribute(.paragraphStyle, at: markerLine.location, effectiveRange: nil) as? NSParagraphStyle)?.baseWritingDirection
+            let rightToLeft = config.direction == .rightToLeft || runs == .rightToLeft
+            let inset = rightToLeft ? 0 : nestedCodeIndent(s, ns: ns, block: block)?.indent ?? 0
             s.addAttributes([.typeHidden: true, .foregroundColor: NSColor.clear,
                              .typeAtomic: AtomicKind.board.rawValue,
-                             .typeBoard: BoardSpec(range: block, height: height)], range: marker)
+                             .typeBoard: BoardSpec(range: block, height: height, inset: inset)], range: marker)
             let p = NSMutableParagraphStyle()
             p.minimumLineHeight = height + 2 * Self.boardGap
             p.maximumLineHeight = height + 2 * Self.boardGap

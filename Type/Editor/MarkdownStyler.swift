@@ -47,11 +47,22 @@ extension NSAttributedString.Key {
 /// without restyling it, and the table's grid and editing then worked on the wrong lines.
 final class TableMarker: NSObject {}
 
-/// Where a table's column borders are, measured from the start of each row's line.
+/// Where a table's column borders are, measured from where its rows start: the column's leading
+/// edge, or nested under a list item, `indent` in from it (the item's text). Leading is the column's
+/// left edge, or its right one for a table laid out `rightToLeft`, whose first column is on the right.
 final class TableLayout: NSObject {
     let borders: [CGFloat]
-    init(borders: [CGFloat]) { self.borders = borders }
-    override func isEqual(_ object: Any?) -> Bool { (object as? TableLayout)?.borders == borders }
+    let indent: CGFloat
+    let rightToLeft: Bool
+    init(borders: [CGFloat], indent: CGFloat = 0, rightToLeft: Bool = false) {
+        self.borders = borders
+        self.indent = indent
+        self.rightToLeft = rightToLeft
+    }
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let o = object as? TableLayout else { return false }
+        return o.borders == borders && o.indent == indent && o.rightToLeft == rightToLeft
+    }
     override var hash: Int { borders.count }
 }
 
@@ -86,12 +97,19 @@ final class ImageSpec: NSObject {
     let path: String
     let width: CGFloat?
     let displaySize: CGSize
-    init(alt: String, path: String, width: CGFloat?, displaySize: CGSize) {
+    /// Nested under a list item: how far in from the column's leading edge the item's text starts,
+    /// where the image starts (its room is the rest of the column).
+    let inset: CGFloat
+    /// Whether the image keeps to the column's right edge: on a right-to-left page, or nested in a
+    /// list that runs right to left.
+    let rightToLeft: Bool
+    init(alt: String, path: String, width: CGFloat?, displaySize: CGSize, inset: CGFloat = 0, rightToLeft: Bool = false) {
         self.alt = alt; self.path = path; self.width = width; self.displaySize = displaySize
+        self.inset = inset; self.rightToLeft = rightToLeft
     }
     override func isEqual(_ object: Any?) -> Bool {
         guard let o = object as? ImageSpec else { return false }
-        return o.path == path && o.width == width && o.displaySize == displaySize && o.alt == alt
+        return o.path == path && o.width == width && o.displaySize == displaySize && o.alt == alt && o.inset == inset && o.rightToLeft == rightToLeft
     }
     override var hash: Int { path.hashValue ^ Int(displaySize.width) }
 
@@ -158,7 +176,7 @@ final class MarkdownStyler {
     /// The room a board takes, from its place among the page's boards and its source (see MarkdownStyler+Board).
     var boardHeightProvider: ((Int, String) -> CGFloat)?
     /// The size a diagram's code is drawn at on the page (see MarkdownStyler+Diagrams); nil draws no diagrams.
-    var diagramSize: ((String) -> CGSize)?
+    var diagramSize: ((String, CGFloat) -> CGSize)?
     /// Whether the diagram fenced at this location shows its code instead.
     var diagramShowsCode: ((Int) -> Bool)?
     /// The list item the page is zoomed into, if any (see MarkdownStyler+Outline).
@@ -166,7 +184,7 @@ final class MarkdownStyler {
     /// That zoom, read once for each restyle.
     private(set) var activeListZoom: ListZoom?
     /// Whether the line being styled runs right to left (see `lineDirection`).
-    private var lineRunsRightToLeft = false
+    private(set) var lineRunsRightToLeft = false
 
     init(config: EditorConfig) { self.config = config }
 
@@ -902,6 +920,13 @@ final class MarkdownStyler {
             s.addAttributes([.foregroundColor: syntaxColor, .kern: config.fontSize * 0.4], range: line)
             hideRange(s, line)
             s.addAttributes([.typeRule: true, .typeAtomic: AtomicKind.rule.rawValue], range: line)
+            // Nested under a list item, the rule runs from the item's text (its paragraph's indent and
+            // direction say where), as the item's other lines do.
+            if let nesting = nestedCodeIndent(s, ns: ns, block: line), nesting.indent > 0 {
+                let p = paragraphStyle(headIndent: nesting.indent, firstLineIndent: nesting.indent).mutableCopy() as! NSMutableParagraphStyle
+                p.baseWritingDirection = lineRunsRightToLeft ? .rightToLeft : .leftToRight
+                s.addAttribute(.paragraphStyle, value: p, range: enclosing)
+            }
             return
         }
 
@@ -1047,10 +1072,15 @@ final class MarkdownStyler {
             width = ImageSpec.width(fromTitle: text.substring(with: m.range(at: 3)))
         }
         guard let image = imageProvider?(path), image.size.width > 0 else { return false }
-        let maxWidth = max(80, columnWidth)
+        // Nested under a list item it starts at the item's text and has the rest of the column; it
+        // keeps to the side its list runs from (a top-level one to the page's).
+        let nesting = nestedCodeIndent(s, ns: s.string as NSString, block: line)
+        let inset = nesting?.indent ?? 0
+        let rightToLeft = nesting != nil ? lineRunsRightToLeft : config.direction == .rightToLeft
+        let maxWidth = max(80, columnWidth - inset)
         let w = min(width ?? image.size.width, maxWidth)
         let size = CGSize(width: w.rounded(), height: (w * image.size.height / image.size.width).rounded())
-        let spec = ImageSpec(alt: alt, path: path, width: width, displaySize: size)
+        let spec = ImageSpec(alt: alt, path: path, width: width, displaySize: size, inset: inset, rightToLeft: rightToLeft)
 
         s.addAttributes([.typeHidden: true, .typeImage: spec, .typeAtomic: AtomicKind.image.rawValue], range: line)
         let p = NSMutableParagraphStyle()
@@ -1087,7 +1117,13 @@ final class MarkdownStyler {
         tableMarkers[table.location] = marker
         s.addAttributes([.font: tableFont(header: isHeader), .typeTable: marker], range: enclosing)
         let p = NSMutableParagraphStyle()
-        p.baseWritingDirection = config.direction.nsDirection
+        // One direction for the whole table, so its rows line up (each row's own letters would turn
+        // some of them); nested under a list item, it sits under the item's text.
+        let nesting = nestedCodeIndent(s, ns: ns, block: table)
+        let rightToLeft = tableRunsRightToLeft(ns, table: table, nested: nesting != nil)
+        p.baseWritingDirection = rightToLeft ? .rightToLeft : .leftToRight
+        p.headIndent = nesting?.indent ?? 0
+        p.firstLineHeadIndent = nesting?.indent ?? 0
         p.lineBreakMode = .byClipping
         if isDivider {
             p.minimumLineHeight = 1
@@ -1102,14 +1138,22 @@ final class MarkdownStyler {
         p.paragraphSpacing = pad
         p.lineHeightMultiple = 1.05
         s.addAttribute(.paragraphStyle, value: p, range: enclosing)
+        // Indentation before the first border takes no room, so every row starts at the margin (nested
+        // under an item, at its text: the paragraph's indent), whichever way the table runs.
+        let lead = Self.leadingBlanks(ns, line)
+        if lead.chars > 0, !lead.blank { hideRange(s, NSRange(location: line.location, length: lead.chars), prefix: true) }
         let pipeFont = tableFont(header: false)
         // A hidden pipe is drawn as a space with the pipe's advance: the grid
         // owns the borders, and no temporary colour (focus dimming, typing
         // fades) can bring the glyph back.
         let pipeKern = Self.width(of: "|", in: pipeFont) - Self.width(of: " ", in: pipeFont)
+        // A border is a strong character of the table's direction, so cells keep their order whatever
+        // their letters are (a neutral pipe between two Hebrew cells would join them, swapped, in a
+        // table laid out left to right, and digits in one laid out right to left).
+        let border = NSNumber(value: (rightToLeft ? NSWritingDirection.rightToLeft : .leftToRight).rawValue | NSWritingDirectionFormatType.override.rawValue)
         for i in Self.pipes(in: text) {
             // Same pipe width in every row (a bold header pipe is wider), so borders line up.
-            var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.clear, .font: pipeFont]
+            var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.clear, .font: pipeFont, .writingDirection: [border]]
             attributes[.typeGlyph] = " "; attributes[.kern] = pipeKern
             s.addAttributes(attributes, range: NSRange(location: line.location + i, length: 1))
         }
@@ -1118,6 +1162,24 @@ final class MarkdownStyler {
             return
         }
         styleInline(s, ns: ns, range: line)
+    }
+
+    /// Whether `table` is laid out right to left: as the page is set; with Automatic, nested under a
+    /// list item as the item's list runs (it is the item's), else as the first letter in it does.
+    private func tableRunsRightToLeft(_ ns: NSString, table: NSRange, nested: Bool) -> Bool {
+        switch config.direction {
+        case .rightToLeft: return true
+        case .leftToRight: return false
+        case .natural: break
+        }
+        if nested { return lineRunsRightToLeft }
+        var at = table.location
+        while at < NSMaxRange(table) {
+            let row = ns.lineRange(for: NSRange(location: at, length: 0))
+            if let rightToLeft = Self.firstStrongRightToLeft(ns, row) { return rightToLeft }
+            at = NSMaxRange(row)
+        }
+        return false
     }
 
     /// Offsets of the cell-border pipes in a table row (escaped `\|` and pipes in code are skipped).
@@ -1184,10 +1246,23 @@ final class MarkdownStyler {
             }
         }
         let pad = tableCellPadding
+        let style = s.attribute(.paragraphStyle, at: table.location, effectiveRange: nil) as? NSParagraphStyle
+        let rightToLeft = style?.baseWritingDirection == .rightToLeft
         for row in rows {
-            // Indentation before the first border takes no room, so every row starts at the margin.
-            if let first = row.cells.first, first.pipe > row.line.location {
-                for i in row.line.location..<first.pipe { addKern(s, at: i, -visibleWidth(s, NSRange(location: i, length: 1))) }
+            if rightToLeft {
+                // Right to left a glyph's kerning lands on its right, the side the row starts from. So
+                // every border carries it all: the padding before its cell's text, and the fill of the
+                // cell before it (its own right), which then ends where that cell's column does.
+                for (c, cell) in row.cells.enumerated() {
+                    var kern = pad - visibleWidth(s, cell.lead)
+                    if c > 0 { kern += widths[c - 1] + pad - visibleWidth(s, row.cells[c - 1].content) - visibleWidth(s, row.cells[c - 1].trail) }
+                    addKern(s, at: cell.pipe, kern)
+                }
+                if let last = row.cells.last, last.closed, NSMaxRange(last.segment) < NSMaxRange(row.line) {
+                    let c = row.cells.count - 1
+                    addKern(s, at: NSMaxRange(last.segment), widths[c] + pad - visibleWidth(s, last.content) - visibleWidth(s, last.trail))
+                }
+                continue
             }
             for (c, cell) in row.cells.enumerated() {
                 addKern(s, at: cell.pipe, pad - visibleWidth(s, cell.lead))
@@ -1207,7 +1282,7 @@ final class MarkdownStyler {
         let pipeWidth = Self.width(of: "|", in: tableFont(header: false))
         var borders: [CGFloat] = [(pipeWidth / 2).rounded()]
         for w in widths { borders.append(borders[borders.count - 1] + pipeWidth + 2 * pad + w) }
-        s.addAttribute(.typeTableLayout, value: TableLayout(borders: borders.map { $0.rounded() }), range: table)
+        s.addAttribute(.typeTableLayout, value: TableLayout(borders: borders.map { $0.rounded() }, indent: style?.headIndent ?? 0, rightToLeft: rightToLeft), range: table)
     }
 
     private static func isBlank(_ c: unichar) -> Bool { c == 32 || c == 9 }
@@ -1226,13 +1301,17 @@ final class MarkdownStyler {
         return nil
     }
 
-    /// Width of the characters in `range` that are actually drawn.
+    /// Width of the characters in `range` that are actually drawn. Measured without the paragraph's
+    /// style: in a paragraph laid out right to left, trailing blanks measure nothing (a cell's padding
+    /// spaces among them), though they take their room in the row.
     private func visibleWidth(_ s: NSTextStorage, _ range: NSRange) -> CGFloat {
         guard range.length > 0 else { return 0 }
         var width: CGFloat = 0
         s.enumerateAttribute(.typeHidden, in: range) { hidden, run, _ in
             guard hidden == nil else { return }
-            width += s.attributedSubstring(from: run).size().width
+            let piece = NSMutableAttributedString(attributedString: s.attributedSubstring(from: run))
+            piece.removeAttribute(.paragraphStyle, range: NSRange(location: 0, length: piece.length))
+            width += piece.size().width
         }
         return width
     }
