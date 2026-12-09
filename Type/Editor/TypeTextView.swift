@@ -79,6 +79,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     var rejoin: (closeStart: Int, markers: String, location: Int)?
     /// A selection made by Shift-Option-arrows, with the end it grows from.
     var wordSelection: (anchor: Int, range: NSRange)?
+    /// The fixed end of the selection, however it was made (a caret's place when a selection grows from
+    /// it, kept while the selection keeps it as one of its ends): its other end is the one that moves.
+    var selectionAnchor: Int?
     /// Where a deletion just happened, to drop spans left empty.
     var emptySpanCheck: Int?
     /// Markers the edited line showed before the edit (an increase afterwards is healed).
@@ -1154,13 +1157,17 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         var n = 1
         let updated = lines.enumerated().map { i, line -> String in
             guard !tableRows.contains(i) else { return line }
-            var body = line
+            if line.trimmingCharacters(in: .whitespaces).isEmpty && lines.count > 1 { return line }
+            // A nested line keeps its place (a list item or quote under its parent, or the text under it
+            // the style is taken off); only a heading, which can't be nested, goes to the margin.
+            let indent = String(line.prefix { $0 == " " || $0 == "\t" })
+            var body = String(line.dropFirst(indent.count))
             for r in [MDPattern.heading, MDPattern.quote, MDPattern.list] {
                 body = r.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: "")
             }
-            if allHave || (line.trimmingCharacters(in: .whitespaces).isEmpty && lines.count > 1) { return body }
+            if allHave { return indent + body }
             defer { n += 1 }
-            return (kind == .numbered ? "\(n). " : newPrefix) + body
+            return (kind == .heading ? "" : indent) + (kind == .numbered ? "\(n). " : newPrefix) + body
         }
         let result = updated.joined(separator: "\n") + (trailingNewline ? "\n" : "")
         let caretDelta = (result as NSString).length - lineRange.length
@@ -1419,7 +1426,16 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if ranges.count == 1, let r = ranges.first?.rangeValue, let fixed = keepingEscapesWhole(r, movingForward: r.location >= selectedRange().location), fixed != r {
             ranges = [NSValue(range: fixed)]
         }
+        let before = selectedRange()
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        let now = selectedRange()
+        if now.length == 0 {
+            selectionAnchor = now.location
+        } else if let a = selectionAnchor, a == now.location || a == NSMaxRange(now) {
+            // Still one of its ends: grown or shrunk from the other.
+        } else {
+            selectionAnchor = before.length == 0 && NSMaxRange(now) == before.location ? NSMaxRange(now) : now.location
+        }
         // Type in the styling of the drawn text before the caret (AppKit may use the hidden marker's, or the body's).
         if !stillSelecting, ranges.count == 1, ranges[0].rangeValue.length == 0 { refreshTypingAttributes() }
         if let r = ranges.first?.rangeValue, r.length > 0 || r.location != pendingFormatLocation { pendingFormats = [:] }

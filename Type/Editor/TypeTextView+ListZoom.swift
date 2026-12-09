@@ -407,8 +407,19 @@ extension TypeTextView {
             consumed += length + 1
         }
         let span = NSRange(location: start, length: NSMaxRange(place.line) - start)
-        // (The item line's newline ends the block's last line; a line after that is what follows.)
-        if trailingBlank, NSMaxRange(span) + 1 < ns.length, ns.character(at: NSMaxRange(span) + 1) != 10 { text += "\n" }
+        // (The item line's newline ends the block's last line; a line after that is what follows.) A
+        // table has a blank line under it before more text: a table (or a note) right below would run
+        // into it, its rows read as the new table's. A list item below ends the table by itself (and a
+        // blank line there would loosen the list).
+        let endsInTable = (body as String).components(separatedBy: "\n").last?.trimmingCharacters(in: .whitespaces).hasPrefix("|") == true
+        if trailingBlank || endsInTable, NSMaxRange(span) + 1 < ns.length, ns.character(at: NSMaxRange(span) + 1) != 10 {
+            let after = ns.lineRange(for: NSRange(location: NSMaxRange(span) + 1, length: 0))
+            let next = ns.substring(with: after).trimmingCharacters(in: .whitespacesAndNewlines)
+            let item = next.range(of: #"^([-*+]|\d{1,9}[.)])[ \t]"#, options: .regularExpression) != nil
+            if !next.isEmpty, trailingBlank || !item { text += "\n" }
+        }
+        // A folded item opens: what is put under it shows (nothing new goes in under a fold unseen).
+        if isFolded(place.line.location) { unfold(place.line.location, animated: false) }
         replace(span, with: text, caret: start + (mapped ?? 0))
         return true
     }

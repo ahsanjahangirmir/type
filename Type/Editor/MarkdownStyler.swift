@@ -166,6 +166,8 @@ final class MarkdownStyler {
     private var fontCache: [String: NSFont] = [:]
     /// The marker for each table being styled (by its start), so all its rows share one.
     private var tableMarkers: [Int: TableMarker] = [:]
+    /// Each top-level table's direction under Automatic, found once a style pass (its rows ask in turn).
+    private var tableDirections: [Int: Bool] = [:]
 
     /// Width available to block images (the text column).
     var columnWidth: CGFloat = 700
@@ -803,6 +805,7 @@ final class MarkdownStyler {
         let tables = blocks.tables.filter { NSIntersectionRange($0, probe(range)).length > 0 || NSLocationInRange(range.location, $0) }
         for t in tables { range = NSUnionRange(range, ns.paragraphRange(for: t)) }
         tableMarkers = Dictionary(uniqueKeysWithValues: tables.map { ($0.location, TableMarker()) })
+        tableDirections = [:]
         let boards = BoardScanner.blocks(in: ns, comments: blocks.comments)
         range = expandedOverBoards(range, boards: boards, in: ns)
         var directions = DirectionPass()
@@ -1173,13 +1176,16 @@ final class MarkdownStyler {
         case .natural: break
         }
         if nested { return lineRunsRightToLeft }
+        if let known = tableDirections[table.location] { return known }
+        var rightToLeft = false
         var at = table.location
         while at < NSMaxRange(table) {
             let row = ns.lineRange(for: NSRange(location: at, length: 0))
-            if let rightToLeft = Self.firstStrongRightToLeft(ns, row) { return rightToLeft }
+            if let strong = Self.firstStrongRightToLeft(ns, row) { rightToLeft = strong; break }
             at = NSMaxRange(row)
         }
-        return false
+        tableDirections[table.location] = rightToLeft
+        return rightToLeft
     }
 
     /// Offsets of the cell-border pipes in a table row (escaped `\|` and pipes in code are skipped).

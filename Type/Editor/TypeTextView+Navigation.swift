@@ -106,11 +106,13 @@ extension TypeTextView {
     /// The paragraph a word move is decided in: the caret's, or the selection's start's.
     private var wordMoveHead: Int { selectedRange().location }
 
-    /// Where a word extension moves the selection from: its moving end (see `extendByVisibleWord`).
+    /// Where a word extension moves the selection from: its moving end, however the selection was made
+    /// (by these keys, AppKit's extension past a line's edge, a Shift-click or a drag).
     private var wordExtensionHead: Int {
         let sel = selectedRange()
-        guard sel.length > 0, let made = wordSelection, made.range == sel else { return sel.location }
-        return made.anchor == sel.location ? NSMaxRange(sel) : sel.location
+        guard sel.length > 0 else { return sel.location }
+        if let made = wordSelection, made.range == sel { return made.anchor == sel.location ? NSMaxRange(sel) : sel.location }
+        return selectionAnchor == sel.location ? NSMaxRange(sel) : sel.location
     }
 
     override func moveWordForward(_ sender: Any?) { steppingAWord { if !moveByVisibleWord(forward: true) { super.moveWordForward(sender) } } }

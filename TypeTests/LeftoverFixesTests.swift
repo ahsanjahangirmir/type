@@ -416,12 +416,84 @@ final class LeftoverFixesTests: XCTestCase {
         }
     }
 
+    // MARK: The review's findings
+
+    /// A table put under an item never runs into a table (or a note) already below it: a blank line
+    /// keeps them two, as each is drawn and as other Markdown apps read them.
+    func testATablePutUnderAnItemKeepsApartFromWhatIsBelow() {
+        for (md, below) in [("- item\n    | a | b |\n    | --- | --- |\n    | 1 | 2 |\n", "    | a | b |"),
+                            ("- item\n| a | b |\n| --- | --- |\n", "| a | b |"),
+                            ("- item\n    note\n", "    note")] {
+            let e = editor(md)
+            defer { e.close() }
+            e.caret(e.index(of: "item"))
+            slash(e, "table")
+            XCTAssertTrue(e.text.hasPrefix("- item\n    |  |  |  |\n    | --- | --- | --- |\n    |  |  |  |\n\n" + below), e.text)
+            XCTAssertEqual(tables(e).count, below.contains("|") ? 2 : 1, e.text)
+        }
+    }
+
+    /// The review: a list style asked for on a nested item (by the slash menu or the Format menu) keeps
+    /// it under its parent, and taking the style off leaves its text there; only a heading, which can't
+    /// be nested, goes to the margin.
+    func testListStylesKeepANestedItemInPlace() {
+        let md = "- Groceries\n    - milk\n        - skim\n"
+        for (id, expected) in [("ol", "- Groceries\n    1. milk\n        - skim\n"), ("todo", "- Groceries\n    - [ ] milk\n        - skim\n"),
+                               ("quote", "- Groceries\n    > milk\n        - skim\n"), ("h2", "- Groceries\n## milk\n        - skim\n")] {
+            let e = editor(md)
+            defer { e.close() }
+            e.caret(e.index(of: "milk"))
+            slash(e, id)
+            XCTAssertEqual(e.text, expected, id)
+        }
+        let e = editor(md)
+        defer { e.close() }
+        e.caret(e.index(of: "milk"))
+        e.event { e.tv.setLinePrefix("- ", kind: .list) }
+        XCTAssertEqual(e.text, "- Groceries\n    milk\n        - skim\n", "the bullet off, the text stays under Groceries")
+    }
+
+    /// The review: ⌥⇧← and ⌥⇧→ go by the paragraph of the selection's moving end, however the selection
+    /// was made (here by ⇧↓, past which AppKit extends it), not by its fixed one's.
+    func testOptionShiftArrowsGoByTheMovingEndsParagraph() {
+        let e = editor("hello big world\n\nשלום עולם טוב מאוד\n")
+        defer { e.close() }
+        e.tv.layoutManager!.ensureLayout(for: e.tv.textContainer!)
+        let big = e.index(of: "big")
+        e.caret(big)
+        e.command(#selector(Cmd.moveDownAndModifySelection(_:)), times: 2)
+        let made = e.sel
+        XCTAssertEqual(made.location, big)
+        XCTAssertGreaterThan(NSMaxRange(made), e.index(of: "שלום"), "the moving end is in the Hebrew paragraph")
+        e.command(#selector(Cmd.moveWordRightAndModifySelection(_:)))
+        XCTAssertEqual(e.sel.location, big, "the fixed end stays")
+        XCTAssertLessThan(NSMaxRange(e.sel), NSMaxRange(made), "⌥⇧→ in Hebrew steps back in the text")
+    }
+
+    /// The review: a block put on a folded item's line opens the item, so what was put there shows.
+    func testABlockPutOnAFoldedItemsLineOpensIt() {
+        let e = editor("- item\n    - child\n- next\n")
+        defer { e.close() }
+        e.tv.fold(0, animated: false)
+        e.spin(0.1)
+        XCTAssertTrue(e.tv.isFolded(0))
+        e.caret(e.index(of: "item"))
+        slash(e, "hr")
+        e.spin(0.1)
+        XCTAssertTrue(e.text.hasPrefix("- item\n    ---\n"), e.text)
+        XCTAssertFalse(e.tv.isFolded(0), "the item opens")
+        XCTAssertFalse(e.tv.isCollapsed(e.index(of: "    ---")), "and the divider shows")
+    }
+
     // MARK: 4. Diagrams and images nested under an item
 
     private func waitForDiagrams(_ e: RegressionEditor) {
         let end = Date().addingTimeInterval(30)
         while (e.tv.diagramViews.isEmpty || e.tv.diagramViews.contains { $0.result == nil }) && Date() < end { e.spin(0.1) }
+        // Drawn, a diagram's room grows to its size over a moment (longer under load): until it settles.
         e.spin(0.2)
+        while !e.tv.diagramSizeAnimations.isEmpty && Date() < end { e.spin(0.1) }
+        e.spin(0.1)
     }
 
     private func diagramFrames(_ e: RegressionEditor) -> [NSRect] {
