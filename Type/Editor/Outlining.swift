@@ -48,6 +48,10 @@ final class Outlining {
 
     /// The snapshot animation running over the text, if any.
     var motion: OutlineMotionView?
+    /// A move's slides while they run (see TypeTextView+MoveMotion), so the next press carries on from them.
+    var moveMotion: MoveMotion? {
+        didSet { if oldValue !== moveMotion { oldValue?.stopObserving() } }
+    }
 
     var state: OutlineViewState {
         OutlineViewState(folds: folds.sorted(), zoom: zoom, zoomScrollY: zoomScrollY)
