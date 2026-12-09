@@ -175,7 +175,9 @@ final class EditorScrollRail: ObservableObject {
         let top = scroll.contentInsets.top
         let length = (tv.string as NSString).length
         func y(_ location: Int) -> CGFloat { tv.caretRect(at: min(max(0, location), length)).midY + top }
-        let newHeadings = outline.map { RailMark(id: $0.id, y: y($0.location), title: $0.title, level: $0.level, location: $0.location) }
+        // A heading a fold hides has no place on the page to show or go to: its folded heading stands for it.
+        let newHeadings = outline.filter { tv.collapsedSpan(containing: $0.location) == nil }
+            .map { RailMark(id: $0.id, y: y($0.location), title: $0.title, level: $0.level, location: $0.location) }
         let newMatches = matchRanges.prefix(Self.maxMatches).enumerated().map { RailMark(id: $0.offset, y: y($0.element.location), location: $0.element.location) }
         if newHeadings != headings { headings = newHeadings }
         if newMatches != matches { matches = newMatches }

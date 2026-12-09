@@ -145,12 +145,7 @@ extension TypeTextView {
             || map.section(at: zoom.location).map({ isWholePage($0, in: ns) }) == true {
             outlining.zoom = nil
             outlining.zoomScrollY = nil
-            // The caret stays in sight, though it moved while zoomed (in typewriter mode, in the middle).
-            if config?.typewriterScrolling == true {
-                centerCaretIfNeeded(animated: false)
-            } else if let caret = caretFrame(), !visibleRect.intersects(caret) {
-                scrollRangeToVisible(selectedRange())
-            }
+            keepCaretInSight()
             outlining.onZoomChange?()
         }
         restyleForListZoom()
@@ -267,16 +262,20 @@ extension TypeTextView {
                 scroll.reflectScrolledClipView(clip)
             }
             outlining.zoomScrollY = nil
-            // The caret stays in sight, though it moved while zoomed (in typewriter mode, in the middle).
-            if config?.typewriterScrolling == true {
-                centerCaretIfNeeded(animated: false)
-            } else if let caret = caretFrame(), !visibleRect.intersects(caret) {
-                scrollRangeToVisible(selectedRange())
-            }
+            keepCaretInSight()
             outlining.onZoomChange?()
         }
         guard animated, window != nil else { return change() }
         animateZoom(carrying: old.location, change: change)
+    }
+
+    /// Out of a zoom, the caret stays in sight, though it moved while zoomed (in typewriter mode, in the middle).
+    private func keepCaretInSight() {
+        if config?.typewriterScrolling == true {
+            centerCaretIfNeeded(animated: false)
+        } else if let caret = caretFrame(), !visibleRect.intersects(caret) {
+            scrollRangeToVisible(selectedRange())
+        }
     }
 
     /// Esc while zoomed: out to the list item or section around this one, or the whole page. False
@@ -457,8 +456,12 @@ extension TypeTextView {
     /// `edited` is in the new text; it covered `edited.length - delta` characters before.
     func outlineTextChanged(edited: NSRange, delta: Int) {
         let o = outlining
-        guard o.suspended == 0, !o.folds.isEmpty || o.zoom != nil else { return }
+        guard !o.folds.isEmpty || o.zoom != nil else { return }
         let oldEnd = NSMaxRange(edited) - delta
+        // The zoom follows every edit, moves and their undo too (which carry the folds themselves): one that
+        // changes the length inside it (a blank line a move adds, Tab on a folded item) moves its end.
+        followZoom(edited: edited, oldEnd: oldEnd, delta: delta)
+        guard o.suspended == 0 else { return }
         let ns = string as NSString
         // The storage's edited range also takes in characters only restyled; the edit itself is the
         // one `shouldChangeText` was asked about (see `foldsWillChange`), when that fits inside it.
@@ -477,20 +480,6 @@ extension TypeTextView {
                                            keepingLineEdits: o.keepsHiddenLineEdits > 0)
         o.folds = followed.folds
         o.hidden = followed.hidden
-        if let zoom = o.zoom {
-            let inside = edited.location >= zoom.location && oldEnd <= NSMaxRange(zoom)
-            // An undo or redo of something outside the zoom zooms out, so what it changes shows.
-            let unseen = !inside && (undoManager?.isUndoing == true || undoManager?.isRedoing == true)
-            if inside {
-                o.zoom = NSRange(location: zoom.location, length: zoom.length + delta)
-            } else if oldEnd <= zoom.location && edited.location < zoom.location && !unseen {
-                o.zoom = NSRange(location: zoom.location + delta, length: zoom.length)
-            } else if edited.location < NSMaxRange(zoom) || unseen {
-                o.zoom = nil
-                o.zoomScrollY = nil
-                DispatchQueue.main.async { [weak self] in self?.outlining.onZoomChange?() }
-            }
-        }
         guard !o.refreshScheduled else { return }
         o.refreshScheduled = true
         DispatchQueue.main.async { [weak self] in
@@ -500,42 +489,87 @@ extension TypeTextView {
         }
     }
 
+    /// The zoom through an edit: one inside it grows or shrinks it, one before it moves it, and one across
+    /// its edges ends it. So does undoing or redoing something outside it, so what that changes shows.
+    private func followZoom(edited: NSRange, oldEnd: Int, delta: Int) {
+        let o = outlining
+        guard let zoom = o.zoom else { return }
+        let inside = edited.location >= zoom.location && oldEnd <= NSMaxRange(zoom)
+        let unseen = !inside && (undoManager?.isUndoing == true || undoManager?.isRedoing == true)
+        if inside {
+            o.zoom = NSRange(location: zoom.location, length: zoom.length + delta)
+        } else if oldEnd <= zoom.location && edited.location < zoom.location && !unseen {
+            o.zoom = NSRange(location: zoom.location + delta, length: zoom.length)
+        } else if edited.location < NSMaxRange(zoom) || unseen {
+            o.zoom = nil
+            o.zoomScrollY = nil
+            DispatchQueue.main.async { [weak self] in self?.outlining.onZoomChange?() }
+        }
+    }
+
     // MARK: Moving blocks
 
     /// ⌥⌘↑ / ⌥⌘↓: moves the block at the caret, or every block the selection touches, past its
     /// neighbour. At the top or bottom (of the page, its list, or the zoomed section) the block only nudges.
     @discardableResult
     func moveBlocks(_ direction: BlockMover.Direction) -> Bool {
-        let limit = outlining.zoom.map { zoom -> NSRange in
-            let heading = (string as NSString).lineRange(for: NSRange(location: zoom.location, length: 0))
-            return NSRange(location: NSMaxRange(heading), length: NSMaxRange(zoom) - NSMaxRange(heading))
+        let selection = selectedRange()
+        var move: BlockMover.Move?
+        var bump: NSRange?
+        if let nested = zoomedItemLines() {
+            // Zoomed into a list item: what shows at its top level (its child items and the notes written
+            // under it) moves as a page's blocks do, never out of the item.
+            move = nested.move(selection: selection, direction: direction, folded: outlining.folds, hidden: outlining.hidden)
+            if move == nil { bump = nested.plan(selection: selection, direction: direction, folded: outlining.folds, hidden: outlining.hidden)?.units }
+        } else {
+            let limit = outlining.zoom.map { zoom -> NSRange in
+                let heading = (string as NSString).lineRange(for: NSRange(location: zoom.location, length: 0))
+                return NSRange(location: NSMaxRange(heading), length: NSMaxRange(zoom) - NSMaxRange(heading))
+            }
+            move = BlockMover.move(in: string, selection: selection, direction: direction, folded: outlining.folds,
+                                   hidden: outlining.hidden, limit: limit)
+            if move == nil {
+                bump = BlockMover.plan(blockMap, selection: selection, direction: direction, folded: outlining.folds,
+                                       hidden: outlining.hidden, limit: limit)?.units
+            }
         }
-        guard let move = BlockMover.move(in: string, selection: selectedRange(), direction: direction, folded: outlining.folds,
-                                         hidden: outlining.hidden, limit: limit) else {
-            let plan = BlockMover.plan(blockMap, selection: selectedRange(), direction: direction, folded: outlining.folds,
-                                       hidden: outlining.hidden, limit: limit)
-            bumpBlocks(plan?.units, direction: direction)
+        guard let move else {
+            bumpBlocks(bump, direction: direction)
             return false
         }
-        let kept = foldsKept(by: move)
+        let lines = EditLineMap(move.range, length: (move.text as NSString).length, in: string as NSString, map: move.map)
+        let kept = foldsCarried(replacing: move.range, with: move.text, lines: lines)
         animateMove(move) { [self] in
             applyOutlineEdit(move.range, with: move.text, selection: move.selection, folds: kept.folds, hidden: kept.hidden,
-                             actionName: "Move")
+                             lines: lines, actionName: "Move")
         }
         return true
     }
 
-    /// Replaces `range` with `text` as one undo step that also puts the folds back as they were.
-    /// `hidden` is what each fold hides afterwards, when the caller knows; otherwise folds before
-    /// and after the edit keep their lines, and those in it hide what they fold anew.
+    /// The lines under the list item zoomed into, read as a page of their own; nil unless zoomed into one.
+    private func zoomedItemLines() -> BlockMover.Nested? {
+        guard let z = listZoomStyle() else { return nil }
+        let start = NSMaxRange(z.title)
+        return BlockMover.Nested(string as NSString, lines: NSRange(location: start, length: max(0, NSMaxRange(z.range) - start)),
+                                 columns: z.columns)
+    }
+
+    /// Replaces `range` with `text` as one undo step that carries the folds. `folds` and `hidden` are
+    /// what is folded afterwards (without `hidden`, folds before and after the edit keep their lines, and
+    /// those in it hide what they fold anew). `lines` says where each line in `range` goes (by default,
+    /// each stays where it is: an edit that changes lines in place). Undo and redo carry the folds as they
+    /// are then back through the edit (one made or opened since stays so, see `foldsCarried`) and fold
+    /// again what the edit opened; the zoom follows them as it follows typing.
     func applyOutlineEdit(_ range: NSRange, with text: String, selection: NSRange, folds: Set<Int>,
-                          hidden: [Int: NSRange]? = nil, actionName: String) {
+                          hidden: [Int: NSRange]? = nil, lines: EditLineMap? = nil, actionName: String) {
         let ns = string as NSString
         guard NSMaxRange(range) <= ns.length else { return }
         let old = ns.substring(with: range)
+        let lines = lines ?? EditLineMap(inPlace: range, old: old as NSString, new: text as NSString)
         let oldSelection = selectedRange()
         let oldFolds = outlining.folds
         let oldHidden = outlining.hidden
+        let wasZoomed = outlining.zoom != nil
         let delta = (text as NSString).length - range.length
         let um = undoManager
         breakUndoCoalescing()
@@ -545,23 +579,53 @@ extension TypeTextView {
         replace(range, with: text, caret: nil, select: selection)
         outlining.suspended -= 1
         um?.enableUndoRegistration()
-        outlining.hidden = hidden ?? oldHidden.reduce(into: [:]) { kept, fold in
+        var hidden = hidden ?? oldHidden.reduce(into: [:]) { kept, fold in
             let (anchor, h) = fold
             if NSMaxRange(h) <= range.location { kept[anchor] = h }
             else if anchor >= NSMaxRange(range) { kept[anchor + delta] = NSRange(location: h.location + delta, length: h.length) }
         }
+        var folds = folds
+        // No fold hides what the zoom shows (undo can fold again a heading around it).
+        if let zoom = outlining.zoom {
+            for anchor in folds where anchor < zoom.location {
+                guard let h = hidden[anchor] ?? blockMap.foldRange(at: anchor), NSLocationInRange(zoom.location, h) else { continue }
+                folds.remove(anchor)
+                hidden[anchor] = nil
+            }
+        }
+        outlining.hidden = hidden
         outlining.folds = folds
         if !folds.isEmpty { startOutlineTracking() }
         refreshOutline()
         setSelectedRange(selection)
+        // Zoomed out by the edit (undoing a move made outside the zoom): what changed comes into sight.
+        if wasZoomed, outlining.zoom == nil { keepCaretInSight() }
+        // The folds this edit opened, which undoing it folds again, and those it kept, which undoing it puts back
+        // as they were while each is still as the edit left it (the text will be as it was too).
+        var reopen: [Int: NSRange?] = [:]
+        var kept: [(now: Int, hides: NSRange?, was: Int, hid: NSRange?)] = []
+        for anchor in oldFolds {
+            if let now = lines(anchor), outlining.folds.contains(now) { kept.append((now, outlining.hidden[now], anchor, oldHidden[anchor])) }
+            else { reopen[anchor] = oldHidden[anchor] }
+        }
+        let back = lines.inverse
         let changed = NSRange(location: range.location, length: (text as NSString).length)
         um?.registerUndo(withTarget: self) { [weak um] tv in
             // Only while this view still edits the page the move was made on, and holds what it wrote
             // (the window may show another page by now, with this page's undo reached from elsewhere).
             let ns = tv.string as NSString
             guard tv.undoManager === um, NSMaxRange(changed) <= ns.length, ns.substring(with: changed) == text else { return }
-            tv.applyOutlineEdit(changed, with: old, selection: oldSelection, folds: oldFolds,
-                                hidden: oldHidden.filter { oldFolds.contains($0.key) }, actionName: actionName)
+            var carried = tv.foldsCarried(replacing: changed, with: old, lines: back)
+            for (anchor, h) in reopen where !carried.folds.contains(anchor) {
+                carried.folds.insert(anchor)
+                carried.hidden[anchor] = h
+            }
+            for k in kept where tv.outlining.folds.contains(k.now) && tv.outlining.hidden[k.now] == k.hides {
+                carried.folds.insert(k.was)
+                carried.hidden[k.was] = k.hid
+            }
+            tv.applyOutlineEdit(changed, with: old, selection: oldSelection, folds: carried.folds, hidden: carried.hidden,
+                                lines: back, actionName: actionName)
         }
         um?.setActionName(actionName)
     }

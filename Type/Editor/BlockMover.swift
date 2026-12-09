@@ -276,19 +276,29 @@ enum BlockMover {
         return out
     }
 
-    /// The page's blocks with each folded section one block, as far as its fold hides.
+    /// The page's blocks with each folded section one block, as far as its fold hides: its heading and the
+    /// lines the fold hides. What shows below them is blocks of its own, a block that starts in the hidden
+    /// lines and runs on below them (a paragraph written on under the fold) only as far as it shows.
     private static func foldedBlocks(_ map: BlockMap, folded: Set<Int>, hidden: [Int: NSRange]) -> [BlockMap.Block] {
-        let blocks = map.blocks(folded: folded)
-        var out: [BlockMap.Block] = []
-        for block in blocks {
-            guard block.kind == .section, let h = hidden[block.range.location], h.location > block.range.location,
-                  NSMaxRange(h) < NSMaxRange(block.range) else { out.append(block); continue }
-            out.append(BlockMap.Block(range: NSRange(location: block.range.location, length: NSMaxRange(h) - block.range.location), kind: .section))
-            let shown = NSRange(location: NSMaxRange(h), length: NSMaxRange(block.range) - NSMaxRange(h))
-            out += map.blocks(folded: folded.subtracting([block.range.location]))
-                .filter { $0.range.location >= shown.location && NSMaxRange($0.range) <= NSMaxRange(shown) }
+        // Outermost first: a folded section whose heading a fold hides is part of that fold.
+        var units: [NSRange] = []
+        for s in map.sections where folded.contains(s.heading.location) && s.body.length > 0 {
+            guard !units.contains(where: { NSLocationInRange(s.range.location, $0) }) else { continue }
+            let end = hidden[s.heading.location].map { min(NSMaxRange($0), NSMaxRange(s.body)) } ?? NSMaxRange(s.body)
+            units.append(NSRange(location: s.range.location, length: max(end, NSMaxRange(s.heading)) - s.range.location))
         }
-        return out
+        guard !units.isEmpty else { return map.blocks }
+        var out = units.map { BlockMap.Block(range: $0, kind: .section) }
+        for block in map.blocks {
+            // A block never holds a heading, so it lies before a fold, after it, in it, or runs on out of it.
+            var range = block.range
+            for unit in units where NSLocationInRange(range.location, unit) {
+                range = NSRange(location: NSMaxRange(unit), length: max(0, NSMaxRange(range) - NSMaxRange(unit)))
+            }
+            guard range.length > 0, !units.contains(where: { NSLocationInRange(range.location, $0) }) else { continue }
+            out.append(BlockMap.Block(range: range, kind: block.kind))
+        }
+        return out.sorted { $0.range.location < $1.range.location }
     }
 
     /// `row` (sibling items, in order) split where a numbered list meets a bulleted one: two lists.
@@ -324,5 +334,174 @@ enum BlockMover {
         }
         guard map.items[ca[depth]].parent == map.items[cb[depth]].parent else { return nil }
         return (ca[depth], cb[depth])
+    }
+}
+
+extension BlockMover {
+    /// The lines under a list item zoomed into, read as a page of their own: the indentation that nests them
+    /// in the item taken off, so what shows at the zoom's top level (its child items and the notes written
+    /// under it) are that page's blocks, and move as blocks on a page do. A move worked out there is carried
+    /// back to the page, each line keeping the indentation it had (a blank line the move adds has none).
+    struct Nested {
+        /// The page, and the lines under the item in it.
+        let text: NSString
+        let range: NSRange
+        /// Those lines with the item's indentation taken off (`columns` of it: a tab counts four).
+        let page: NSString
+        let columns: Int
+        private let lines: [Line]
+
+        /// A line: where it starts here and on the nested page, the characters taken off its start, and the
+        /// spaces put back for a tab that reached deeper than the item's indentation.
+        private struct Line {
+            var text: Int, page: Int, cut: Int, pad: Int
+        }
+
+        /// `range` is whole lines; `columns` is how deep the lines under the item are indented (a tab counts four).
+        init(_ text: NSString, lines range: NSRange, columns: Int) {
+            self.text = text
+            self.range = NSIntersectionRange(range, NSRange(location: 0, length: text.length))
+            self.columns = columns
+            let page = NSMutableString()
+            var lines: [Line] = []
+            var at = self.range.location
+            while at < NSMaxRange(self.range) {
+                let end = min(NSMaxRange(text.lineRange(for: NSRange(location: at, length: 0))), NSMaxRange(self.range))
+                var i = at, taken = 0
+                while i < end, taken < columns, text.character(at: i) == 32 || text.character(at: i) == 9 {
+                    taken += text.character(at: i) == 9 ? 4 : 1
+                    i += 1
+                }
+                let pad = max(0, taken - columns)
+                let start = page.length
+                page.append(String(repeating: " ", count: pad))
+                page.append(text.substring(with: NSRange(location: i, length: end - i)))
+                lines.append(Line(text: at, page: start, cut: i - at, pad: pad))
+                at = end
+            }
+            self.page = page
+            self.lines = lines
+        }
+
+        private func line(text p: Int) -> Line {
+            var lo = 0, hi = lines.count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if lines[mid].text <= p { lo = mid } else { hi = mid - 1 }
+            }
+            return lines[lo]
+        }
+
+        private func line(page p: Int) -> Line {
+            var lo = 0, hi = lines.count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if lines[mid].page <= p { lo = mid } else { hi = mid - 1 }
+            }
+            return lines[lo]
+        }
+
+        /// Where `p` (here) is on the nested page. A line's start is its start there; a place in the indentation
+        /// taken off is where the line's text starts.
+        func toPage(_ p: Int) -> Int {
+            guard !lines.isEmpty, p > range.location else { return 0 }
+            guard p < NSMaxRange(range) else { return page.length }
+            let l = line(text: p)
+            let offset = p - l.text
+            if offset == 0 { return l.page }
+            return offset < l.cut ? l.page + l.pad : l.page + l.pad + offset - l.cut
+        }
+
+        /// Where `p` (on the nested page) is here. A line's start is its start here, before its indentation.
+        func toText(_ p: Int) -> Int {
+            guard !lines.isEmpty, p > 0 else { return range.location }
+            guard p < page.length else { return NSMaxRange(range) }
+            let l = line(page: p)
+            let offset = p - l.page
+            if offset == 0 { return l.text }
+            return offset < l.pad ? l.text + l.cut : l.text + l.cut + offset - l.pad
+        }
+
+        private func onPage(_ r: NSRange) -> NSRange {
+            let start = toPage(r.location)
+            return NSRange(location: start, length: max(0, toPage(NSMaxRange(r)) - start))
+        }
+
+        private func here(_ r: NSRange) -> NSRange {
+            let start = toText(r.location)
+            return NSRange(location: start, length: max(0, toText(NSMaxRange(r)) - start))
+        }
+
+        /// The folds on the nested page: those whose lines are under the item.
+        private func pageFolds(_ folded: Set<Int>, _ hidden: [Int: NSRange]) -> (Set<Int>, [Int: NSRange]) {
+            let inside = folded.filter { $0 >= range.location && $0 < NSMaxRange(range) }
+            var pageHidden: [Int: NSRange] = [:]
+            for anchor in inside { if let h = hidden[anchor] { pageHidden[toPage(anchor)] = onPage(h) } }
+            return (Set(inside.map(toPage)), pageHidden)
+        }
+
+        /// The blocks a press would move, here (see `BlockMover.plan`); nil when the selection reaches out of
+        /// the lines under the item (onto its title) or holds no block.
+        func plan(selection: NSRange, direction: Direction, folded: Set<Int> = [], hidden: [Int: NSRange] = [:]) -> Plan? {
+            guard page.length > 0, selection.location >= range.location else { return nil }
+            let (f, h) = pageFolds(folded, hidden)
+            guard let plan = BlockMover.plan(BlockMap(page), selection: onPage(selection), direction: direction, folded: f, hidden: h) else { return nil }
+            return Plan(units: here(plan.units), neighbour: plan.neighbour.map(here), siblings: [])
+        }
+
+        /// The move a press makes (see `BlockMover.move`), here; nil where nothing moves.
+        func move(selection: NSRange, direction: Direction, folded: Set<Int> = [], hidden: [Int: NSRange] = [:]) -> Move? {
+            guard page.length > 0, selection.location >= range.location else { return nil }
+            let (f, h) = pageFolds(folded, hidden)
+            guard let m = BlockMover.move(in: page as String, selection: onPage(selection), direction: direction, folded: f, hidden: h) else { return nil }
+            // Each line the move writes, back with the indentation of the line it was (one it adds has none).
+            var source: [Int: Line] = [:]
+            for l in lines where l.page >= m.range.location && l.page <= NSMaxRange(m.range) { source[m.map(l.page)] = l }
+            let written = m.text as NSString
+            var out = ""
+            var at = 0
+            while true {
+                let newline = written.range(of: "\n", options: .literal, range: NSRange(location: at, length: written.length - at))
+                let end = newline.location == NSNotFound ? written.length : newline.location
+                let segment = written.substring(with: NSRange(location: at, length: end - at))
+                if let l = source[m.range.location + at] {
+                    let pad = segment.prefix(l.pad)
+                    guard pad.count == l.pad, pad.allSatisfy({ $0 == " " }) else { return nil }
+                    out += text.substring(with: NSRange(location: l.text, length: l.cut)) + segment.dropFirst(l.pad)
+                } else {
+                    out += segment
+                }
+                guard newline.location != NSNotFound else { break }
+                out += "\n"
+                at = end + 1
+            }
+            let replaced = here(m.range)
+            let delta = (out as NSString).length - replaced.length
+            let newText = text.replacingCharacters(in: replaced, with: out) as NSString
+            let after = Nested(newText, lines: NSRange(location: range.location, length: range.length + delta), columns: columns)
+            // The page after the move, read again from the text it makes: they must agree, or nothing moves.
+            guard after.page.isEqual(to: page.replacingCharacters(in: m.range, with: m.text)) else { return nil }
+            let start = range.location, end = NSMaxRange(range)
+            /// Where a place here goes: each line keeps its indentation, and a place in its text goes where the
+            /// move takes the line's text.
+            let map: (Int) -> Int = { [self] p in
+                if p < start { return p }
+                if p >= end { return p + delta }
+                let l = line(text: p)
+                let lineStart = after.toText(m.map(l.page))
+                let offset = p - l.text
+                if offset <= l.cut { return lineStart + offset }
+                return lineStart + l.cut + m.map(toPage(p)) - m.map(l.page) - l.pad
+            }
+            /// A selection's end: moved with its text when the move kept it there, else where the move put it.
+            func placed(_ p: Int, _ onPageNow: Int) -> Int {
+                m.map(toPage(p)) == onPageNow ? map(p) : after.toText(onPageNow)
+            }
+            let selStart = placed(selection.location, m.selection.location)
+            let selEnd = max(selStart, placed(NSMaxRange(selection), NSMaxRange(m.selection)))
+            return Move(range: replaced, text: out, selection: NSRange(location: selStart, length: selEnd - selStart),
+                        moved: after.here(m.moved), neighbour: after.here(m.neighbour),
+                        oldMoved: here(m.oldMoved), oldNeighbour: here(m.oldNeighbour), map: map)
+        }
     }
 }
