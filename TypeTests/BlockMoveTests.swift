@@ -167,6 +167,34 @@ final class BlockMoveEditorTests: XCTestCase {
         return result
     }
 
+    /// A fold that hides less than its section (lines were written below it since it closed) stays
+    /// folded through moves elsewhere on the page and when it moves itself, hiding exactly its lines.
+    func testAFoldKeepsToItsLinesThroughMoves() {
+        let e = LiveEditor("one\n\ntwo\n\n## A\ntext\n\n## B\n")
+        defer { e.close() }
+        let a = at("## A", in: e)
+        e.tv.fold(a, animated: false)
+        e.caret(at: at("\n\n## B", in: e) + 1)
+        e.type("hi")
+        e.spin(0.05)
+        XCTAssertEqual(e.text, "one\n\ntwo\n\n## A\ntext\nhi\n## B\n")
+        XCTAssertEqual(e.tv.outlining.hidden[a], NSRange(location: a + 5, length: 5), "the fold keeps to what it hid")
+
+        e.caret(at: 0)
+        XCTAssertTrue(step(e) { e.tv.moveBlocks(.down) })
+        XCTAssertEqual(e.text, "two\n\none\n\n## A\ntext\nhi\n## B\n")
+        XCTAssertTrue(e.tv.isFolded(a), "a move elsewhere leaves the fold closed")
+        XCTAssertEqual(e.tv.outlining.hidden[a], NSRange(location: a + 5, length: 5), "hiding the same lines")
+        XCTAssertTrue(e.tv.isCollapsed(a + 5))
+        XCTAssertFalse(e.tv.isCollapsed(at("hi", in: e)), "and what was written below it still shows")
+
+        e.tv.undoManager!.undo()
+        e.tv.finishOutlineMotion()
+        XCTAssertEqual(e.text, "one\n\ntwo\n\n## A\ntext\nhi\n## B\n")
+        XCTAssertTrue(e.tv.isFolded(a))
+        XCTAssertEqual(e.tv.outlining.hidden[a], NSRange(location: a + 5, length: 5))
+    }
+
     func testAFoldOpensRatherThanHideABlockMovedIntoIt() {
         let md = "intro\n\n# A\n\nalpha\n"
         let e = LiveEditor(md)

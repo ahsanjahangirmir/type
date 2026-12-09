@@ -517,9 +517,10 @@ extension TypeTextView {
             bumpBlocks(plan?.units, direction: direction)
             return false
         }
-        let folds = foldsKept(by: move)
+        let kept = foldsKept(by: move)
         animateMove(move) { [self] in
-            applyOutlineEdit(move.range, with: move.text, selection: move.selection, folds: folds, actionName: "Move")
+            applyOutlineEdit(move.range, with: move.text, selection: move.selection, folds: kept.folds, hidden: kept.hidden,
+                             actionName: "Move")
         }
         return true
     }

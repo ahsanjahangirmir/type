@@ -2,22 +2,36 @@ import Foundation
 
 /// Moving blocks (⌥⌘↑ / ⌥⌘↓, see `moveBlocks` and BlockMover): what the folds do when blocks move.
 extension TypeTextView {
-    /// The folds after `move`, each following its heading or list item. A fold stays only while it hides
-    /// the same lines as before: one the move would make hide more (a block moved in under a folded
-    /// heading, or the lines under a heading moved up past it) opens, so a move never hides text.
-    func foldsKept(by move: BlockMover.Move) -> Set<Int> {
-        guard !outlining.folds.isEmpty else { return [] }
+    /// The folds after `move`, each following its heading or list item, and the lines each then hides.
+    /// A fold stays only while it hides the same lines as before and its section takes in nothing new:
+    /// one the move would make hide more (a block moved in under a folded heading, or the lines under a
+    /// heading moved up past it) opens, so a move never hides text. A fold keeps to exactly the lines it
+    /// hid, so lines written below it since it closed (which its section took in, and which show) stay
+    /// in sight and leave it folded.
+    func foldsKept(by move: BlockMover.Move) -> (folds: Set<Int>, hidden: [Int: NSRange]) {
+        guard !outlining.folds.isEmpty else { return ([], [:]) }
         let ns = string as NSString
         let new = ns.replacingCharacters(in: move.range, with: move.text) as NSString
-        let map = BlockMap(new)
-        var kept = Set<Int>()
+        let oldMap = BlockMap(ns), newMap = BlockMap(new)
+        var folds = Set<Int>()
+        var hidden: [Int: NSRange] = [:]
         for anchor in outlining.folds {
+            guard let section = oldMap.foldRange(at: anchor) else { continue }
+            let was = outlining.hidden[anchor] ?? section
             let moved = move.map(anchor)
-            guard let hidden = map.foldRange(at: moved) else { continue }
-            let was = outlining.hidden[anchor] ?? BlockMap(ns).foldRange(at: anchor)
-            if let was, was.length == hidden.length, ns.substring(with: was) == new.substring(with: hidden) { kept.insert(moved) }
+            guard NSMaxRange(was) <= ns.length, NSMaxRange(was) <= NSMaxRange(section),
+                  let after = newMap.foldRange(at: moved) else { continue }
+            let now = NSRange(location: moved + (was.location - anchor), length: was.length)
+            guard now.location == after.location, NSMaxRange(now) <= NSMaxRange(after),
+                  ns.substring(with: was) == new.substring(with: now) else { continue }
+            // What shows below the fold within its section must be what showed there before.
+            let below = ns.substring(with: NSRange(location: NSMaxRange(was), length: NSMaxRange(section) - NSMaxRange(was)))
+            let nowBelow = new.substring(with: NSRange(location: NSMaxRange(now), length: NSMaxRange(after) - NSMaxRange(now)))
+            guard below == nowBelow else { continue }
+            folds.insert(moved)
+            hidden[moved] = now
         }
-        return kept
+        return (folds, hidden)
     }
 
     /// Before `range` is replaced with `text` (a move, or its undo): boards and diagrams keep their
