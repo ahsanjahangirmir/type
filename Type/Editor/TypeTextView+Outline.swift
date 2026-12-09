@@ -150,12 +150,21 @@ extension TypeTextView {
         }
         outlining.folds = Set(hidden.keys)
         outlining.hidden = hidden
-        // The zoom goes when its heading or list item does (or the text no longer reaches its end).
-        if let zoom = outlining.zoom, NSMaxRange(zoom) > ns.length || (map.section(at: zoom.location) == nil && map.itemIndex(at: zoom.location) == nil) {
+        // The zoom goes when its heading or list item does (or the text no longer reaches its end, or
+        // its section has become the whole page).
+        if let zoom = outlining.zoom, NSMaxRange(zoom) > ns.length || (map.section(at: zoom.location) == nil && map.itemIndex(at: zoom.location) == nil)
+            || map.section(at: zoom.location).map({ isWholePage($0, in: ns) }) == true {
             outlining.zoom = nil
             outlining.zoomScrollY = nil
+            // The caret stays in sight, though it moved while zoomed (in typewriter mode, in the middle).
+            if config?.typewriterScrolling == true {
+                centerCaretIfNeeded(animated: false)
+            } else if let caret = caretFrame(), !visibleRect.intersects(caret) {
+                scrollRangeToVisible(selectedRange())
+            }
             outlining.onZoomChange?()
         }
+        restyleForListZoom()
         var spans = Array(hidden.values)
         if let zoom = outlining.zoom {
             spans.append(NSRange(location: 0, length: zoom.location))
@@ -198,20 +207,36 @@ extension TypeTextView {
     @discardableResult
     func zoom(into anchor: Int, animated: Bool = true) -> Bool {
         let map = blockMap
+        if let section = map.section(at: anchor), isWholePage(section, in: map.text) {
+            // A title heading's section is the page: zooming there shows it all.
+            guard outlining.zoom != nil else { return false }
+            zoomOut(animated: animated)
+            return true
+        }
         guard let target = zoomTarget(at: anchor, map: map), target.range != outlining.zoom else { return false }
         let old = outlining.zoom
         let change = { [self] in
             if old == nil, let clip = enclosingScrollView?.contentView { outlining.zoomScrollY = clip.bounds.origin.y }
+            // The caret stays where it was when the zoom shows it (the very end of the page too);
+            // otherwise it goes to the end of the heading or item zoomed into.
+            let selection = selectedRange()
+            let kept = keptInZoom(selection, target.range)
             outlining.zoom = target.range
             outlining.folds.remove(anchor)
+            // Nor does a fold around it hide it (it may sit in a folded section: the crumbs, back and forward).
+            // (Folds inside it stay.)
+            for (fold, hides) in outlining.hidden where fold < target.range.location && NSLocationInRange(target.range.location, hides) {
+                outlining.folds.remove(fold)
+            }
             startOutlineTracking()
             refreshOutline()
-            if !NSLocationInRange(selectedRange().location, target.range) {
+            if kept != selection {
                 var end = NSMaxRange(target.line)
                 if end > target.line.location, (string as NSString).character(at: end - 1) == 10 { end -= 1 }
                 setSelectedRange(NSRange(location: end, length: 0))
             }
             scrollToTop()
+            centerCaretIfNeeded(animated: false)
             outlining.onZoomChange?()
         }
         guard animated, window != nil else { change(); return true }
@@ -222,11 +247,20 @@ extension TypeTextView {
         return true
     }
 
-    /// ⌥⌘↩: zooms into the innermost section at the caret (never out of a list item zoomed into).
+    /// ⌥⌘↩: zooms into the innermost list item at the caret (bulleted, numbered or checklist, with
+    /// or without children), or when the caret is in none, the innermost section. Never out: false
+    /// when that is already the zoom, or holds it.
     @discardableResult
     func zoomIntoSectionAtCaret() -> Bool {
-        guard let section = blockMap.section(containing: selectedRange().location) else { return false }
-        if let zoom = outlining.zoom, section.range.location < zoom.location { return false }
+        let map = blockMap
+        let caret = selectedRange().location
+        if let i = map.itemIndex(containing: caret) {
+            let item = map.items[i]
+            guard outlining.zoom.map({ item.line.location > $0.location }) ?? true else { return false }
+            return zoom(into: item.line.location)
+        }
+        guard let section = map.section(containing: caret) else { return false }
+        if let zoom = outlining.zoom, section.range.location <= zoom.location { return false }
         return zoom(into: section.heading.location)
     }
 
@@ -244,6 +278,12 @@ extension TypeTextView {
                 scroll.reflectScrolledClipView(clip)
             }
             outlining.zoomScrollY = nil
+            // The caret stays in sight, though it moved while zoomed (in typewriter mode, in the middle).
+            if config?.typewriterScrolling == true {
+                centerCaretIfNeeded(animated: false)
+            } else if let caret = caretFrame(), !visibleRect.intersects(caret) {
+                scrollRangeToVisible(selectedRange())
+            }
             outlining.onZoomChange?()
         }
         guard animated, window != nil else { return change() }
@@ -254,21 +294,10 @@ extension TypeTextView {
     /// when not zoomed.
     @discardableResult
     func stepOutOfZoom() -> Bool {
-        guard let current = outlining.zoom else { return false }
-        let map = blockMap
-        if let i = map.itemIndex(at: current.location) {
-            if let parent = map.items[i].parent {
-                zoom(into: map.items[parent].line.location)
-            } else if let section = map.section(containing: current.location), section.heading.location < current.location {
-                zoom(into: section.heading.location)
-            } else {
-                zoomOut()
-            }
-        } else if let section = zoomedSection, let parent = map.ancestors(of: section).last {
-            zoom(into: parent.heading.location)
-        } else {
-            zoomOut()
-        }
+        guard outlining.zoom != nil else { return false }
+        // One breadcrumb back (see zoomChain).
+        let chain = zoomChain()
+        if chain.count > 1 { zoom(into: chain[chain.count - 2]) } else { zoomOut() }
         return true
     }
 
@@ -353,13 +382,15 @@ extension TypeTextView {
     }
 
     /// `range` kept inside the zoomed section. It stops before the section's last newline when a
-    /// hidden heading follows: removing that newline would join the heading onto a shown line.
+    /// hidden heading follows: removing that newline would join the heading onto a shown line. It
+    /// starts no earlier than the text of the heading or item zoomed into: its prefix stays.
     func keptInZoom(_ range: NSRange, _ zoom: NSRange) -> NSRange {
         let ns = string as NSString
         guard NSMaxRange(zoom) <= ns.length else { return range }
         var end = NSMaxRange(zoom)
         if end < ns.length, end > zoom.location, ns.character(at: end - 1) == 10 { end -= 1 }
-        let lower = min(max(range.location, zoom.location), end)
+        let start = min(blockPrefixEnd(of: contentLineRange(at: zoom.location)), end)
+        let lower = min(max(range.location, start), end)
         let upper = max(min(NSMaxRange(range), end), lower)
         return NSRange(location: lower, length: upper - lower)
     }
@@ -395,6 +426,9 @@ extension TypeTextView {
         o.zoom = nil
         o.zoomScrollY = nil
         o.refreshScheduled = false
+        o.styledZoom = nil
+        o.listZoomCache = nil
+        o.zoomEdit = nil
         setFoldHover(nil)
         setCollapsedSpans([])
         if zoomed { o.onZoomChange?() }
@@ -421,6 +455,7 @@ extension TypeTextView {
             let edited = storage.editedRange, delta = storage.changeInLength
             MainActor.assumeIsolated {
                 self?.outlining.version += 1
+                self?.listZoomTextChanged(edited: edited, delta: delta)
                 self?.outlineTextChanged(edited: edited, delta: delta)
             }
         }
@@ -451,11 +486,14 @@ extension TypeTextView {
         o.folds = folds
         o.hidden = hidden
         if let zoom = o.zoom {
-            if edited.location >= zoom.location && oldEnd <= NSMaxRange(zoom) {
+            let inside = edited.location >= zoom.location && oldEnd <= NSMaxRange(zoom)
+            // An undo or redo of something outside the zoom zooms out, so what it changes shows.
+            let unseen = !inside && (undoManager?.isUndoing == true || undoManager?.isRedoing == true)
+            if inside {
                 o.zoom = NSRange(location: zoom.location, length: zoom.length + delta)
-            } else if oldEnd <= zoom.location && edited.location < zoom.location {
+            } else if oldEnd <= zoom.location && edited.location < zoom.location && !unseen {
                 o.zoom = NSRange(location: zoom.location + delta, length: zoom.length)
-            } else if edited.location < NSMaxRange(zoom) {
+            } else if edited.location < NSMaxRange(zoom) || unseen {
                 o.zoom = nil
                 o.zoomScrollY = nil
                 DispatchQueue.main.async { [weak self] in self?.outlining.onZoomChange?() }

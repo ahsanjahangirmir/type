@@ -53,10 +53,10 @@ extension TypeTextView {
     func animateZoom(carrying anchor: Int, change: () -> Void) {
         finishOutlineMotion()
         let map = blockMap
-        guard !Motion.reduced, let section = map.section(at: anchor), !isCollapsed(anchor) || outlining.zoom != nil else { return crossfade(change) }
+        guard !Motion.reduced, let target = zoomTarget(at: anchor, map: map), !isCollapsed(anchor) || outlining.zoom != nil else { return crossfade(change) }
         let vis = visibleRect
         guard let before = motionSnapshot(vis) else { return change() }
-        let end = NSMaxRange(section.range)
+        let end = NSMaxRange(target.range)
         let oldTop = lineTop(at: anchor), oldBottom = min(lineTop(at: end), vis.maxY)
         change()
         let vis2 = visibleRect
@@ -276,9 +276,14 @@ final class OutlineMotionView: NSView {
 
     private var scale: CGFloat { window?.backingScaleFactor ?? 2 }
 
-    /// A layer frame for a band `top` points down, `height` tall (the root layer's origin is at the bottom).
+    /// A layer frame for a band `top` points down, `height` tall (the root layer's origin is at the bottom),
+    /// its edges on the pixel grid: a slice there shows its pixels as they were drawn, so the last frame
+    /// is the page itself and nothing shifts or sharpens when the real text takes over.
     private func frame(top: CGFloat, height: CGFloat) -> CGRect {
-        CGRect(x: 0, y: bounds.height - top - height, width: bounds.width, height: height)
+        // (A band with no lines laid out comes as infinite: nothing to show.)
+        guard top.isFinite, height.isFinite else { return .zero }
+        let t = (top * scale).rounded() / scale, b = ((top + height) * scale).rounded() / scale
+        return CGRect(x: 0, y: bounds.height - b, width: bounds.width, height: b - t)
     }
 
     @discardableResult
@@ -296,7 +301,7 @@ final class OutlineMotionView: NSView {
         l.frame = frame(top: top, height: height)
         l.contentsScale = scale
         let px = CGFloat(image.width) / max(bounds.width, 1)
-        let crop = CGRect(x: 0, y: (top * px).rounded(), width: CGFloat(image.width), height: (height * px).rounded())
+        let crop = CGRect(x: 0, y: (top * px).rounded(), width: CGFloat(image.width), height: ((top + height) * px).rounded() - (top * px).rounded())
         l.contents = image.cropping(to: crop)
         l.contentsGravity = .resize
         l.backgroundColor = background
@@ -305,6 +310,7 @@ final class OutlineMotionView: NSView {
     }
 
     func slide(_ l: CALayer, fromTop: CGFloat, toTop: CGFloat, spring: CASpringAnimation) {
+        guard fromTop.isFinite, toTop.isFinite else { l.isHidden = true; return }
         let h = l.bounds.height
         let from = frame(top: fromTop, height: h), to = frame(top: toTop, height: h)
         let a = spring.copy() as! CASpringAnimation

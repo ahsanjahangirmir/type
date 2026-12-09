@@ -530,8 +530,11 @@ extension FeedbackRoundTests {
         e.tv.fold(ideas, animated: false)
         e.tv.fold((e.text as NSString).range(of: "## Side hustles").location, animated: false)
         XCTAssertTrue(shown("Crypto course", in: e))
-        let ring = try XCTUnwrap(e.tv.foldedBulletRingRect(ideas)?.rect)
-        XCTAssertNil(e.tv.bulletAnchor(at: NSPoint(x: ring.midX, y: ring.midY)))
+        // Drawn as the title, without its bullet: where it was does nothing.
+        XCTAssertNil(e.tv.foldedBulletRingRect(ideas), "the title shows no bullet")
+        let lm = try XCTUnwrap(e.tv.layoutManager)
+        let frag = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: ideas), effectiveRange: nil)
+        XCTAssertNil(e.tv.bulletAnchor(at: NSPoint(x: frag.minX + e.tv.textContainerOrigin.x + 4, y: frag.midY + e.tv.textContainerOrigin.y)))
         // An item inside still folds.
         let crypto = (e.text as NSString).lineRange(for: NSRange(location: (e.text as NSString).range(of: "Crypto course").location, length: 0)).location
         e.tv.fold(crypto, animated: false)

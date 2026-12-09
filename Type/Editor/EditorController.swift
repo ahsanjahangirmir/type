@@ -119,6 +119,7 @@ final class EditorController: ObservableObject {
             if self.outline != result.1 { self.outline = result.1 }
             self.rail.setHeadings(self.outline)
             self.updateCurrentHeading()
+            self.refreshZoomTrail()
         }
     }
 

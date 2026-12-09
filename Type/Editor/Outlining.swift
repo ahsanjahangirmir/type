@@ -4,7 +4,7 @@ import AppKit
 struct OutlineViewState: Equatable {
     /// Where each folded heading or list item starts.
     var folds: [Int] = []
-    /// The section zoomed into.
+    /// The section or list item zoomed into.
     var zoom: NSRange?
     /// Where the page was scrolled before zooming in.
     var zoomScrollY: CGFloat?
@@ -19,7 +19,8 @@ final class Outlining {
     var folds: Set<Int> = []
     /// What each fold hid when last laid out, so an edit that reaches into one can drop it.
     var hidden: [Int: NSRange] = [:]
-    /// The section zoomed into: its heading line through its last line. It follows edits inside it.
+    /// The section or list item zoomed into: its heading or item line through its last line. It
+    /// follows edits inside it.
     var zoom: NSRange?
     var zoomScrollY: CGFloat?
     /// Moves and undo apply their own mapping of the folds; edits made meanwhile leave them alone.
@@ -30,7 +31,17 @@ final class Outlining {
     var version = 0
     var cachedMap: (version: Int, map: BlockMap)?
     /// The page's name, so the breadcrumbs needn't repeat a title heading that says the same.
-    var pageTitle: String?
+    var pageTitle: (() -> String?)?
+    /// The list item zoom the text was last styled for (see TypeTextView+ListZoom): where its
+    /// line starts and how far its lines are indented, and its lines then, kept through edits.
+    var styledZoom: (anchor: Int, columns: Int, range: NSRange)?
+    /// The list item zoom worked out for a version of the text, so each restyle needn't again.
+    var listZoomCache: (version: Int, zoom: NSRange, value: MarkdownStyler.ListZoom?)?
+    /// Restyles a range of the page (nil: all of it), so a list item zoomed into is drawn as the title.
+    var restyle: ((NSRange?) -> Void)?
+    /// What was edited while zoomed since the zoomed item's lines were last kept inside it.
+    var zoomEdit: NSRange?
+    var keepingZoomWhole = false
     /// Called when the zoom changes (the editor's breadcrumbs, outline and counts follow it).
     var onZoomChange: (() -> Void)?
     /// Called when lines fold or unfold (the scroll rail's heading marks move).

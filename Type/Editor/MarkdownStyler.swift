@@ -161,6 +161,10 @@ final class MarkdownStyler {
     var diagramSize: ((String) -> CGSize)?
     /// Whether the diagram fenced at this location shows its code instead.
     var diagramShowsCode: ((Int) -> Bool)?
+    /// The list item the page is zoomed into, if any (see MarkdownStyler+Outline).
+    var listZoom: (() -> ListZoom?)?
+    /// That zoom, read once for each restyle.
+    private(set) var activeListZoom: ListZoom?
 
     init(config: EditorConfig) { self.config = config }
 
@@ -316,6 +320,9 @@ final class MarkdownStyler {
         if range.location == NSNotFound { range = full }
         // A list item's spacing depends on the line after it, so restyle the line above too.
         if range.location > 0 { range = NSUnionRange(range, ns.paragraphRange(for: NSRange(location: range.location - 1, length: 0))) }
+        // A list item's continuation lines sit under its text, so they follow it (MarkdownStyler+Outline).
+        activeListZoom = listZoom?()
+        range = extendedOverContinuations(range, edited: requested, in: ns)
         // Column widths depend on every row, so a table is always restyled whole. So is a table the
         // edit broke up or shortened (found by its styling, which still covers what it was): none of
         // its old rows may keep a table's hidden pipes and grid once they aren't one.
@@ -398,6 +405,7 @@ final class MarkdownStyler {
                 p.lineHeightMultiple = 0.45
                 s.addAttribute(.paragraphStyle, value: p, range: enclosing)
             }
+            hideRange(s, NSRange(location: line.location, length: zoomHiddenIndent(ns, line: line)), prefix: true)
             return
         }
         // A blank line is a full body line (base attributes), so the caret sits
@@ -466,6 +474,10 @@ final class MarkdownStyler {
         }
         // Lists & tasks
         else if let m = MDPattern.list.firstMatch(in: text, range: textRange) {
+            if activeListZoom?.title.location == line.location {
+                return styleZoomTitle(s, ns: ns, line: line, enclosing: enclosing, match: m)
+            }
+            let hiddenIndent = zoomHiddenIndent(ns, line: line)
             let markerRange = NSRange(location: line.location, length: m.range.length)
             let bullet = NSRange(location: line.location + m.range(at: 2).location, length: m.range(at: 2).length)
             let isTask = m.range(at: 3).location != NSNotFound
@@ -493,7 +505,7 @@ final class MarkdownStyler {
                 let trailing = NSRange(location: box.location + 3, length: max(0, box.length - 3))
                 s.addAttribute(.typeHiddenPrefix, value: true, range: trailing)
                 let markerWidth = boxWidth + (ns.substring(with: trailing) as NSString).size(withAttributes: [.font: font()]).width
-                indentList(s, indent: NSRange(location: line.location, length: m.range(at: 1).length), markerWidth: markerWidth, enclosing: enclosing)
+                indentList(s, indent: NSRange(location: line.location, length: m.range(at: 1).length), markerWidth: markerWidth, enclosing: enclosing, hidden: hiddenIndent)
                 styleInline(s, ns: ns, range: NSRange(location: NSMaxRange(markerRange), length: NSMaxRange(line) - NSMaxRange(markerRange)))
                 return
             } else if "-*+".contains(ns.substring(with: bullet)) {
@@ -516,8 +528,12 @@ final class MarkdownStyler {
             for i in bullet.location..<NSMaxRange(bullet) {
                 if let kern = s.attribute(.kern, at: i, effectiveRange: nil) as? CGFloat { markerWidth += kern }
             }
-            indentList(s, indent: NSRange(location: line.location, length: indentLength), markerWidth: markerWidth, enclosing: enclosing)
+            indentList(s, indent: NSRange(location: line.location, length: indentLength), markerWidth: markerWidth, enclosing: enclosing, hidden: hiddenIndent)
             contentStart = NSMaxRange(markerRange)
+        }
+        // Lines indented under a list item
+        else if let start = styleContinuationLine(s, ns: ns, line: line, enclosing: enclosing) {
+            contentStart = start
         }
 
         styleInline(s, ns: ns, range: NSRange(location: contentStart, length: NSMaxRange(line) - contentStart))
@@ -525,14 +541,17 @@ final class MarkdownStyler {
 
     /// Indents a list item: the item sits `listIndent` in from the margin, each
     /// nesting level (a tab or four spaces) steps in by `levelIndent`, and wrapped
-    /// lines align with the text after the marker.
-    private func indentList(_ s: NSTextStorage, indent: NSRange, markerWidth: CGFloat, enclosing: NSRange) {
+    /// lines align with the text after the marker. The first `hidden` characters of the indentation
+    /// are hidden (in a zoomed list item, what nests its lines under it).
+    private func indentList(_ s: NSTextStorage, indent: NSRange, markerWidth: CGFloat, enclosing: NSRange, hidden: Int = 0) {
         let base = (config.fontSize * 1.2).rounded()
         let level = (config.fontSize * 1.5).rounded()
         let spaceWidth = (" " as NSString).size(withAttributes: [.font: font()]).width
         let ns = s.string as NSString
         var leading: CGFloat = 0
-        for i in indent.location..<NSMaxRange(indent) {
+        let hidden = min(hidden, indent.length)
+        hideRange(s, NSRange(location: indent.location, length: hidden), prefix: true)
+        for i in (indent.location + hidden)..<NSMaxRange(indent) {
             if ns.character(at: i) == 9 {
                 leading = (leading / level).rounded(.down) * level + level
             } else {
@@ -544,13 +563,7 @@ final class MarkdownStyler {
         p.tabStops = (1...12).map { NSTextTab(textAlignment: .natural, location: base + CGFloat($0) * level) }
         p.defaultTabInterval = level
         // Items of one list sit close together, like Word and Notes; the gap comes after the list.
-        let next = NSMaxRange(enclosing)
-        if next < ns.length {
-            let nextLine = ns.lineRange(for: NSRange(location: next, length: 0))
-            if MDPattern.list.firstMatch(in: ns.substring(with: nextLine), range: NSRange(location: 0, length: nextLine.length)) != nil {
-                p.paragraphSpacing = (config.fontSize * 0.2).rounded()
-            }
-        }
+        if continuesList(after: enclosing, in: ns) { p.paragraphSpacing = (config.fontSize * 0.2).rounded() }
         s.addAttribute(.paragraphStyle, value: p, range: enclosing)
     }
 
@@ -753,7 +766,7 @@ final class MarkdownStyler {
         return width
     }
 
-    private func styleInline(_ s: NSTextStorage, ns: NSString, range: NSRange) {
+    func styleInline(_ s: NSTextStorage, ns: NSString, range: NSRange) {
         guard range.length > 0 else { return }
         let source = ns.substring(with: range)
         // Escaped characters are hidden behind placeholders so no pattern can use them as syntax.
@@ -857,7 +870,7 @@ final class MarkdownStyler {
     }
 
     /// A syntax marker: dimmed and hidden.
-    private func marker(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
+    func marker(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
         dim(s, r)
         hideRange(s, r, prefix: prefix)
     }
