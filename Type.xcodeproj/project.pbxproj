@@ -33,6 +33,7 @@
 		190BC6E0CFB0A1CDCC0FA1E1 /* NavigationHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2484B08E9FC6F0549BB5E2F /* NavigationHistory.swift */; };
 		19DBFEDFE2468995055CAFD9 /* TypeTextView+Folding.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD65CA3B50C02F64DDE37237 /* TypeTextView+Folding.swift */; };
 		1A5945E01EE295BA5056CE9E /* OpenQuicklyPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDBAED4AD7BE5A55CD9547FB /* OpenQuicklyPanel.swift */; };
+		1D0A09F93FBD942A6C2D7A85 /* ChromePolishTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D80BBF238000613DC11FB893 /* ChromePolishTests.swift */; };
 		1D8C96A60619E044960207CA /* LibrarySidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03D8F99C04E321036C6274BB /* LibrarySidebar.swift */; };
 		1E6679DEF985824F4B3D041F /* BugReportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 236848C40BDC5CFAE30DA01D /* BugReportTests.swift */; };
 		21E9D6E4B7189A6C0FFD2B8F /* EditorPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBDC881F61EA8A2CDDCDFF1F /* EditorPane.swift */; };
@@ -132,6 +133,7 @@
 		C53B305E138E6331235897F3 /* EditorController+Board.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EEEF58D974C18F1EA33EB7 /* EditorController+Board.swift */; };
 		C7D46F5CDDE751791F174B7F /* TypeTextView+Clipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7016100338D97371F9A86F6A /* TypeTextView+Clipboard.swift */; };
 		C840E15D17D2CF35B87D7911 /* OutlineCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E2CD44EA48F5BE188FA7866 /* OutlineCommands.swift */; };
+		C92E5A3C586B1D925C7E0702 /* FullScreenToolbarTint.swift in Sources */ = {isa = PBXBuildFile; fileRef = E04F8ABF48B05313FEA7BD23 /* FullScreenToolbarTint.swift */; };
 		CB7AAA053C3C5B1FAD484580 /* FontTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD3BF12BA31EBFD89872A9D3 /* FontTests.swift */; };
 		CD84EBF6AC9C303C89889F0F /* ZoomBreadcrumbs.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9ECD908CB5DCB4487E6D915 /* ZoomBreadcrumbs.swift */; };
 		CDE22414186068174B3E881D /* BoardController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0BE9FAE0795E7946549623 /* BoardController.swift */; };
@@ -307,10 +309,12 @@
 		D158D602020D9E8640AF0B52 /* TypeTextView+Board.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TypeTextView+Board.swift"; sourceTree = "<group>"; };
 		D33146521B11760C4D31206F /* Outlining.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Outlining.swift; sourceTree = "<group>"; };
 		D599C71EC18F136D0D8CEFCD /* LibraryFixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryFixTests.swift; sourceTree = "<group>"; };
+		D80BBF238000613DC11FB893 /* ChromePolishTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromePolishTests.swift; sourceTree = "<group>"; };
 		DB15BB5B62985B2D4F91CE01 /* TypeTextView+FormatMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TypeTextView+FormatMenu.swift"; sourceTree = "<group>"; };
 		DBDC881F61EA8A2CDDCDFF1F /* EditorPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorPane.swift; sourceTree = "<group>"; };
 		DCBDA4AF9554516FC04C0E25 /* BoardBlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardBlockView.swift; sourceTree = "<group>"; };
 		DFDF6F6F85F4487A25C7B8F1 /* MarkdownHTML+Board.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MarkdownHTML+Board.swift"; sourceTree = "<group>"; };
+		E04F8ABF48B05313FEA7BD23 /* FullScreenToolbarTint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FullScreenToolbarTint.swift; sourceTree = "<group>"; };
 		E1C6F412080D1D3AA6530056 /* FoldingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FoldingTests.swift; sourceTree = "<group>"; };
 		E55C4E7F0393092C2F1FBC12 /* SidebarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarTests.swift; sourceTree = "<group>"; };
 		E792F8410EEB080833877ADE /* DiagramStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagramStyle.swift; sourceTree = "<group>"; };
@@ -469,6 +473,7 @@
 				DBDC881F61EA8A2CDDCDFF1F /* EditorPane.swift */,
 				FD4F72699DF2E980F01EBBC3 /* FontPicker.swift */,
 				99E375691E1E311CA4E6AFA4 /* FormatBar.swift */,
+				E04F8ABF48B05313FEA7BD23 /* FullScreenToolbarTint.swift */,
 				79BFFB7056EF308FD5F6068C /* GlassComponents.swift */,
 				96F8639512DA17D4E9838DBF /* GoalCelebration.swift */,
 				8B88D1A8E810BFB1C04F118D /* HeadingRail.swift */,
@@ -571,6 +576,7 @@
 				A6B3B78254E0D9E6AE0CA60B /* BoardUXTests.swift */,
 				236848C40BDC5CFAE30DA01D /* BugReportTests.swift */,
 				C51BF503C7BC54514C66BC97 /* CaretSmoothnessTests.swift */,
+				D80BBF238000613DC11FB893 /* ChromePolishTests.swift */,
 				66966B932C364F92A970575C /* ChromeVisibilityTests.swift */,
 				43F5E5D111E6E5E347603B52 /* CollapseTests.swift */,
 				83F431BEEEEE6BB791DFBF8B /* DiagramTests.swift */,
@@ -739,6 +745,7 @@
 				BCBB6423E9B833877A27F001 /* FontCatalogue.swift in Sources */,
 				84123EE99BD23FD43C450405 /* FontPicker.swift in Sources */,
 				765716C6CD7E7BC699C97F30 /* FormatBar.swift in Sources */,
+				C92E5A3C586B1D925C7E0702 /* FullScreenToolbarTint.swift in Sources */,
 				74BE0B7E4F018D977243A68D /* FuzzyMatch.swift in Sources */,
 				91125ADC6D496899EC0E4A07 /* GlassComponents.swift in Sources */,
 				5DEAA000FD4D1CE09ACA4CC3 /* GoalCelebration.swift in Sources */,
@@ -828,6 +835,7 @@
 				E3D0E2AF63765FAD5A20E57C /* BoardUXTests.swift in Sources */,
 				1E6679DEF985824F4B3D041F /* BugReportTests.swift in Sources */,
 				D0AE1182D1086FEA66335021 /* CaretSmoothnessTests.swift in Sources */,
+				1D0A09F93FBD942A6C2D7A85 /* ChromePolishTests.swift in Sources */,
 				12DAC91B1847FCB427E72DE5 /* ChromeVisibilityTests.swift in Sources */,
 				DB133A6E584D53E95F3BF1DB /* CollapseTests.swift in Sources */,
 				0B9E8790C42669ABDF3A8FB5 /* DiagramTests.swift in Sources */,

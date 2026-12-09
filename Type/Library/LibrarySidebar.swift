@@ -52,7 +52,7 @@ struct LibrarySidebar: View {
         return Self.stableOrder(previous: order, sorted: sorted.map(\.url), renames: library.renames).compactMap { byURL[$0] }
     }
 
-    /// The tags the current notebook's pages have (the bottom bar's filter offers these).
+    /// The tags the current notebook's pages have (the filter above the bottom bar offers these).
     private func tagsInUse(_ pages: [PageInfo]) -> [PageTag] { pageTags.inUse(among: pages.map(\.url)) }
 
     /// `pages`, or only those with the tag being filtered by.
@@ -76,12 +76,12 @@ struct LibrarySidebar: View {
                 SearchResultsList(state: state, search: search)
                     .transition(.opacity)
             } else {
-                browser(pages, tags: inUse)
+                browser(pages)
                     .transition(.opacity)
             }
         }
         .animation(.easeOut(duration: 0.15), value: search.isActive)
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar(tags: search.isActive ? [] : inUse) }
         .background {
             // A faint wash of the theme inside the sidebar's glass, so the window reads as one surface.
             if let chrome = settings.theme.palette.chrome {
@@ -128,25 +128,12 @@ struct LibrarySidebar: View {
         }
     }
 
-    /// The notebook switcher and the current notebook's pages (shown when not searching), with the
-    /// tag filter between them when any page here is tagged.
-    private func browser(_ pages: [PageInfo], tags: [PageTag]) -> some View {
+    /// The notebook switcher and the current notebook's pages (shown when not searching).
+    private func browser(_ pages: [PageInfo]) -> some View {
         VStack(spacing: 0) {
             header
                 .padding(.horizontal, 8)
                 .padding(.bottom, 4)
-            if !tags.isEmpty, !state.notebookListOpen {
-                TagFilterDots(tags: tags, active: state.tagFilter) { tag in
-                    withAnimation(Motion.animation(.snappy(duration: 0.22))) {
-                        state.tagFilter = state.tagFilter == tag ? nil : tag
-                    }
-                }
-                // The first dot lines up with the page titles below.
-                .padding(.leading, 8 + 10 - TagFilterDots.inset)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 2)
-                .transition(.opacity)
-            }
             ScrollView {
                 VStack(spacing: 0) {
                     if state.notebookListOpen {
@@ -195,7 +182,6 @@ struct LibrarySidebar: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { listFocused = true }
             }
         }
-        .animation(Motion.animation(.snappy(duration: 0.22)), value: tags)
     }
 
     // MARK: Header (notebook switcher)
@@ -355,12 +341,31 @@ struct LibrarySidebar: View {
 
     // MARK: Bottom bar
 
-    private var bottomBar: some View {
+    /// The tag filter (when any page here is tagged), then New Page and Sort under a hairline.
+    private func bottomBar(tags: [PageTag]) -> some View {
+        VStack(spacing: 0) {
+            if !tags.isEmpty {
+                TagFilterDots(tags: tags, active: state.tagFilter) { tag in
+                    withAnimation(Motion.animation(.snappy(duration: 0.22))) {
+                        state.tagFilter = state.tagFilter == tag ? nil : tag
+                    }
+                }
+                // The first dot lines up with the page titles above and the New Page icon below.
+                .padding(.leading, 8 + 10 - TagFilterDots.inset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 4)
+                .transition(.opacity)
+            }
+            actionBar
+        }
+        .animation(Motion.animation(.snappy(duration: 0.22)), value: tags)
+    }
+
+    private var actionBar: some View {
         HStack(spacing: 4) {
             Button { state.newPage() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "square.and.pencil").frame(width: 18)
-                    Text("New Page")
+                HStack(spacing: 0) {
+                    NewPageLabel()
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 10)
@@ -694,6 +699,22 @@ struct InlineNameField: View {
 // MARK: - Styles
 
 /// A sidebar row button: a soft, theme-tinted fill on hover and a slight press.
+/// New Page's icon and title in the sidebar's bottom bar.
+struct NewPageLabel: View {
+    /// How far the icon is lifted. The symbol's frame takes in the pencil's tip above the square, so
+    /// centred on the title it leaves the square a point below the middle of the capitals.
+    static let iconLift: CGFloat = 1
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "square.and.pencil")
+                .frame(width: 18)
+                .offset(y: -Self.iconLift)
+            Text("New Page")
+        }
+    }
+}
+
 struct SidebarRowButtonStyle: ButtonStyle {
     var tint: Color
     var pressScale: CGFloat = 1

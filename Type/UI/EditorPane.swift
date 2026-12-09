@@ -68,8 +68,10 @@ struct EditorPane: View {
         .background(settings.theme.color.ignoresSafeArea())
         .toolbar { EditorToolbar(controller: controller, showOutline: $showOutline, onNewPage: onNewPage) }
         .toolbarVisibility(chromeShown ? .visible : .hidden, for: .windowToolbar)
-        // The toolbar floats over the page with no band or divider behind it, even when text scrolls under it.
+        // The toolbar floats over the page with no band or divider behind it, even when text scrolls under it,
+        // and in full screen (where AppKit gives it a window and a strip of its own) over the page's colour.
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .background { FullScreenToolbarTinter(color: settings.theme.palette.page) }
         .onContinuousHover { phase in
             if case .active = phase { controller.mouseMoved() }
         }
