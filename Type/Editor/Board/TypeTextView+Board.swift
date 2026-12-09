@@ -97,9 +97,12 @@ extension TypeTextView {
         let location = boardSpecs[i].range.location
         guard let storage = textStorage, location < storage.length else { return }
         boardHeights[i] = height
+        // A glide still on its way to an older height stops first: asked again for the height the
+        // board has now (a column measured short for a moment, then right), it stays at that height.
+        boardHeightAnimations[i]?.invalidate()
+        boardHeightAnimations[i] = nil
         let from = reservedBoardHeight(at: location) ?? height
         guard abs(from - height) >= 0.5 else { return }
-        boardHeightAnimations[i]?.invalidate()
         let animate = window != nil && !Motion.reduced && view.hasAppeared
         guard animate else {
             setReservedBoardHeight(height, at: location)
@@ -190,6 +193,29 @@ extension TypeTextView {
         // board, onto the last line (mid-page the blank line is where a new paragraph goes in).
         if end < ns.length, caret + 1 == ns.length, ns.character(at: caret) == 10 { caret += 1 }
         setSelectedRange(NSRange(location: min(caret, ns.length), length: 0))
+        scrollRangeToVisible(selectedRange())
+    }
+
+    /// Return in a board's empty last card: the caret goes to the line after the board (as Return
+    /// on an empty last list item ends the list). At the end of the page it opens that line, with
+    /// the blank line a board keeps under it, so what's written there isn't part of the board.
+    func continueAfterBoard(_ view: BoardBlockView) {
+        let ns = string as NSString
+        let end = NSMaxRange(view.sourceRange)
+        let rest = end < ns.length ? ns.substring(from: end) : ""
+        guard rest.isEmpty || rest == "\n" else { return returnFromBoard(view) }
+        window?.makeFirstResponder(self)
+        replace(NSRange(location: end + (rest as NSString).length, length: 0), with: rest.isEmpty ? "\n\n" : "\n", caret: end + 2)
+        scrollRangeToVisible(selectedRange())
+    }
+
+    /// ↑ out of a board: the caret goes to the end of the line above it (before the board, when
+    /// it starts the page).
+    func leaveBoardUpward(_ view: BoardBlockView) {
+        window?.makeFirstResponder(self)
+        let start = view.sourceRange.location
+        let caret = start > 0 ? start - 1 : 0
+        setSelectedRange(NSRange(location: caret, length: 0))
         scrollRangeToVisible(selectedRange())
     }
 

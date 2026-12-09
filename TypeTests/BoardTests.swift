@@ -283,7 +283,7 @@ final class BoardTests: XCTestCase {
         let c = boardView(e).controller
         let id = c.id(ofLine: 2)
         c.drag = BoardDrag(kind: .card, id: id, origin: CGRect(x: 0, y: 0, width: 256, height: 40), grab: .zero,
-                           pointer: .zero, column: 2, index: 0)
+                           column: 2, index: 0)
         c.endDrag()
         e.spin(0.6)
         XCTAssertEqual(e.text, text.replacingOccurrences(of: "    * [ ] Pick a **title**  \n", with: "")
@@ -291,7 +291,7 @@ final class BoardTests: XCTestCase {
         XCTAssertNil(c.drag)
         // A cancelled drag changes nothing.
         let before = e.text
-        c.drag = BoardDrag(kind: .card, id: c.id(ofLine: 3), origin: .zero, grab: .zero, pointer: .zero, column: 1, index: 0)
+        c.drag = BoardDrag(kind: .card, id: c.id(ofLine: 3), origin: .zero, grab: .zero, column: 1, index: 0)
         c.cancelDrag()
         e.spin(0.6)
         XCTAssertEqual(e.text, before)
@@ -303,9 +303,10 @@ final class BoardTests: XCTestCase {
         defer { e.close() }
         let c = boardView(e).controller
         c.drag = BoardDrag(kind: .card, id: c.id(ofLine: 2), origin: CGRect(x: 0, y: 0, width: 256, height: 40), grab: .zero,
-                           pointer: .zero, column: 2, index: 0)
+                           column: 2, index: 0)
         c.endDrag()
-        // While the card settles, the board changes (the same page in another window, say).
+        XCTAssertNil(c.drag, "the page changes at the release")
+        // While the copy glides home, the board changes (the same page in another window, say).
         let r = (e.text as NSString).range(of: "Chapter 2")
         e.tv.replace(r, with: "Chapter Two", caret: nil)
         let changed = e.text
@@ -354,7 +355,7 @@ final class BoardTests: XCTestCase {
         let e = LiveEditor(text)
         defer { e.close() }
         let c = boardView(e).controller
-        c.toggleCollapsed(c.board!.columns[0])
+        c.toggleCollapsed(c.board!.columns[0].title.uid)
         e.spin()
         XCTAssertEqual(c.collapsedColumns.count, 1)
         XCTAssertEqual(e.text, text)
@@ -379,8 +380,8 @@ final class BoardTests: XCTestCase {
         guard let tv = controller.textView, let first = tv.boardViews.first?.controller, let board = first.board else {
             return XCTFail("no board")
         }
-        first.toggleCollapsed(board.columns[1])
-        first.toggleFolded(board.columns[0].cards[1])
+        first.toggleCollapsed(board.columns[1].title.uid)
+        first.toggleFolded(board.columns[0].cards[1].item.uid)
         spin()
         XCTAssertEqual(tv.boardMemory, [BoardMemory(collapsedColumns: ["Doing"], foldedCards: ["Draft intro"])])
 

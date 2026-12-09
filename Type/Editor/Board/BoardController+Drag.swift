@@ -1,168 +1,188 @@
 import AppKit
 import SwiftUI
 
-/// Dragging cards and columns: our own drag, not the system's. The lifted copy follows the
-/// pointer, the cards around its landing place part to make room, the board scrolls near its
-/// edges, and on release the copy settles into the gap before the page changes. Esc sends it home.
+/// Dragging cards and columns: our own drag, not the system's. A copy lifts off the board and
+/// follows the pointer while the item itself, hidden, holds its landing place (so the cards around
+/// it part to make room and close behind it). The board scrolls near its edges. On release the
+/// page changes at once, with the item already where it was shown landing, and the copy glides
+/// into it; Esc sends the copy home instead.
 extension BoardController {
-    /// The spring the gap opens and the copy settles with.
+    /// The spring the cards part with.
     static let partSpring = Animation.spring(response: 0.3, dampingFraction: 0.82)
+    /// How a copy lifts off.
+    static let liftSpring = Animation.spring(response: 0.24, dampingFraction: 0.72)
     /// Within this distance of the board's left or right edge a drag scrolls it.
     static let edgeZone: CGFloat = 64
 
-    // MARK: Cards
+    // MARK: Starting
 
-    func beginCardDrag(_ card: BoardCard, at point: CGPoint) {
-        guard drag == nil, let board, let place = board.card(holding: card.item.line) else { return }
-        let id = id(ofLine: card.item.line)
-        guard let frame = cardFrames[id] else { return }
+    func beginCardDrag(id: Int, at point: CGPoint) {
+        guard drag == nil, let board, let item = board.item(withID: id), let place = board.card(holding: item.line),
+              place.card.item.uid == id, let frame = cardFrames[id] else { return }
+        beginDrag(BoardDrag(kind: .card, id: id, origin: frame, grab: grab(point, in: frame), column: place.column, index: place.index),
+                  at: point)
+    }
+
+    func beginColumnDrag(id: Int, at point: CGPoint) {
+        guard drag == nil, let board, let index = board.columns.firstIndex(where: { $0.title.uid == id }),
+              let frame = columnFrames[id] else { return }
+        beginDrag(BoardDrag(kind: .column, id: id, origin: frame, grab: grab(point, in: frame), column: index, index: index), at: point)
+    }
+
+    /// Where in the item (content space) the pointer (board space) took hold of it.
+    private func grab(_ point: CGPoint, in frame: CGRect) -> CGSize {
+        CGSize(width: point.x + scrollX - frame.minX, height: point.y - frame.minY)
+    }
+
+    private func beginDrag(_ d: BoardDrag, at point: CGPoint) {
         commitEditingIfNeeded()
-        let content = CGPoint(x: point.x + scrollX, y: point.y)
-        let d = BoardDrag(kind: .card, id: id, origin: frame,
-                          grab: CGSize(width: content.x - frame.minX, height: content.y - frame.minY),
-                          pointer: point, column: place.column, index: place.index)
-        withAnimation(Self.partSpring) { drag = d }
+        // Still flying from an earlier move: it's taken from where it is now.
+        let from = floaters[d.id]?.frame
+        flights[d.id] = nil
+        dragPointer = point
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            drag = d
+            floaters[d.id] = BoardFloater(id: d.id, kind: d.kind == .card ? .card : .column,
+                                          frame: from ?? d.origin.offsetBy(dx: -scrollX, dy: 0), lift: 0)
+            floating.insert(d.id)
+        }
+        withAnimation(Motion.reduced ? nil : Self.liftSpring) {
+            floaters[d.id]?.lift = 1
+            floaters[d.id]?.frame.origin = copyOrigin(for: d)
+        }
         startDragSupport()
     }
 
+    /// Where the copy is drawn for the pointer now (board space).
+    private func copyOrigin(for d: BoardDrag) -> CGPoint {
+        CGPoint(x: dragPointer.x - d.grab.width, y: dragPointer.y - d.grab.height)
+    }
+
+    // MARK: Moving
+
     func moveDrag(to point: CGPoint) {
-        guard var d = drag, !d.settling else { return }
-        d.pointer = point
+        guard var d = drag else { return }
+        dragPointer = point
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) { floaters[d.id]?.frame.origin = copyOrigin(for: d) }
         switch d.kind {
         case .card: (d.column, d.index) = cardTarget(for: d)
         case .column: d.index = columnTarget(for: d)
         }
-        if d.column != drag?.column || d.index != drag?.index {
-            withAnimation(Self.partSpring) { drag = d }
-        } else {
-            drag = d
-        }
+        guard d != drag else { return }
+        withAnimation(Motion.reduced ? nil : Self.partSpring) { drag = d }
     }
 
-    /// Where a dragged card would land: the column under its centre, and its place among the others there.
+    /// Where a dragged card would land: the column under its middle (a collapsed one takes it at
+    /// its top), and there the slot whose top is nearest the copy's, so the place shown for it is
+    /// the one under it.
     private func cardTarget(for d: BoardDrag) -> (Int, Int) {
         guard let board else { return (d.column, d.index) }
-        let centre = CGPoint(x: d.pointer.x + scrollX - d.grab.width + d.origin.width / 2,
-                             y: d.pointer.y - d.grab.height + d.origin.height / 2)
+        let copy = CGRect(x: dragPointer.x + scrollX - d.grab.width, y: dragPointer.y - d.grab.height,
+                          width: d.origin.width, height: d.origin.height)
         var column = d.column
         var best = CGFloat.infinity
         for (i, c) in board.columns.enumerated() {
-            guard let f = columnFrames[id(ofLine: c.title.line)] else { continue }
-            if collapsedColumns.contains(id(ofLine: c.title.line)) { continue }
-            let distance = centre.x < f.minX ? f.minX - centre.x : centre.x > f.maxX ? centre.x - f.maxX : 0
+            guard let f = columnFrames[c.title.uid] else { continue }
+            let x = copy.midX
+            let distance = x < f.minX ? f.minX - x : x > f.maxX ? x - f.maxX : 0
             if distance < best { best = distance; column = i }
         }
-        let others = board.columns[column].cards.filter { id(ofLine: $0.item.line) != d.id }
-        // Frames after the open gap sit lower by the gap: measure as if it were closed.
-        let shift = d.origin.height + BoardMetrics.cardSpacing
-        var index = 0
+        let columnID = board.columns[column].title.uid
+        if collapsedColumns.contains(columnID) { return (column, 0) }
+        // The hidden card holds its place in the column it's over: the cards after it sit lower by
+        // its height, so measure them as if it weren't there.
+        let shift = (cardFrames[d.id]?.height ?? d.origin.height) + BoardMetrics.cardSpacing
+        let others = board.columns[column].cards.filter { $0.item.uid != d.id }
+        var closed: [CGRect] = []
         for (i, card) in others.enumerated() {
-            guard let f = cardFrames[id(ofLine: card.item.line)] else { continue }
-            let mid = (column == d.column && i >= d.index) ? f.midY - shift : f.midY
-            if centre.y > mid { index = i + 1 }
+            guard let f = cardFrames[card.item.uid] else { return (column, d.column == column ? d.index : 0) }
+            closed.append(column == d.column && i >= d.index ? f.offsetBy(dx: 0, dy: -shift) : f)
         }
+        let top = closed.first?.minY ?? (columnFrames[columnID].map { $0.minY + BoardMetrics.headerHeight + 2 } ?? 0)
+        let tops = [top] + closed.map { $0.maxY + BoardMetrics.cardSpacing }
+        let index = tops.indices.min { abs(tops[$0] - copy.minY) < abs(tops[$1] - copy.minY) } ?? 0
         return (column, index)
     }
 
-    /// Where a dragged column would land, among the other columns.
+    /// Where a dragged column would land, among the other columns: the slot whose left edge is
+    /// nearest the copy's.
     private func columnTarget(for d: BoardDrag) -> Int {
         guard let board else { return d.index }
-        let centre = d.pointer.x + scrollX - d.grab.width + d.origin.width / 2
-        let others = board.columns.filter { id(ofLine: $0.title.line) != d.id }
-        let shift = d.origin.width
-        var index = 0
+        let left = dragPointer.x + scrollX - d.grab.width
+        let others = board.columns.filter { $0.title.uid != d.id }
+        let shift = columnFrames[d.id]?.width ?? d.origin.width
+        var closed: [CGRect] = []
         for (i, c) in others.enumerated() {
-            guard let f = columnFrames[id(ofLine: c.title.line)] else { continue }
-            let mid = i >= d.index ? f.midX - shift : f.midX
-            if centre > mid { index = i + 1 }
+            guard let f = columnFrames[c.title.uid] else { return d.index }
+            closed.append(i >= d.index ? f.offsetBy(dx: -shift, dy: 0) : f)
         }
-        return index
+        let lefts = [closed.first?.minX ?? 0] + closed.map(\.maxX)
+        return lefts.indices.min { abs(lefts[$0] - left) < abs(lefts[$1] - left) } ?? d.index
     }
 
-    /// Release: the copy settles into the gap, then the page changes (one undoable edit).
+    // MARK: Ending
+
+    /// Release: the page changes now (one undoable edit), the item already in the place shown for
+    /// it, and the copy glides into it.
     func endDrag() {
-        guard var d = drag, !d.settling, let board else { return }
+        guard let d = drag, let board, let item = board.item(withID: d.id) else { return }
         stopDragSupport()
         let change: BoardChange?
-        let line = line(ofID: d.id) ?? -1
         switch d.kind {
-        case .card: change = board.movingCard(line: line, toColumn: d.column, index: d.index)
+        case .card: change = board.movingCard(line: item.line, toColumn: d.column, index: d.index)
         case .column:
-            let from = board.columns.firstIndex { id(ofLine: $0.title.line) == d.id } ?? 0
+            let from = board.columns.firstIndex { $0.title.uid == d.id } ?? 0
             change = board.movingColumn(from: from, to: d.index)
         }
-        let base = source
-        d.settling = true
-        d.settleFrame = gapFrame.map { $0.offsetBy(dx: -scrollX, dy: 0) }
-        withAnimation(Self.partSpring) { drag = d }
-        finishSettling(after: Motion.reduced ? 0.12 : 0.26) { [weak self] in
-            guard let self else { return }
-            self.justDropped = d.id
-            self.apply(change, action: d.kind == .card ? "Move Card" : "Move Column", from: base)
+        guard let change else {
+            // Dropped where it was: the copy just settles.
+            settleDrag(d)
+            return
+        }
+        dropping = d.id
+        pendingFlights[d.id] = .continuing
+        if !apply(change, action: d.kind == .card ? "Move Card" : "Move Column") || dropping != nil {
+            // The page didn't take it (it changed under the drag): home again.
+            dropping = nil
+            settleDrag(d)
         }
     }
 
     /// Esc: the copy goes back where it came from and nothing changes.
     func cancelDrag() {
-        guard var d = drag, !d.settling, let board else { return }
+        guard let d = drag else { return }
         stopDragSupport()
         dragSpent = NSEvent.pressedMouseButtons & 1 != 0
-        if d.kind == .card, let line = line(ofID: d.id), let place = board.card(holding: line) {
-            d.column = place.column
-            d.index = place.index
-        } else if d.kind == .column {
-            d.index = board.columns.firstIndex { id(ofLine: $0.title.line) == d.id } ?? d.index
-        }
-        d.settling = true
-        d.settleFrame = d.origin.offsetBy(dx: -scrollX, dy: 0)
-        withAnimation(Self.partSpring) { drag = d }
-        finishSettling(after: Motion.reduced ? 0.12 : 0.28) {}
+        settleDrag(d)
     }
 
-    private func finishSettling(after delay: Double, _ body: @escaping () -> Void) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                body()
-                self.drag = nil
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.justDropped = nil }
-        }
+    /// The item goes back to its own place in the board (the others closing up around it) and the
+    /// copy glides there.
+    private func settleDrag(_ d: BoardDrag) {
+        withAnimation(Motion.reduced ? nil : Self.partSpring) { drag = nil }
+        launch(d.id, kind: d.kind == .card ? .card : .column, from: .continuing, hops: false)
     }
 
-    // MARK: Columns
+    // MARK: Following the mouse
 
-    func beginColumnDrag(_ column: BoardColumn, at point: CGPoint) {
-        guard drag == nil, let board, let index = board.columns.firstIndex(of: column) else { return }
-        let id = id(ofLine: column.title.line)
-        guard let frame = columnFrames[id] else { return }
-        commitEditingIfNeeded()
-        let content = CGPoint(x: point.x + scrollX, y: point.y)
-        let d = BoardDrag(kind: .column, id: id, origin: frame,
-                          grab: CGSize(width: content.x - frame.minX, height: content.y - frame.minY),
-                          pointer: point, column: index, index: index)
-        withAnimation(Self.partSpring) { drag = d }
-        startDragSupport()
-    }
-
-    // MARK: Edge scrolling and Esc
-
-    /// The gesture that begins a drag belongs to the card or column it lifts, and that view leaves
-    /// the list as the drag begins (the lifted copy stands in for it), which can end the gesture
-    /// without a word. So the drag follows the mouse itself: each move carries the copy, and the
-    /// release drops it (or, after Esc, lets the next drag begin).
+    /// The gesture that begins a drag belongs to the card or column it lifts, and SwiftUI can end
+    /// it without a word when that view moves to another column. So the drag follows the mouse
+    /// itself: each move carries the copy, and the release drops it (or, after Esc, lets the next
+    /// drag begin).
     func handleDragMouse(_ type: NSEvent.EventType, windowLocation: CGPoint) {
         switch type {
         case .leftMouseDragged:
-            guard let d = drag, !d.settling, let a = dragAnchor else { return }
+            guard drag != nil, let a = dragAnchor else { return }
             moveDrag(to: CGPoint(x: a.board.x + windowLocation.x - a.window.x, y: a.board.y - (windowLocation.y - a.window.y)))
         case .leftMouseUp:
             dragSupport.removeMouse()
             dragAnchor = nil
             dragSpent = false
-            if let d = drag, !d.settling { endDrag() }
+            if drag != nil { endDrag() }
         default:
             break
         }
@@ -207,8 +227,8 @@ extension BoardController {
 
     /// Near the board's left or right edge, scroll toward it: faster the closer the pointer is.
     private func edgeScroll() {
-        guard let d = drag, !d.settling, contentWidth > visibleWidth else { return }
-        let x = d.pointer.x
+        guard drag != nil, contentWidth > visibleWidth else { return }
+        let x = dragPointer.x
         var speed: CGFloat = 0
         if x < Self.edgeZone { speed = -(Self.edgeZone - x) / Self.edgeZone }
         if x > visibleWidth - Self.edgeZone { speed = (x - (visibleWidth - Self.edgeZone)) / Self.edgeZone }
@@ -218,11 +238,12 @@ extension BoardController {
         guard abs(target - scrollX) > 0.5 else { return }
         scrollPosition.scrollTo(x: target)
         scrollX = target
-        moveDrag(to: d.pointer)
+        moveDrag(to: dragPointer)
     }
 
     private func commitEditingIfNeeded() {
-        if editingID != nil { NSApp.keyWindow?.makeFirstResponder(host?.textView) }
+        if editingID != nil { host?.window?.makeFirstResponder(host?.textView) }
+        endEditing()
     }
 }
 
