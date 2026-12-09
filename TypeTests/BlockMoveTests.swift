@@ -308,7 +308,7 @@ final class BlockMoveEditorTests: XCTestCase {
         e.spin(0.6)
         let tv = e.tv
         guard let first = tv.boardViews.first, let board = first.controller.board, tv.boardViews.count == 2 else { return XCTFail("no boards") }
-        first.controller.toggleCollapsed(board.columns[1])
+        first.controller.toggleCollapsed(board.columns[1].title.uid)
         e.spin(0.4)
         let views = tv.boardViews
         let heights = tv.boardHeights
