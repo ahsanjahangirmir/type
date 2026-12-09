@@ -201,6 +201,61 @@ final class ListItemEditingTests: XCTestCase {
         XCTAssertEqual(e.text, "- a\n- b\n    - c\n- d\n")
     }
 
+    /// Shift-Tab takes an item out to its parent's column and its children along by as much, however
+    /// the list is nested (two spaces, three, under a number, four, tabs): nothing under it flattens,
+    /// nor does it drop two levels. Tab puts it back under the item before it, where that item's
+    /// children sit.
+    func testShiftTabGoesToTheParentsColumnAndTabComesBack() {
+        let cases: [(md: String, out: String)] = [
+            ("- a\n  - b\n    - c\n      - d", "- a\n  - b\n  - c\n    - d"),
+            ("- a\n   - b\n      - c\n         - d\n", "- a\n   - b\n   - c\n      - d\n"),
+            ("1. a\n   1. b\n      1. c\n         - d\n", "1. a\n   1. b\n   2. c\n      - d\n"),
+            ("- a\n    - b\n        - c\n            - d\n", "- a\n    - b\n    - c\n        - d\n"),
+            ("- a\n\t- b\n\t\t- c\n\t\t\t- d\n", "- a\n\t- b\n\t- c\n\t\t- d\n"),
+        ]
+        for (md, out) in cases {
+            let e = RegressionEditor(md)
+            defer { e.close() }
+            e.spin(0.3)
+            e.caret(e.index(of: "c") + 1)
+            e.command(#selector(Cmd.insertBacktab(_:)))
+            XCTAssertEqual(e.text, out, md.debugDescription)
+            XCTAssertEqual(e.sel, NSRange(location: e.index(of: "c") + 1, length: 0), "\(md.debugDescription): the caret stays after c")
+            e.command(#selector(Cmd.insertTab(_:)))
+            XCTAssertEqual(e.text, md, "\(md.debugDescription): Tab puts it back")
+            e.undo.undo()
+            XCTAssertEqual(e.text, out, md.debugDescription)
+            e.undo.undo()
+            XCTAssertEqual(e.text, md, md.debugDescription)
+        }
+    }
+
+    /// Tab nests an item under the one before it at the column that one's children have (not four
+    /// spaces further in, whatever the list does); items selected together stay siblings.
+    func testTabNestsUnderTheItemBeforeAtItsChildrensColumn() {
+        let e = RegressionEditor("- a\n  - x\n- b\n  - c\n- d\n- e\n")
+        defer { e.close() }
+        e.spin(0.3)
+        e.caret(e.index(of: "b\n") + 1)
+        e.command(#selector(Cmd.insertTab(_:)))
+        XCTAssertEqual(e.text, "- a\n  - x\n  - b\n    - c\n- d\n- e\n")
+        e.select(NSRange(location: e.index(of: "d\n"), length: e.index(of: "e\n") + 1 - e.index(of: "d\n")))
+        e.command(#selector(Cmd.insertTab(_:)))
+        XCTAssertEqual(e.text, "- a\n  - x\n  - b\n    - c\n  - d\n  - e\n")
+    }
+
+    /// Shift-Tab on a line written under an item takes it out of that item and no further: in a list
+    /// nested by two spaces it stays in the item around that one.
+    func testShiftTabOnANoteStopsAtTheItemAroundIt() {
+        let e = RegressionEditor("- a\n  - b\n    note\n- z\n")
+        defer { e.close() }
+        e.spin(0.3)
+        e.caret(e.index(of: "note"))
+        e.command(#selector(Cmd.insertBacktab(_:)))
+        XCTAssertEqual(e.text, "- a\n  - b\n  note\n- z\n")
+        XCTAssertEqual(e.sel.location, e.index(of: "note"))
+    }
+
     func testTabOnFoldedAndOpenItemsTogether() {
         let e = RegressionEditor("- a\n- b\n    - c\n- d\n    - e\n")
         defer { e.close() }
@@ -305,6 +360,279 @@ final class ListItemEditingTests: XCTestCase {
             return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
         }
         XCTAssertEqual(try titleRow("طفل (صغير) [x]"), try titleRow("طفل صغير xx"), "the hidden line's brackets don't show over the folded line")
+    }
+
+    // MARK: A list keeps one direction
+
+    private static let ltrMixed = "- item one two\n    - English child here\n        - deeper\n    - [ ] task here\n- next\n"
+    private static let rtlMixed = "- مرحبا بالعالم الجميل\n    - English child here\n        - deeper\n    - [ ] task here\n- بعد\n"
+
+    /// The English child's marker geometry (and its list's task's) measured from the margin its list
+    /// starts lines at; `rtl` is 1 when its line runs right to left.
+    private func childGeometry(_ md: String, rightToLeft: Bool) throws -> [String: CGFloat] {
+        let e = RegressionEditor(md)
+        defer { e.close() }
+        e.spin(0.3)
+        let tv = e.tv
+        tv.layoutManager!.ensureLayout(for: tv.textContainer!)
+        let left = tv.textContainerOrigin.x, right = left + tv.columnWidth
+        func m(_ x: CGFloat) -> CGFloat { rightToLeft ? right - x : x - left }
+        let child = e.index(of: "    - English")
+        let ring = try XCTUnwrap(tv.foldedBulletRingRect(child))
+        let map = tv.blockMap
+        let thread = try XCTUnwrap(tv.listThreadRects(map.items[try XCTUnwrap(map.itemIndex(at: child))]).first)
+        let chevron = tv.foldChevronFrame(child, lineMid: try XCTUnwrap(tv.lineMidY(child)))
+        let task = e.index(of: "- [ ] task")
+        var g: [String: CGFloat] = [
+            "rtl": tv.lineRunsRightToLeft(child) ? 1 : 0, "ring": m(ring.rect.midX), "text": m(try XCTUnwrap(tv.listTextX(at: child))),
+            "thread": m(thread.midX), "chevron": m(chevron.midX), "box": m(tv.checkboxRect(forCharacterAt: task + 3).midX),
+            "taskText": m(try XCTUnwrap(tv.listTextX(at: task))),
+        ]
+        let ns = e.text as NSString
+        let lm = tv.layoutManager!
+        for i in task..<(task + 6) where "[]".contains(ns.substring(with: NSRange(location: i, length: 1))) {
+            XCTAssertTrue(lm.notShownAttribute(forGlyphAt: lm.glyphIndexForCharacter(at: i)), "the hidden bracket at \(i) isn't drawn")
+        }
+        tv.fold(child, animated: false)
+        e.spin(0.1)
+        let capsule = try XCTUnwrap(tv.foldCapsuleRect(child))
+        let text = tv.firstLineRect(for: ns.range(of: "English child here"))
+        g["capsuleGap"] = rightToLeft ? text.minX - capsule.maxX : capsule.minX - text.maxX
+        return g
+    }
+
+    /// The user's choice: under Automatic a list keeps one direction, its first item's. An English item
+    /// in a list that runs right to left runs so too: bullet, thread, chevron, box and text, and the
+    /// capsule when folded, are where they'd be in a list of English items, mirrored.
+    func testAnItemRunsAsItsListDoes() throws {
+        let ltr = try childGeometry(Self.ltrMixed, rightToLeft: false)
+        let rtl = try childGeometry(Self.rtlMixed, rightToLeft: true)
+        XCTAssertEqual(ltr["rtl"], 0)
+        XCTAssertEqual(rtl["rtl"], 1, "the English item runs as its list does")
+        for key in ["ring", "text", "thread", "chevron", "box", "taskText", "capsuleGap"] {
+            XCTAssertEqual(rtl[key] ?? -1, ltr[key] ?? 1, accuracy: 0.5, "\(key): from the right margin as left to right from the left")
+        }
+    }
+
+    /// The report: a Hebrew item in an English list sits with its siblings on the left, not across the page.
+    func testAHebrewItemInAnEnglishListStaysLeft() throws {
+        let e = RegressionEditor("- Groceries\n    - חלב\n    - bread\n")
+        defer { e.close() }
+        e.spin(0.3)
+        let ns = e.text as NSString
+        let hebrew = e.index(of: "    - חלב"), bread = e.index(of: "    - bread")
+        XCTAssertFalse(e.tv.lineRunsRightToLeft(hebrew))
+        XCTAssertEqual(e.tv.firstLineRect(for: ns.range(of: "חלב")).minX, e.tv.firstLineRect(for: ns.range(of: "bread")).minX, accuracy: 0.5)
+        let ring = try XCTUnwrap(e.tv.foldedBulletRingRect(hebrew)), other = try XCTUnwrap(e.tv.foldedBulletRingRect(bread))
+        XCTAssertEqual(ring.rect.midX, other.rect.midX, accuracy: 0.5, "its bullet under its siblings'")
+    }
+
+    /// The lines written under an item and the code nested in it follow the item: on the right, under
+    /// its text, the code still reading left to right. A checked Hebrew task runs right to left (its
+    /// box's "x" is no letter of its text). A paragraph outside a list still runs as its own letters.
+    func testNotesAndCodeFollowTheirItem() throws {
+        let e = RegressionEditor("- קניות לשבוע\n    note in English\n    ```\n    let x = 1;\n    ```\n- עוד\n\nIntro line\n\nשלום עולם\n\n- [x] משימה גמורה\n- [ ] עוד משימה\n")
+        defer { e.close() }
+        e.spin(0.3)
+        let tv = e.tv
+        tv.layoutManager!.ensureLayout(for: tv.textContainer!)
+        let ns = e.text as NSString
+        let textX = try XCTUnwrap(tv.listTextX(at: 0))
+        for line in ["    note", "    let x"] {
+            XCTAssertTrue(tv.lineRunsRightToLeft(e.index(of: line)), "\(line) runs as its item does")
+        }
+        XCTAssertEqual(tv.firstLineRect(for: ns.range(of: "note in English")).maxX, textX, accuracy: 0.5, "the note ends under the item's text")
+        XCTAssertEqual(tv.firstLineRect(for: ns.range(of: "let x = 1;")).maxX, textX, accuracy: 0.5, "and so does the code")
+        XCTAssertGreaterThan(tv.firstLineRect(for: ns.range(of: ";")).minX, tv.firstLineRect(for: ns.range(of: "1;")).minX,
+                             "the code reads left to right: its ; after the 1")
+        // Its background, fences and all, is one box from the page's left edge to the item's text.
+        XCTAssertTrue([e.index(of: "    ```"), ns.range(of: "    ```", options: .backwards).location].allSatisfy { tv.lineRunsRightToLeft($0) },
+                      "the fences run as the code does")
+        try assertCodeBox(e, "    ```\n    let x", to: textX)
+        XCTAssertFalse(tv.lineRunsRightToLeft(e.index(of: "Intro")))
+        XCTAssertTrue(tv.lineRunsRightToLeft(e.index(of: "שלום עולם")), "a paragraph runs as its first letter does")
+        XCTAssertTrue(tv.lineRunsRightToLeft(e.index(of: "- [x]")), "a checked Hebrew task runs right to left")
+        XCTAssertTrue(tv.lineRunsRightToLeft(e.index(of: "- [ ] עוד")))
+    }
+
+    /// On a Right to Left page a code block sits at the right and reads left to right, its background one
+    /// box over its lines, its fences' too: across the page at the margin, up to the item's text nested.
+    func testACodeBlockOnARightToLeftPageIsOneBox() throws {
+        let e = RegressionEditor("```\nlet x = 1;\n```\n\n- פריט\n    ```\n    code;\n    ```\n\nאחרי\n") { $0.direction = .rightToLeft }
+        defer { e.close() }
+        e.spin(0.3)
+        let tv = e.tv
+        tv.layoutManager!.ensureLayout(for: tv.textContainer!)
+        let ns = e.text as NSString
+        XCTAssertGreaterThan(tv.firstLineRect(for: NSRange(location: ns.range(of: ";\n```\n\n").location, length: 1)).minX, tv.firstLineRect(for: ns.range(of: "1;")).minX, "its ; after the 1")
+        XCTAssertEqual(tv.firstLineRect(for: ns.range(of: "let x = 1;")).maxX, tv.textContainerOrigin.x + tv.textContainer!.size.width, accuracy: 0.5)
+        try assertCodeBox(e, "```\nlet x", to: tv.textContainerOrigin.x + tv.textContainer!.size.width)
+        try assertCodeBox(e, "    ```\n    code", to: try XCTUnwrap(tv.listTextX(at: e.index(of: "- פריט"))))
+    }
+
+    /// The code block whose opening fence starts `block` (its first lines), rendered at 2x: a box of one
+    /// colour from the page's left edge to `right` on each of its rows (the fences' too), the page's
+    /// colour beside it.
+    private func assertCodeBox(_ e: RegressionEditor, _ block: String, to right: CGFloat, file: StaticString = #filePath, line: UInt = #line) throws {
+        let tv = e.tv, lm = tv.layoutManager!
+        let ns = e.text as NSString
+        let start = e.index(of: block)
+        var lines: [Int] = []
+        var at = start
+        repeat {
+            lines.append(at)
+            at = NSMaxRange(ns.lineRange(for: NSRange(location: at, length: 0)))
+        } while at < ns.length && !(lines.count > 1 && ns.substring(with: ns.lineRange(for: NSRange(location: lines.last!, length: 0))).contains("```"))
+        XCTAssertGreaterThanOrEqual(lines.count, 3, "fence, code, fence", file: file, line: line)
+        let rows = lines.map { i -> Int in
+            let frag = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: i), effectiveRange: nil)
+            return Int(((frag.midY + tv.textContainerOrigin.y) * 2).rounded(.down))
+        }
+        let rep = try render2x(e, height: (CGFloat(rows.max()!) / 2) + 40)
+        let left = Int((tv.textContainerOrigin.x * 2).rounded()), edge = Int((right * 2).rounded())
+        let page = pixel(rep, 2, rows[0]), code = pixel(rep, left + 2, rows[1])
+        XCTAssertNotEqual(code, page, "the code line has its background", file: file, line: line)
+        for row in rows {
+            for x in [left, left + 40, edge - 1] { XCTAssertEqual(pixel(rep, x, row), code, "row \(row), x \(x): in the box", file: file, line: line) }
+            for x in [left - 2, edge + 1, edge + 40] where x < rep.pixelsWide {
+                XCTAssertEqual(pixel(rep, x, row), page, "row \(row), x \(x): outside it", file: file, line: line)
+            }
+        }
+    }
+
+    /// Zoomed into an English item of a list that runs right to left, its title runs so too.
+    func testAZoomTitleRunsAsItsItemDoes() throws {
+        let e = zoomed(Self.rtlMixed, into: "    - English")
+        defer { e.close() }
+        e.spin(0.4)
+        let tv = e.tv
+        tv.layoutManager!.ensureLayout(for: tv.textContainer!)
+        let title = e.index(of: "    - English")
+        XCTAssertTrue(tv.lineRunsRightToLeft(title))
+        let text = tv.firstLineRect(for: (e.text as NSString).range(of: "English child here"))
+        XCTAssertEqual(text.maxX, tv.textContainerOrigin.x + tv.columnWidth, accuracy: 1, "the title ends at the right margin")
+        XCTAssertTrue(tv.lineRunsRightToLeft(e.index(of: "        - deeper")), "and the lines under it")
+    }
+
+    /// Only strong letters decide a line's direction: Arabic-Indic digits and the Arabic comma don't.
+    func testDigitsAndCommasDontMakeALineRightToLeft() {
+        let cases: [(String, Bool)] = [("٢٠٢٦ report", false), ("۱۲ report", false), ("، hello", false), ("123 שלום", true),
+                                       ("(שלום)", true), ("abc", false), ("123", false), ("ά שלום", false),
+                                       ("٢٠٢٦ تقرير", true), ("۱۲ تقرير", true), ("، שלום", true), ("؟ hello", true), ("שלום\nabc", true), ("", false)]
+        for (text, rightToLeft) in cases {
+            XCTAssertEqual(MarkdownStyler.startsRightToLeft(text as NSString, NSRange(location: 0, length: (text as NSString).length)), rightToLeft, text)
+        }
+        let e = RegressionEditor("٢٠٢٦ report\n")
+        defer { e.close() }
+        e.spin(0.2)
+        XCTAssertFalse(e.tv.lineRunsRightToLeft(0))
+        XCTAssertEqual(e.tv.firstLineRect(for: (e.text as NSString).range(of: "٢٠٢٦ report")).minX, e.tv.textContainerOrigin.x, accuracy: 0.5,
+                       "laid out from the left")
+    }
+
+    // MARK: Quotes right to left
+
+    /// A right-to-left quote has its bar on the right: the mirror image, to the pixel at 2x, of the same
+    /// quote laid out left to right. Under Automatic, on a Right to Left page, and nested.
+    func testARightToLeftQuoteBarIsMirrored() throws {
+        for (md, direction) in [("> שלום עולם\n", WritingDirection.natural), ("> שלום עולם\n", .rightToLeft), ("> > שלום עולם\n", .natural)] {
+            let ltr = try quoteRender(md, .leftToRight), rtl = try quoteRender(md, direction)
+            let label = "\(md.debugDescription) \(direction)"
+            XCTAssertEqual(ltr.left, rtl.left)
+            XCTAssertEqual(ltr.right, rtl.right)
+            var mismatches = 0, inked = 0
+            for y in 0..<ltr.rep.pixelsHigh {
+                for k in 0..<16 {
+                    let a = pixel(ltr.rep, ltr.left + k, y)
+                    if a != pixel(ltr.rep, 0, y) { inked += 1 }
+                    if a != pixel(rtl.rep, rtl.right - 1 - k, y) { mismatches += 1 }
+                    XCTAssertEqual(pixel(rtl.rep, rtl.left + k, y), pixel(rtl.rep, 0, y), "\(label): nothing at the left edge (\(k), \(y))")
+                    if mismatches > 3 { return XCTFail("\(label): the right edge isn't the left's mirror at (\(k), \(y))") }
+                }
+            }
+            XCTAssertEqual(mismatches, 0, label)
+            XCTAssertGreaterThan(inked, 20, "\(label): there is a bar to compare")
+            XCTAssertEqual(rtl.text.maxX, ltr.right2x / 2 - (ltr.text.minX - CGFloat(ltr.left) / 2), accuracy: 0.5, "\(label): the text beside its bar")
+        }
+    }
+
+    /// A quote whose lines run both ways has its bar on each line's own side.
+    func testAQuoteOfBothDirectionsHasEachBarOnItsLinesSide() throws {
+        let q = try quoteRender("> hello there\n> שלום עולם\n", .natural)
+        let first = Int((q.lines[0].midY * 2).rounded(.down)), second = Int((q.lines[1].midY * 2).rounded(.down))
+        func inked(_ x: Int, _ y: Int) -> Bool { pixel(q.rep, x, y) != pixel(q.rep, 0, y) }
+        XCTAssertTrue(inked(q.left + 4, first), "the left-to-right line's bar on the left")
+        XCTAssertFalse(inked(q.right - 5, first))
+        XCTAssertTrue(inked(q.right - 5, second), "the right-to-left line's bar on the right")
+        XCTAssertFalse(inked(q.left + 4, second))
+    }
+
+    /// The page's top rows rendered at 2x, the column's edges in pixels, and the quote's lines.
+    private func quoteRender(_ md: String, _ direction: WritingDirection) throws
+        -> (rep: NSBitmapImageRep, left: Int, right: Int, right2x: CGFloat, text: NSRect, lines: [NSRect]) {
+        let e = RegressionEditor(md) { $0.direction = direction }
+        defer { e.close() }
+        e.spin(0.3)
+        let tv = e.tv
+        tv.layoutManager!.ensureLayout(for: tv.textContainer!)
+        let ns = e.text as NSString
+        var lines: [NSRect] = []
+        ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: [.byLines, .substringNotRequired]) { _, r, _, _ in
+            if r.length > 0 { lines.append(tv.firstLineRect(for: r)) }
+        }
+        let rep = try render2x(e, height: (lines.last?.maxY ?? 100) + 20)
+        let left = tv.textContainerOrigin.x, right = left + tv.textContainer!.size.width
+        let text = tv.firstLineRect(for: ns.range(of: "שלום עולם").location != NSNotFound ? ns.range(of: "שלום עולם") : ns.range(of: "hello"))
+        return (rep, Int(left * 2), Int(right * 2), right * 2, text, lines)
+    }
+
+    /// The lists and quotes above rendered at 2x to PNGs for a look (only with TEST_RUNNER_TYPE_SNAPSHOT_DIR).
+    func testRenderDirectionSnapshots() throws {
+        guard let dir = ProcessInfo.processInfo.environment["TYPE_SNAPSHOT_DIR"].map({ URL(fileURLWithPath: $0) }) else {
+            throw XCTSkip("Set TEST_RUNNER_TYPE_SNAPSHOT_DIR to render snapshots")
+        }
+        let pages: [(String, String, WritingDirection, String?)] = [
+            ("list-ltr", Self.ltrMixed, .natural, nil),
+            ("list-rtl", Self.rtlMixed, .natural, nil),
+            ("list-rtl-folded", Self.rtlMixed, .natural, "    - English"),
+            ("list-rtl-page-english-task", "- [ ] English task\n- [x] done one\n    - child\n", .rightToLeft, nil),
+            ("list-hebrew-in-english", "- Groceries\n    - חלב ומוצרים\n        - גבינה\n    - bread\n- [ ] משימה\n", .natural, nil),
+            ("notes-code", "- קניות לשבוע\n    note in English\n    ```\n    let x = 1;\n    ```\n- עוד\n\n٢٠٢٦ report\n", .natural, nil),
+            ("quotes", "> hello there\n> שלום עולם\n\n> > שלום עולם\n", .natural, nil),
+            ("quotes-rtl-page", "> שלום עולם\n\n> > שלום עולם\n", .rightToLeft, nil),
+            ("code-rtl-page", "```\nlet x = 1;\n```\n\n- פריט\n    ```\n    code;\n    ```\n", .rightToLeft, nil),
+            ("code-ltr-page", "```\nlet x = 1;\n```\n\n- item\n    ```\n    code;\n    ```\n", .natural, nil),
+        ]
+        for (name, md, direction, fold) in pages {
+            let e = RegressionEditor(md) { $0.direction = direction }
+            defer { e.close() }
+            e.spin(0.3)
+            if let fold { e.tv.fold(e.index(of: fold), animated: false); e.spin(0.2) }
+            e.tv.layoutManager!.ensureLayout(for: e.tv.textContainer!)
+            let height = e.tv.layoutManager!.usedRect(for: e.tv.textContainer!).maxY + e.tv.textContainerOrigin.y + 16
+            let rep = try render2x(e, height: height)
+            try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: dir.appendingPathComponent("\(name).png"))
+        }
+    }
+
+    private func render2x(_ e: RegressionEditor, height: CGFloat) throws -> NSBitmapImageRep {
+        let tv = e.tv
+        tv.drawsBackground = true
+        tv.backgroundColor = tv.palette.page
+        tv.caretOverlay.isHidden = true
+        let rect = NSRect(x: 0, y: 0, width: tv.bounds.width, height: height)
+        let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(rect.width * 2), pixelsHigh: Int(rect.height * 2),
+                                                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        rep.size = rect.size
+        tv.cacheDisplay(in: rect, to: rep)
+        return rep
+    }
+
+    private func pixel(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> [Int] {
+        var p = [Int](repeating: 0, count: 4)
+        rep.getPixel(&p, atX: x, y: y)
+        return p
     }
 
     // MARK: Code under an item

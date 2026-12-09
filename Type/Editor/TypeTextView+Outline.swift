@@ -573,6 +573,8 @@ extension TypeTextView {
         let wasZoomed = outlining.zoom != nil
         let delta = (text as NSString).length - range.length
         let um = undoManager
+        // The page as it was (`ns` is the storage's own string, which the edit changes).
+        let before = ns.copy() as! NSString
         breakUndoCoalescing()
         um?.disableUndoRegistration()
         outlining.suspended += 1
@@ -580,6 +582,17 @@ extension TypeTextView {
         replace(range, with: text, caret: nil, select: selection)
         outlining.suspended -= 1
         um?.enableUndoRegistration()
+        // What undo takes back: the edit as the text now stands. Should anything else have changed the
+        // text meanwhile (unregistered, as the edit is), that goes back with it, so undo never finds
+        // other text than it expects.
+        var written = (range: range, old: old, text: text, lines: lines)
+        let now = string as NSString
+        if now.length != before.length + delta
+            || now.substring(with: NSRange(location: range.location, length: (text as NSString).length)) != text {
+            let (r, t) = Self.trimmedEdit(old: before, new: now, at: NSRange(location: 0, length: before.length))
+            let o = before.substring(with: r)
+            written = (r, o, t, EditLineMap(inPlace: r, old: o as NSString, new: t as NSString))
+        }
         var hidden = hidden ?? oldHidden.reduce(into: [:]) { kept, fold in
             let (anchor, h) = fold
             if NSMaxRange(h) <= range.location { kept[anchor] = h }
@@ -607,17 +620,31 @@ extension TypeTextView {
         var reopen: [Int: NSRange?] = [:]
         var kept: [(now: Int, hides: NSRange?, was: Int, hid: NSRange?)] = []
         for anchor in oldFolds {
-            if let now = lines(anchor), outlining.folds.contains(now) { kept.append((now, outlining.hidden[now], anchor, oldHidden[anchor])) }
+            if let now = written.lines(anchor), outlining.folds.contains(now) { kept.append((now, outlining.hidden[now], anchor, oldHidden[anchor])) }
             else { reopen[anchor] = oldHidden[anchor] }
         }
-        let back = lines.inverse
-        let changed = NSRange(location: range.location, length: (text as NSString).length)
+        let back = written.lines.inverse
+        let (was, wrote) = (written.old, written.text)
+        let changed = NSRange(location: written.range.location, length: (wrote as NSString).length)
         um?.registerUndo(withTarget: self) { [weak um] tv in
-            // Only while this view still edits the page the move was made on, and holds what it wrote
-            // (the window may show another page by now, with this page's undo reached from elsewhere).
+            // Only while this view still edits the page the move was made on (the window may show
+            // another page by now, with this page's undo reached from elsewhere).
+            guard tv.undoManager === um else { return }
             let ns = tv.string as NSString
-            guard tv.undoManager === um, NSMaxRange(changed) <= ns.length, ns.substring(with: changed) == text else { return }
-            var carried = tv.foldsCarried(replacing: changed, with: old, lines: back)
+            guard NSMaxRange(changed) <= ns.length else { return NSSound.beep() }
+            guard ns.substring(with: changed) == wrote else {
+                // Changed since without undo knowing: what the edit replaced goes back over it, line for
+                // line (its own undo the redo), so the undo steps stay whole.
+                let now = ns.substring(with: changed)
+                let lines = EditLineMap(inPlace: changed, old: now as NSString, new: was as NSString)
+                let carried = tv.foldsCarried(replacing: changed, with: was, lines: lines)
+                let length = ns.length - changed.length + (was as NSString).length
+                let start = min(oldSelection.location, length)
+                tv.applyOutlineEdit(changed, with: was, selection: NSRange(location: start, length: min(oldSelection.length, length - start)),
+                                    folds: carried.folds, hidden: carried.hidden, lines: lines, actionName: actionName)
+                return
+            }
+            var carried = tv.foldsCarried(replacing: changed, with: was, lines: back)
             for (anchor, h) in reopen where !carried.folds.contains(anchor) {
                 carried.folds.insert(anchor)
                 carried.hidden[anchor] = h
@@ -626,7 +653,7 @@ extension TypeTextView {
                 carried.folds.insert(k.was)
                 carried.hidden[k.was] = k.hid
             }
-            tv.applyOutlineEdit(changed, with: old, selection: oldSelection, folds: carried.folds, hidden: carried.hidden,
+            tv.applyOutlineEdit(changed, with: was, selection: oldSelection, folds: carried.folds, hidden: carried.hidden,
                                 lines: back, actionName: actionName)
         }
         um?.setActionName(actionName)

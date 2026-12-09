@@ -5,10 +5,10 @@ import AppKit
 /// space between paragraphs). In a table, cells taken whole are tinted whole
 /// and a selection inside a cell covers only its text.
 extension TypeTextView {
-    /// Whether a background fill for `range` in `color` is the selection (not a highlight or code background).
     /// A code block nested under a list item has its background start where its text does, under
     /// the item's text: TextKit fills the lines inside a background's run from the page's edge.
-    /// Nil when nothing in `rects` reaches past an indent.
+    /// Right to left, mirrored: from the page's edge to where the text ends. Nil when nothing in
+    /// `rects` needs to change.
     func indentedCodeBackground(_ rects: UnsafePointer<NSRect>, count: Int, forCharacterRange range: NSRange) -> [NSRect]? {
         guard count > 0, let s = textStorage, let lm = layoutManager, let container = textContainer, range.location < s.length,
               s.attribute(.typeCodeBlock, at: range.location, effectiveRange: nil) != nil else { return nil }
@@ -16,16 +16,17 @@ extension TypeTextView {
         // On a whole pixel (just outside the text's start), so every line's edge is the same crisp one.
         let scale = window?.backingScaleFactor ?? 2
         var out: [NSRect] = [], changed = false
+        var rightToLeft: (start: CGFloat, end: CGFloat)?
         for k in 0..<count {
             var r = rects[k]
             let g = lm.glyphIndex(for: NSPoint(x: r.midX - origin.x, y: r.midY - origin.y), in: container)
             let i = lm.characterIndexForGlyph(at: g)
-            if i < s.length, let p = s.attribute(.paragraphStyle, at: i, effectiveRange: nil) as? NSParagraphStyle, p.headIndent > 0 {
+            if i < s.length, let p = s.attribute(.paragraphStyle, at: i, effectiveRange: nil) as? NSParagraphStyle,
+               p.headIndent > 0 || p.baseWritingDirection == .rightToLeft {
                 let line = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
                 let inset = container.lineFragmentPadding + p.headIndent
                 if p.baseWritingDirection == .rightToLeft {
-                    let end = ((line.maxX - inset + origin.x) * scale).rounded(.up) / scale
-                    if r.maxX > end - 1 { r.size.width = max(0, end - r.minX); changed = true }
+                    rightToLeft = (line.minX + origin.x, ((line.maxX - inset + origin.x) * scale).rounded(.up) / scale)
                 } else {
                     let start = ((line.minX + inset + origin.x) * scale).rounded(.down) / scale
                     if r.minX < start + 1 { r.size.width = max(0, r.maxX - start); r.origin.x = start; changed = true }
@@ -33,9 +34,21 @@ extension TypeTextView {
             }
             out.append(r)
         }
-        return changed ? out : nil
+        guard let rightToLeft else { return changed ? out : nil }
+        // Right to left, one box over every line of the run: TextKit fills its first line from where the
+        // run starts towards the right, as if it ran left to right, and leaves out a line of hidden
+        // characters at the page's edge (a fence), which it lays out with no used rect.
+        var top = out.map(\.minY).min() ?? 0, bottom = out.map(\.maxY).max() ?? 0
+        lm.enumerateLineFragments(forGlyphRange: lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)) { rect, _, _, _, _ in
+            top = min(top, rect.minY + origin.y)
+            bottom = max(bottom, rect.maxY + origin.y)
+        }
+        top = (top * scale).rounded() / scale
+        bottom = (bottom * scale).rounded() / scale
+        return [NSRect(x: rightToLeft.start, y: top, width: max(0, rightToLeft.end - rightToLeft.start), height: bottom - top)]
     }
 
+    /// Whether a background fill for `range` in `color` is the selection (not a highlight or code background).
     func isSelectionFill(_ range: NSRange, color: NSColor) -> Bool {
         guard range.length > 0, selectedRanges.contains(where: { NSIntersectionRange($0.rangeValue, range) == range }) else { return false }
         if let selection = selectedTextAttributes[.backgroundColor] as? NSColor, selection == color { return true }

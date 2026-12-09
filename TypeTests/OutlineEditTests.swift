@@ -258,6 +258,33 @@ final class OutlineEditTests: XCTestCase {
         XCTAssertTrue(shown("intro", f))
     }
 
+    /// Should the text an outline edit wrote have changed since without undo knowing, its undo still
+    /// takes it back (as plain text), never doing nothing while saying it can undo; redo then works.
+    func testUndoOfAnOutlineEditChangedUnseenStillPutsItBack() {
+        let md = "- a\n- b\n    - x\n- c\n"
+        let tabbed = "- a\n    - b\n        - x\n- c\n"
+        let e = editor(md)
+        defer { e.close() }
+        fold(e, "- b")
+        e.caret(lineEnd("- b", e))
+        e.command(#selector(NSResponder.insertTab(_:)))
+        settle(e)
+        XCTAssertEqual(e.text, tabbed)
+        e.undo.disableUndoRegistration()
+        e.tv.insertText("B", replacementRange: NSRange(location: at("b\n", e), length: 1))
+        e.undo.enableUndoRegistration()
+        settle(e)
+        XCTAssertEqual(e.text, "- a\n    - B\n        - x\n- c\n")
+        XCTAssertTrue(e.undo.canUndo)
+        undo(e)
+        XCTAssertEqual(e.text, md, "undo puts back what the Tab replaced")
+        XCTAssertTrue(e.undo.canRedo)
+        redo(e)
+        XCTAssertEqual(e.text, "- a\n    - B\n        - x\n- c\n", "and redo brings back the text as it was")
+        undo(e)
+        XCTAssertEqual(e.text, md, "back and forth")
+    }
+
     // MARK: A fold hiding less than its section
 
     /// The report: a section folded, then a line written below its fold. The folded heading and what it

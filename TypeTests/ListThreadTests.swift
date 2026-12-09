@@ -358,4 +358,21 @@ final class ListThreadTests: XCTestCase {
         assertCrisp(t, under: ring.ink, scale: scale, "rtl")
         XCTAssertEqual(t.maxY, used(e, "ملاحظة").last.maxY, accuracy: 0.5 / scale)
     }
+
+    /// A Hebrew item with children in an English list runs as its list does: its thread hangs from its
+    /// bullet at the left, crisp, down to its last child, under its English sibling's thread's column.
+    func testAHebrewItemInAnEnglishListHasItsThreadAtTheLeft() throws {
+        let md = "- Groceries\n    - חלב ומוצרים\n        - גבינה\n    - bread\n        - rye\n- Other\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.spin(0.3)
+        let scale = e.window.backingScaleFactor
+        let hebrew = at(e, "    - חלב"), bread = at(e, "    - bread")
+        let t = try XCTUnwrap(thread(e, "    - חלב"))
+        assertCrisp(t, under: try XCTUnwrap(e.tv.foldedBulletRingRect(hebrew)).ink, scale: scale, "hebrew")
+        XCTAssertLessThan(t.minX, e.tv.bounds.midX, "at the left")
+        XCTAssertEqual(t.maxY, used(e, "גבינה").last.maxY, accuracy: 0.5 / scale)
+        XCTAssertEqual(t.minX, try XCTUnwrap(thread(e, "    - bread")).minX, accuracy: 0.0001, "in its sibling's column")
+        XCTAssertNotNil(e.tv.foldedBulletRingRect(bread))
+    }
 }
