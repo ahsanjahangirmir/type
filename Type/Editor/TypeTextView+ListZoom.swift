@@ -409,19 +409,40 @@ extension TypeTextView {
         let span = NSRange(location: start, length: NSMaxRange(place.line) - start)
         // (The item line's newline ends the block's last line; a line after that is what follows.) A
         // table has a blank line under it before more text: a table (or a note) right below would run
-        // into it, its rows read as the new table's. A list item below ends the table by itself (and a
-        // blank line there would loosen the list).
+        // into it, its rows read as the new table's. A line starting a block of its own (an item, a
+        // quote, a fence, a heading, a divider, a comment) ends the table by itself, and a blank line
+        // there would loosen the list.
         let endsInTable = (body as String).components(separatedBy: "\n").last?.trimmingCharacters(in: .whitespaces).hasPrefix("|") == true
         if trailingBlank || endsInTable, NSMaxRange(span) + 1 < ns.length, ns.character(at: NSMaxRange(span) + 1) != 10 {
             let after = ns.lineRange(for: NSRange(location: NSMaxRange(span) + 1, length: 0))
             let next = ns.substring(with: after).trimmingCharacters(in: .whitespacesAndNewlines)
-            let item = next.range(of: #"^([-*+]|\d{1,9}[.)])[ \t]"#, options: .regularExpression) != nil
-            if !next.isEmpty, trailingBlank || !item { text += "\n" }
+            if !next.isEmpty, trailingBlank || !Self.startsOwnBlock(next) { text += "\n" }
         }
         // A folded item opens: what is put under it shows (nothing new goes in under a fold unseen).
-        if isFolded(place.line.location) { unfold(place.line.location, animated: false) }
+        // Undo folds it again (after the text is back); redo opens it before the block goes back in.
+        let anchor = place.line.location
+        if isFolded(anchor) {
+            let o = outlining
+            if o.suspended == 0, let um = undoManager, um.isUndoRegistrationEnabled {
+                let saved = (folds: o.folds, hidden: o.hidden, length: ns.length)
+                breakUndoCoalescing()
+                um.registerUndo(withTarget: self) { [weak um] tv in
+                    guard tv.undoManager === um, (tv.string as NSString).length == saved.length else { return }
+                    tv.restoreFolds(saved.folds, hidden: saved.hidden)
+                    um?.registerUndo(withTarget: tv) { $0.unfold(anchor, animated: false) }
+                }
+            }
+            unfold(anchor, animated: false)
+        }
         replace(span, with: text, caret: start + (mapped ?? 0))
         return true
+    }
+
+    /// Whether `line` (trimmed) starts a block of its own, which ends a table above it: a list item
+    /// (an empty one too), a quote, a code fence, a heading, a divider or a comment.
+    static func startsOwnBlock(_ line: String) -> Bool {
+        [#"^([-*+]|\d{1,9}[.)])([ \t]|$)"#, #"^>"#, #"^(```|~~~)"#, #"^#{1,6}([ \t]|$)"#, #"^<!--"#, #"^([-*_])([ \t]*\1){2,}[ \t]*$"#]
+            .contains { line.range(of: $0, options: .regularExpression) != nil }
     }
 
     /// Whether `location` starts a line as it is drawn: nothing before it on the line but indentation

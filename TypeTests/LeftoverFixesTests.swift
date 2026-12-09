@@ -485,6 +485,111 @@ final class LeftoverFixesTests: XCTestCase {
         XCTAssertFalse(e.tv.isCollapsed(e.index(of: "    ---")), "and the divider shows")
     }
 
+    // MARK: The second review's findings
+
+    /// Body Text (⌥⌘0) leaves a line under an item there, and takes a nested item's bullet off in place.
+    func testBodyTextKeepsANestedLineInPlace() {
+        for (md, at, want) in [("- item\n    note under item\n", "note", "- item\n    note under item\n"),
+                               ("- Groceries\n    - milk\n", "milk", "- Groceries\n    milk\n"),
+                               ("## Title\n", "Title", "Title\n")] {
+            let e = editor(md)
+            defer { e.close() }
+            e.caret(e.index(of: at) + 1)
+            e.event { e.controller.heading(0) }
+            XCTAssertEqual(e.text, want, md)
+        }
+    }
+
+    /// A numbered list over several levels counts each level from 1.
+    func testANumberedListCountsEachLevel() {
+        let e = editor("- a\n    - b\n    - c\n- d\n")
+        defer { e.close() }
+        e.select(NSRange(location: 0, length: (e.text as NSString).length))
+        e.event { e.controller.numberedList() }
+        XCTAssertEqual(e.text, "1. a\n    1. b\n    2. c\n2. d\n")
+    }
+
+    /// A style asked for on an item and its sub-items together: a sub-item stays nested only under an
+    /// item. Under a line that is no longer one, it goes to that line's depth.
+    func testALineUnderALineStyledAlongGoesToItsDepth() {
+        for (md, from, style, want) in [
+            ("- a\n    - b\n", "- a", "quote", "> a\n> b\n"),
+            ("- a\n    - b\n", "- a", "ul", "a\nb\n"),
+            ("- p\n    - a\n        - b\n", "    - a", "ul", "- p\n    a\n    b\n"),
+            ("- a\n    - b\n", "- a", "todo", "- [ ] a\n    - [ ] b\n"),
+        ] {
+            let e = editor(md)
+            defer { e.close() }
+            let start = e.index(of: from)
+            e.select(NSRange(location: start, length: (e.text as NSString).length - 1 - start))
+            e.event {
+                switch style {
+                case "quote": e.controller.quote()
+                case "todo": e.controller.taskList()
+                default: e.controller.bulletList()
+                }
+            }
+            XCTAssertEqual(e.text, want, "\(style) on \(md.debugDescription)")
+        }
+    }
+
+    /// The selection's fixed end is the one it keeps as it changes: a word selection dragged back, or
+    /// Shift-clicked before, is fixed at its end.
+    func testTheSelectionsFixedEndIsTheOneItKeeps() {
+        let e = editor("hello big world wide\n")
+        defer { e.close() }
+        let big = e.index(of: "big")
+        e.caret(big + 1)
+        e.select(NSRange(location: big, length: 3))
+        XCTAssertEqual(e.tv.selectionAnchor, big, "a word around the caret: its start")
+        e.select(NSRange(location: 0, length: big + 3))
+        XCTAssertEqual(e.tv.selectionAnchor, big + 3, "dragged back: its end stays")
+        e.select(NSRange(location: 2, length: big + 1))
+        XCTAssertEqual(e.tv.selectionAnchor, big + 3, "still its end")
+        let world = e.index(of: "world")
+        e.select(NSRange(location: world, length: 5))
+        e.select(NSRange(location: big, length: world + 5 - big))
+        XCTAssertEqual(e.tv.selectionAnchor, world + 5, "Shift-clicked before: its end stays")
+        e.caret(big)
+        e.select(NSRange(location: 0, length: big))
+        XCTAssertEqual(e.tv.selectionAnchor, big, "grown back from a caret: the caret's place")
+    }
+
+    /// A table put under an item keeps no blank line from a block that ends it anyway (a quote, a
+    /// divider, an empty item), which would only loosen the list.
+    func testATableUnderAnItemTouchesABlockThatEndsIt() {
+        for below in ["    > q", "- ", "    ---", "    ```", "## h"] {
+            let e = editor("- item\n" + below + "\n")
+            defer { e.close() }
+            e.caret(e.index(of: "item"))
+            slash(e, "table")
+            XCTAssertTrue(e.text.hasPrefix("- item\n    |  |  |  |\n    | --- | --- | --- |\n    |  |  |  |\n" + below), e.text)
+        }
+    }
+
+    /// Undo of a block put on a folded item's line folds the item again; redo opens it.
+    func testUndoOfABlockOnAFoldedItemFoldsItAgain() {
+        let md = "- item\n    - child\n- next\n"
+        let e = editor(md)
+        defer { e.close() }
+        e.tv.fold(0, animated: false)
+        e.spin(0.1)
+        e.caret(e.index(of: "item"))
+        slash(e, "hr")
+        e.spin(0.1)
+        XCTAssertFalse(e.tv.isFolded(0))
+        e.undo.undo()
+        e.spin(0.1)
+        XCTAssertEqual(e.text, "- /hritem\n    - child\n- next\n", "back to the command as typed (its own step)")
+        XCTAssertTrue(e.tv.isFolded(0), "folded again")
+        XCTAssertTrue(e.tv.isCollapsed(e.index(of: "    - child")), "its child hidden again")
+        e.undo.redo()
+        e.spin(0.1)
+        XCTAssertTrue(e.text.hasPrefix("- item\n    ---\n"), e.text)
+        XCTAssertFalse(e.tv.isFolded(0), "redo opens it")
+        XCTAssertFalse(e.tv.isCollapsed(e.index(of: "    ---")))
+    }
+
     // MARK: 4. Diagrams and images nested under an item
 
     private func waitForDiagrams(_ e: RegressionEditor) {

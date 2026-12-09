@@ -1100,6 +1100,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// (used to break a line between two touching spans).
     func placeCaretExactly(_ location: Int) {
         super.setSelectedRanges([NSValue(range: NSRange(location: location, length: 0))], affinity: .downstream, stillSelecting: false)
+        selectionAnchor = location
     }
 
     /// Where to type so new text falls outside `format`'s span around the caret.
@@ -1154,20 +1155,53 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             guard let m = pattern.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) else { return false }
             return (line as NSString).substring(with: m.range).trimmingCharacters(in: .whitespaces) == newPrefix.trimmingCharacters(in: .whitespaces) || kind == .numbered && (line as NSString).substring(with: m.range(at: 2)).last == "."
         }
-        var n = 1
-        let updated = lines.enumerated().map { i, line -> String in
-            guard !tableRows.contains(i) else { return line }
-            if line.trimmingCharacters(in: .whitespaces).isEmpty && lines.count > 1 { return line }
-            // A nested line keeps its place (a list item or quote under its parent, or the text under it
-            // the style is taken off); only a heading, which can't be nested, goes to the margin.
-            let indent = String(line.prefix { $0 == " " || $0 == "\t" })
+        func blank(_ s: String) -> Bool { s.trimmingCharacters(in: .whitespaces).isEmpty }
+        func leading(_ s: String) -> String { String(s.prefix { $0 == " " || $0 == "\t" }) }
+        func width(_ s: String) -> Int { s.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) } }
+        func isItem(_ s: String) -> Bool { MDPattern.list.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil }
+        // The line a nested line (`w` deep, at `i`) sits under: the nearest one above that is less
+        // deep, as it now reads (in the selection, its new text), and whether that is a list item.
+        func owner(of i: Int, deep w: Int, in done: [String]) -> (indent: String, item: Bool)? {
+            for l in done.reversed() where !blank(l) && width(leading(l)) < w { return (leading(l), isItem(l)) }
+            var loc = lineRange.location
+            while loc > 0 {
+                let r = ns.lineRange(for: NSRange(location: loc - 1, length: 0))
+                loc = r.location
+                let l = ns.substring(with: r).trimmingCharacters(in: .newlines)
+                if !blank(l), width(leading(l)) < w { return (leading(l), isItem(l)) }
+            }
+            return nil
+        }
+        // Numbers count per level: a nested numbered item starts its own list.
+        var levels: [(width: Int, next: Int)] = []
+        var updated: [String] = []
+        for (i, line) in lines.enumerated() {
+            if tableRows.contains(i) || blank(line) && lines.count > 1 { updated.append(line); continue }
+            // A nested line keeps its place while what it's under is still a list item (a list item or
+            // quote under its parent, or the text under it the style is taken off). Under a line that
+            // is no longer one (styled along with it), it goes to that line's depth; a heading, which
+            // can't be nested, goes to the margin.
+            let indent = leading(line)
             var body = String(line.dropFirst(indent.count))
             for r in [MDPattern.heading, MDPattern.quote, MDPattern.list] {
                 body = r.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: "")
             }
-            if allHave { return indent + body }
-            defer { n += 1 }
-            return (kind == .heading ? "" : indent) + (kind == .numbered ? "\(n). " : newPrefix) + body
+            var keep = indent
+            if kind == .heading && !newPrefix.isEmpty && !allHave {
+                keep = ""
+            } else if !indent.isEmpty, let o = owner(of: i, deep: width(indent), in: updated), !o.item {
+                keep = o.indent
+            }
+            if allHave { updated.append(keep + body); continue }
+            var prefix = newPrefix
+            if kind == .numbered {
+                let w = width(keep)
+                while let last = levels.last, last.width > w { levels.removeLast() }
+                if levels.last?.width != w { levels.append((w, 1)) }
+                prefix = "\(levels[levels.count - 1].next). "
+                levels[levels.count - 1].next += 1
+            }
+            updated.append(keep + prefix + body)
         }
         let result = updated.joined(separator: "\n") + (trailingNewline ? "\n" : "")
         let caretDelta = (result as NSString).length - lineRange.length
@@ -1434,7 +1468,11 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         } else if let a = selectionAnchor, a == now.location || a == NSMaxRange(now) {
             // Still one of its ends: grown or shrunk from the other.
         } else {
-            selectionAnchor = before.length == 0 && NSMaxRange(now) == before.location ? NSMaxRange(now) : now.location
+            // Otherwise the end it shares with what it was (a word or line selection dragged, a
+            // Shift-click before it): from a caret, the caret's place; neither, its start.
+            let end = NSMaxRange(now)
+            let endStayed = before.length == 0 ? end == before.location : end == NSMaxRange(before) && now.location != before.location
+            selectionAnchor = endStayed ? end : now.location
         }
         // Type in the styling of the drawn text before the caret (AppKit may use the hidden marker's, or the body's).
         if !stillSelecting, ranges.count == 1, ranges[0].rangeValue.length == 0 { refreshTypingAttributes() }
