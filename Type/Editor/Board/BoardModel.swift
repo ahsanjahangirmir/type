@@ -38,9 +38,21 @@ struct Board: Equatable {
     /// The block's text, exactly as it was read (plus any edits).
     var source: String { lines.joined(separator: "\n") }
 
+    /// The board with each item's `uid` taken from `ids` (one per line of the block).
+    func identified(by ids: [Int]) -> Board {
+        var board = self
+        for i in board.items.indices where ids.indices.contains(board.items[i].line) {
+            board.items[i].uid = ids[board.items[i].line]
+        }
+        board.columns = Self.group(board.items)
+        return board
+    }
+
     // MARK: Lookup
 
     func item(atLine line: Int) -> BoardItem? { items.first { $0.line == line } }
+
+    func item(withID uid: Int) -> BoardItem? { items.first { $0.uid == uid } }
 
     /// The column holding the item on `line`, and its index.
     func column(holding line: Int) -> (index: Int, column: BoardColumn)? {
@@ -160,6 +172,31 @@ struct Board: Equatable {
         var new = lines
         new.insert(Self.newLine(like: item, text: text), at: item.end)
         return BoardChange(lines: new, focus: item.end)
+    }
+
+    /// A new item right before `line`, written like it (an empty checkbox if it has one).
+    func insertingSibling(before line: Int, text: String = "") -> BoardChange {
+        guard let item = item(atLine: line) else { return BoardChange(lines: lines, focus: nil) }
+        var new = lines
+        new.insert(item.indent + item.marker + " " + (item.checked != nil ? "[ ] " : "") + text, at: line)
+        return BoardChange(lines: new, focus: line)
+    }
+
+    /// `line`'s text joined onto the end of the sibling above it (Backspace at its start), with a
+    /// space between when neither side has one. What was nested under it stays, now under the
+    /// sibling, after what the sibling already had (a card's details join the card above's). Nil
+    /// when it has no sibling above. `caret` is where the joined text starts in the sibling's text.
+    func mergingIntoPrevious(line: Int) -> (change: BoardChange, caret: Int)? {
+        guard let item = item(atLine: line), item.depth >= 1,
+              let prev = siblings(of: line).last(where: { $0.line < line }) else { return nil }
+        let sep = prev.text.isEmpty || item.text.isEmpty || prev.text.hasSuffix(" ") || item.text.hasPrefix(" ") ? "" : " "
+        var new = lines
+        // Only its text goes: the lines nested under it, one level in from it as from the sibling,
+        // follow the sibling's own. Its text comes after the sibling's, so removing it first keeps
+        // the sibling's in place.
+        new.removeSubrange(item.line..<item.textEnd)
+        new.replaceSubrange(prev.line..<prev.textEnd, with: [prev.prefix + prev.text + sep + item.text])
+        return (BoardChange(lines: new, focus: prev.line), ((prev.text + sep) as NSString).length)
     }
 
     /// A new card at `index` in `column` (at the end when `index` is past the last card).
@@ -337,6 +374,10 @@ struct BoardItem: Equatable {
     var checked: Bool?
     /// The text after the prefix, exactly as written (continuation lines joined by a space).
     var text: String
+    /// Who it is across edits, set by the board's controller (see `BoardLineMap`); never written
+    /// to the file. Views are keyed by it, so each parsed board carries its own identities and a
+    /// view never pairs one board's item with another board's line.
+    var uid = 0
 }
 
 struct BoardColumn: Equatable {

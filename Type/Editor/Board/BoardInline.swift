@@ -23,6 +23,14 @@ enum BoardInline {
         return out
     }
 
+    /// The first link in a card's text, if it has one.
+    static func firstLink(in source: String) -> URL? {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace,
+                                                              failurePolicy: .returnPartiallyParsedIfPossible)
+        guard let s = try? AttributedString(markdown: source, options: options) else { return nil }
+        return s.runs.lazy.compactMap(\.link).first
+    }
+
     /// One run of text without highlights, through Foundation's inline Markdown.
     private static func segment(_ text: String, font: NSFont, ink: NSColor, style: BoardStyle) -> AttributedString {
         guard !text.isEmpty else { return AttributedString() }
