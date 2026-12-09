@@ -1159,29 +1159,26 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         func leading(_ s: String) -> String { String(s.prefix { $0 == " " || $0 == "\t" }) }
         func width(_ s: String) -> Int { s.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) } }
         func isItem(_ s: String) -> Bool { MDPattern.list.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil }
-        // The line a nested line (`w` deep, at `i`) sits under: the nearest one above that is less
-        // deep, as it now reads (in the selection, its new text), and whether that is a list item.
-        func owner(of i: Int, deep w: Int, in done: [String]) -> (indent: String, item: Bool)? {
-            for l in done.reversed() where !blank(l) && width(leading(l)) < w { return (leading(l), isItem(l)) }
-            var loc = lineRange.location
-            while loc > 0 {
-                let r = ns.lineRange(for: NSRange(location: loc - 1, length: 0))
-                loc = r.location
-                let l = ns.substring(with: r).trimmingCharacters(in: .newlines)
-                if !blank(l), width(leading(l)) < w { return (leading(l), isItem(l)) }
-            }
-            return nil
-        }
+        // The selected lines so far that a later one could sit under (each less deep than the next, as
+        // they were), with what each is now: its indent and whether it's a list item.
+        var above: [(width: Int, indent: String, item: Bool)] = []
         // Numbers count per level: a nested numbered item starts its own list.
         var levels: [(width: Int, next: Int)] = []
         var updated: [String] = []
         for (i, line) in lines.enumerated() {
-            if tableRows.contains(i) || blank(line) && lines.count > 1 { updated.append(line); continue }
-            // A nested line keeps its place while what it's under is still a list item (a list item or
-            // quote under its parent, or the text under it the style is taken off). Under a line that
-            // is no longer one (styled along with it), it goes to that line's depth; a heading, which
-            // can't be nested, goes to the margin.
+            if blank(line) && lines.count > 1 { updated.append(line); continue }
             let indent = leading(line)
+            let w = width(indent)
+            while let last = above.last, last.width >= w { above.removeLast() }
+            let owner = above.last
+            if tableRows.contains(i) {
+                updated.append(line)
+                above.append((w, indent, false))
+                continue
+            }
+            // A nested line keeps its place (a list item or quote under its parent, or the text under it
+            // the style is taken off), unless what it sits under, styled along with it, is no longer a
+            // list item: then it goes to that line's depth. A heading, which can't be nested, goes to the margin.
             var body = String(line.dropFirst(indent.count))
             for r in [MDPattern.heading, MDPattern.quote, MDPattern.list] {
                 body = r.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: "")
@@ -1189,19 +1186,20 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             var keep = indent
             if kind == .heading && !newPrefix.isEmpty && !allHave {
                 keep = ""
-            } else if !indent.isEmpty, let o = owner(of: i, deep: width(indent), in: updated), !o.item {
-                keep = o.indent
+            } else if let owner, !owner.item {
+                keep = owner.indent
             }
-            if allHave { updated.append(keep + body); continue }
-            var prefix = newPrefix
-            if kind == .numbered {
-                let w = width(keep)
-                while let last = levels.last, last.width > w { levels.removeLast() }
-                if levels.last?.width != w { levels.append((w, 1)) }
+            var prefix = allHave ? "" : newPrefix
+            if kind == .numbered && !allHave {
+                let k = width(keep)
+                while let last = levels.last, last.width > k { levels.removeLast() }
+                if levels.last?.width != k { levels.append((k, 1)) }
                 prefix = "\(levels[levels.count - 1].next). "
                 levels[levels.count - 1].next += 1
             }
-            updated.append(keep + prefix + body)
+            let new = keep + prefix + body
+            updated.append(new)
+            above.append((w, keep, isItem(new)))
         }
         let result = updated.joined(separator: "\n") + (trailingNewline ? "\n" : "")
         let caretDelta = (result as NSString).length - lineRange.length

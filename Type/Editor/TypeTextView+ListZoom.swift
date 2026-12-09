@@ -422,20 +422,30 @@ extension TypeTextView {
         // Undo folds it again (after the text is back); redo opens it before the block goes back in.
         let anchor = place.line.location
         if isFolded(anchor) {
-            let o = outlining
-            if o.suspended == 0, let um = undoManager, um.isUndoRegistrationEnabled {
-                let saved = (folds: o.folds, hidden: o.hidden, length: ns.length)
+            if outlining.suspended == 0 {
                 breakUndoCoalescing()
-                um.registerUndo(withTarget: self) { [weak um] tv in
-                    guard tv.undoManager === um, (tv.string as NSString).length == saved.length else { return }
-                    tv.restoreFolds(saved.folds, hidden: saved.hidden)
-                    um?.registerUndo(withTarget: tv) { $0.unfold(anchor, animated: false) }
-                }
+                registerRefold(anchor, hidden: outlining.hidden[anchor], length: ns.length)
             }
             unfold(anchor, animated: false)
         }
         replace(span, with: text, caret: start + (mapped ?? 0))
         return true
+    }
+
+    /// Before an edit that opens folded item `anchor` (the page `length` long): undoing it folds that
+    /// item again as it was, once the text is back, unless a zoom now shows it; redoing it opens the
+    /// item before the text goes back in, and registers this again for the next undo.
+    private func registerRefold(_ anchor: Int, hidden: NSRange?, length: Int) {
+        guard let um = undoManager, um.isUndoRegistrationEnabled else { return }
+        um.registerUndo(withTarget: self) { [weak um] tv in
+            guard tv.undoManager === um, (tv.string as NSString).length == length else { return }
+            if !tv.foldHidesZoom(anchor) { tv.restoreFolds([anchor], hidden: hidden.map { [anchor: $0] } ?? [:]) }
+            um?.registerUndo(withTarget: tv) { tv in
+                guard (tv.string as NSString).length == length else { return }
+                tv.unfold(anchor, animated: false)
+                tv.registerRefold(anchor, hidden: hidden, length: length)
+            }
+        }
     }
 
     /// Whether `line` (trimmed) starts a block of its own, which ends a table above it: a list item

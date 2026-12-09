@@ -588,6 +588,67 @@ final class LeftoverFixesTests: XCTestCase {
         XCTAssertTrue(e.text.hasPrefix("- item\n    ---\n"), e.text)
         XCTAssertFalse(e.tv.isFolded(0), "redo opens it")
         XCTAssertFalse(e.tv.isCollapsed(e.index(of: "    ---")))
+        e.undo.undo()
+        e.spin(0.1)
+        XCTAssertTrue(e.tv.isFolded(0), "and undo again folds it again")
+        e.undo.redo()
+        e.spin(0.1)
+        XCTAssertFalse(e.tv.isFolded(0))
+    }
+
+    /// The third review: undo folds only the item the block opened, and not while a zoom shows it.
+    func testUndoRefoldsOnlyThatItemAndNotUnderAZoom() {
+        let e = editor("- item\n    - child\n- other\n    - kid\n")
+        defer { e.close() }
+        e.tv.fold(0, animated: false)
+        e.tv.fold(e.index(of: "- other"), animated: false)
+        e.spin(0.1)
+        e.caret(e.index(of: "item"))
+        slash(e, "hr")
+        e.spin(0.1)
+        e.tv.unfold(e.index(of: "- other"), animated: false)
+        e.spin(0.1)
+        e.undo.undo()
+        e.spin(0.1)
+        XCTAssertTrue(e.tv.isFolded(0))
+        XCTAssertFalse(e.tv.isFolded(e.index(of: "- other")), "an item opened since stays open")
+
+        let z = editor("- item\n    - child\n- next\n")
+        defer { z.close() }
+        z.tv.fold(0, animated: false)
+        z.spin(0.1)
+        z.caret(z.index(of: "item"))
+        slash(z, "hr")
+        z.spin(0.1)
+        z.tv.zoom(into: 0, animated: false)
+        z.spin(0.3)
+        z.undo.undo()
+        z.spin(0.1)
+        XCTAssertFalse(z.tv.isFolded(0), "zoomed into it: it stays open")
+    }
+
+    /// The third review: a list indented under a paragraph (or a heading) keeps its items side by side
+    /// when it's given a style; only a line under one styled along with it moves.
+    func testAListIndentedUnderAParagraphKeepsItsItemsSideBySide() {
+        let e = editor("Shopping:\n  - eggs\n  - milk\n")
+        defer { e.close() }
+        let start = e.index(of: "  - eggs")
+        e.select(NSRange(location: start, length: (e.text as NSString).length - 1 - start))
+        e.event { e.controller.numberedList() }
+        XCTAssertEqual(e.text, "Shopping:\n  1. eggs\n  2. milk\n")
+
+        let one = editor("Shopping:\n  - eggs\n  - milk\n")
+        defer { one.close() }
+        one.caret(one.index(of: "eggs") + 1)
+        one.event { one.controller.numberedList() }
+        XCTAssertEqual(one.text, "Shopping:\n  1. eggs\n  - milk\n", "milk stays beside eggs, not under it")
+
+        let deep = editor("Intro:\n  - a\n    - a1\n  - b\n")
+        defer { deep.close() }
+        let from = deep.index(of: "  - a")
+        deep.select(NSRange(location: from, length: (deep.text as NSString).length - 1 - from))
+        deep.event { deep.controller.numberedList() }
+        XCTAssertEqual(deep.text, "Intro:\n  1. a\n    1. a1\n  2. b\n")
     }
 
     // MARK: 4. Diagrams and images nested under an item
