@@ -225,10 +225,12 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             newSize.height = max(newSize.height, frame.height)
         }
         // A new width rewraps the text, moving the bullet a halo is around.
-        if newSize.width != frame.width { dropBulletHover() }
+        let widthChanged = newSize.width != frame.width
+        if widthChanged { dropBulletHover() }
         super.setFrameSize(newSize)
         caretOverlay.frame = bounds
         updateLayoutInsets()
+        if widthChanged, outlining.hoverAnchor != nil { columnMovedUnderFoldHover() }
         scheduleImageLayout(textChanged: false)
         scheduleCaretUpdate(animated: false)
     }
@@ -434,6 +436,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if events?.textView(self, handleSlashCommand: selector) == true { return }
         if pageLinks?.handlePageLinkKey(selector) == true { return }
         if selector == #selector(cancelOperation(_:)), stepOutOfZoom() { return }
+        if selector == #selector(insertNewline(_:)), newlineAfterFold() { return }
         if selector == #selector(insertNewline(_:)), newlineAfterSelectedDiagram() { return }
         if selector == #selector(insertNewline(_:)), newlineAfterSelectedAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), newlineBeforeAtomicLine() { return }
@@ -451,7 +454,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         }) { return }
         if selector == #selector(insertNewline(_:)), config?.continueLists == true, continueListOnNewline() { return }
         if selector == #selector(insertNewline(_:)), continueNoteOnNewline() { return }
-        if selector == #selector(insertTab(_:)), indentListItem(outdent: false) { return }
+        if selector == #selector(insertTab(_:)) || selector == #selector(insertBacktab(_:)),
+           indentFoldedItems(outdent: selector == #selector(insertBacktab(_:))) { return }
+        if selector == #selector(insertTab(_:)), indentListItem(outdent: false) { openFoldsTakingInSelectedLines(); return }
         if selector == #selector(insertBacktab(_:)), indentListItem(outdent: true) { return }
         super.doCommand(by: selector)
     }
@@ -662,7 +667,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     /// Renumbers every ordered level of the list around `location` so each counts on from its first
     /// item. An item in `moved` (just indented or outdented) that starts a level counts from 1.
-    private func renumberListLevels(around location: Int, moved: NSRange) {
+    func renumberListLevels(around location: Int, moved: NSRange) {
         let ns = string as NSString
         func item(_ r: NSRange) -> NSTextCheckingResult? {
             let text = ns.substring(with: r)
@@ -1041,7 +1046,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Location of the checklist box character under `point`, if any.
     private func taskBox(at point: NSPoint) -> Int? {
         guard let storage = textStorage else { return nil }
-        for (range, _) in attributeRuns(.typeTaskBox, in: visibleCharacterRange()) {
+        // Not a box folded away: its rect sits over the folded line.
+        for (range, _) in attributeRuns(.typeTaskBox, in: visibleCharacterRange()) where !isCollapsed(range.location) {
             let rect = checkboxRect(forCharacterAt: range.location).insetBy(dx: -4, dy: -4)
             if rect.contains(point), range.location < storage.length { return range.location }
         }
@@ -1156,6 +1162,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let whole = expandedOverAtomicLines(r)
             if whole != r { ranges = [NSValue(range: whole)] }
         }
+        if isNavigating, isKeyboardEvent, !outlining.hidden.isEmpty, let whole = selectionOverFolds(ranges.map(\.rangeValue), from: selectedRange()) {
+            ranges = [NSValue(range: whole)]
+        }
         if ranges.count == 1, let r = ranges.first?.rangeValue, r.length == 0, r.location <= (string as NSString).length {
             let old = selectedRange().location
             // Staying put at the very start keeps the caret above a top image (Left or Up there).
@@ -1195,6 +1204,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 let textStart = blockPrefixEnd(of: line)
                 if loc >= line.location, loc < textStart {
                     loc = old == textStart && loc < old && line.location > 0 ? line.location - 1 : textStart
+                    // The line above may be folded away: the end of the line shown above it.
+                    for _ in 0..<8 where loc < line.location && isCollapsed(loc) { loc = snapOutOfCollapsedLines(loc, forward: false) }
                 }
             }
             if loc != r.location { ranges = [NSValue(range: NSRange(location: loc, length: 0))] }
@@ -2110,6 +2121,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
         guard userEditKeepsCollapsedTextWhole(affectedCharRange, replacement: replacementString) else { return false }
+        foldsWillChange(in: [affectedCharRange], replacements: replacementString.map { [$0] })
         let ok = super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {
@@ -2126,6 +2138,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let replacement = replacementStrings.flatMap { i < $0.count ? $0[i] : nil }
             return userEditKeepsCollapsedTextWhole(range.rangeValue, replacement: replacement)
         }) else { return false }
+        foldsWillChange(in: affectedRanges.map(\.rangeValue), replacements: replacementStrings)
         let ok = super.shouldChangeText(inRanges: affectedRanges, replacementStrings: replacementStrings)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, affectedRanges.count == 1, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {

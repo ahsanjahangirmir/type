@@ -119,17 +119,6 @@ extension TypeTextView {
         if let focus { animateFold(at: focus, closing: folds.contains(focus), change: change) } else { crossfade(change) }
     }
 
-    /// A caret left inside text that was just folded goes to the end of the folded line.
-    private func keepSelectionOutOfFolds() {
-        let sel = selectedRange()
-        guard sel.length == 0, let (anchor, _) = outlining.hidden.first(where: { NSLocationInRange(sel.location, $0.value) }) else { return }
-        let ns = string as NSString
-        let line = ns.lineRange(for: NSRange(location: anchor, length: 0))
-        var end = NSMaxRange(line)
-        if end > line.location, ns.character(at: end - 1) == 10 { end -= 1 }
-        setSelectedRange(NSRange(location: end, length: 0))
-    }
-
     /// An edit that put the caret's line under a fold (Tab on the item below a folded one) opens
     /// that fold: the caret never rests in hidden text, where typing would change what doesn't show.
     private func openFoldsHoldingTheCaret() {
@@ -146,7 +135,7 @@ extension TypeTextView {
         let map = blockMap
         var hidden: [Int: NSRange] = [:]
         for anchor in outlining.folds {
-            if let r = map.foldRange(at: anchor) { hidden[anchor] = r }
+            if let r = map.foldRange(at: anchor) { hidden[anchor] = Self.foldExtent(r, keeping: outlining.hidden[anchor], in: ns) }
         }
         outlining.folds = Set(hidden.keys)
         outlining.hidden = hidden
@@ -438,6 +427,7 @@ extension TypeTextView {
     func restoreOutline(_ state: OutlineViewState) {
         let length = (string as NSString).length
         outlining.folds = Set(state.folds.filter { $0 < length })
+        outlining.hidden = state.hidden.filter { outlining.folds.contains($0.key) && NSMaxRange($0.value) <= length }
         outlining.zoom = state.zoom.flatMap { NSMaxRange($0) <= length ? $0 : nil }
         outlining.zoomScrollY = outlining.zoom == nil ? nil : state.zoomScrollY
         if !outlining.folds.isEmpty || outlining.zoom != nil { startOutlineTracking() }
@@ -461,30 +451,32 @@ extension TypeTextView {
         }
     }
 
-    /// Folds and the zoom follow an edit. A fold is dropped when the edit reaches into what it hides,
-    /// replaces its line's start, or breaks its line in two; the zoom is dropped when the edit crosses its edges.
+    /// Folds and the zoom follow an edit. A fold stays with the line just above what it hides, and is
+    /// dropped when the edit reaches into those lines (see `foldsFollowing`) or the line no longer
+    /// folds; the zoom is dropped when the edit crosses its edges.
     /// `edited` is in the new text; it covered `edited.length - delta` characters before.
     func outlineTextChanged(edited: NSRange, delta: Int) {
         let o = outlining
         guard o.suspended == 0, !o.folds.isEmpty || o.zoom != nil else { return }
         let oldEnd = NSMaxRange(edited) - delta
         let ns = string as NSString
-        let inserted = ns.substring(with: edited)
-        var folds = Set<Int>()
-        var hidden: [Int: NSRange] = [:]
-        for anchor in o.folds {
-            let h = o.hidden[anchor]
-            if let h, NSMaxRange(h) > edited.location, !(h.location >= oldEnd && !(edited.location == h.location && edited.length > 0)) { continue }
-            if anchor >= edited.location && anchor < oldEnd { continue }
-            // A line broken in two (Return on the folded line) unfolds: what follows would be hidden.
-            if let h, edited.location > anchor, edited.location < h.location, inserted.contains("\n"),
-               NSMaxRange(ns.lineRange(for: NSRange(location: anchor, length: 0))) != h.location + delta { continue }
-            let moved = anchor >= oldEnd ? anchor + delta : anchor
-            folds.insert(moved)
-            if let h { hidden[moved] = h.location >= oldEnd ? NSRange(location: h.location + delta, length: h.length) : h }
+        // The storage's edited range also takes in characters only restyled; the edit itself is the
+        // one `shouldChangeText` was asked about (see `foldsWillChange`), when that fits inside it.
+        var old = NSRange(location: edited.location, length: oldEnd - edited.location)
+        var replacement = NSRange(location: edited.location, length: edited.length)
+        var removed: NSString?
+        if let pending = o.pendingEdit, pending.range.location >= old.location, NSMaxRange(pending.range) <= NSMaxRange(old),
+           pending.range.length + delta >= 0 {
+            old = pending.range
+            replacement = NSRange(location: pending.range.location, length: pending.range.length + delta)
+            removed = pending.removed
         }
-        o.folds = folds
-        o.hidden = hidden
+        o.pendingEdit = nil
+        let followed = Self.foldsFollowing(old, replacement: ns.substring(with: replacement) as NSString, folds: o.folds,
+                                           hidden: o.hidden, text: ns, oldLength: ns.length - delta, removed: removed,
+                                           keepingLineEdits: o.keepsHiddenLineEdits > 0)
+        o.folds = followed.folds
+        o.hidden = followed.hidden
         if let zoom = o.zoom {
             let inside = edited.location >= zoom.location && oldEnd <= NSMaxRange(zoom)
             // An undo or redo of something outside the zoom zooms out, so what it changes shows.
@@ -530,12 +522,17 @@ extension TypeTextView {
     }
 
     /// Replaces `range` with `text` as one undo step that also puts the folds back as they were.
-    func applyOutlineEdit(_ range: NSRange, with text: String, selection: NSRange, folds: Set<Int>, actionName: String) {
+    /// `hidden` is what each fold hides afterwards, when the caller knows; otherwise folds before
+    /// and after the edit keep their lines, and those in it hide what they fold anew.
+    func applyOutlineEdit(_ range: NSRange, with text: String, selection: NSRange, folds: Set<Int>,
+                          hidden: [Int: NSRange]? = nil, actionName: String) {
         let ns = string as NSString
         guard NSMaxRange(range) <= ns.length else { return }
         let old = ns.substring(with: range)
         let oldSelection = selectedRange()
         let oldFolds = outlining.folds
+        let oldHidden = outlining.hidden
+        let delta = (text as NSString).length - range.length
         let um = undoManager
         breakUndoCoalescing()
         um?.disableUndoRegistration()
@@ -543,6 +540,11 @@ extension TypeTextView {
         replace(range, with: text, caret: nil, select: selection)
         outlining.suspended -= 1
         um?.enableUndoRegistration()
+        outlining.hidden = hidden ?? oldHidden.reduce(into: [:]) { kept, fold in
+            let (anchor, h) = fold
+            if NSMaxRange(h) <= range.location { kept[anchor] = h }
+            else if anchor >= NSMaxRange(range) { kept[anchor + delta] = NSRange(location: h.location + delta, length: h.length) }
+        }
         outlining.folds = folds
         if !folds.isEmpty { startOutlineTracking() }
         refreshOutline()
@@ -553,7 +555,8 @@ extension TypeTextView {
             // (the window may show another page by now, with this page's undo reached from elsewhere).
             let ns = tv.string as NSString
             guard tv.undoManager === um, NSMaxRange(changed) <= ns.length, ns.substring(with: changed) == text else { return }
-            tv.applyOutlineEdit(changed, with: old, selection: oldSelection, folds: oldFolds, actionName: actionName)
+            tv.applyOutlineEdit(changed, with: old, selection: oldSelection, folds: oldFolds,
+                                hidden: oldHidden.filter { oldFolds.contains($0.key) }, actionName: actionName)
         }
         um?.setActionName(actionName)
     }
