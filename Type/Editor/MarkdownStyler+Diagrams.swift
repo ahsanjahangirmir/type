@@ -47,9 +47,23 @@ extension MarkdownStyler {
         guard closing.first == fence.first, closing.count >= fence.count, closing.allSatisfy({ $0 == fence.first }) else { return nil }
         let bodyStart = NSMaxRange(open)
         let body = NSRange(location: bodyStart, length: max(0, lastLine.location - bodyStart))
-        var code = ns.substring(with: body)
+        // Without the indentation that nests the block under a list item (as Markdown reads it).
+        let nesting = leadingBlanks(ns, open).columns
+        var code = ""
+        ns.enumerateSubstrings(in: body, options: [.byLines, .substringNotRequired]) { _, line, enclosing, _ in
+            let cut = leadingBlankChars(ns, line, columns: nesting)
+            code += ns.substring(with: NSRange(location: line.location + cut, length: NSMaxRange(enclosing) - line.location - cut))
+        }
         if code.hasSuffix("\n") { code.removeLast() }
         return code
+    }
+
+    /// `code` written into a block whose opening fence is `fence`: each line indented as the fence
+    /// is, so a diagram nested under a list item stays in it.
+    static func nestedDiagramCode(_ code: String, fence: NSRange, of ns: NSString) -> String {
+        let indent = ns.substring(with: NSRange(location: fence.location, length: leadingBlanks(ns, fence).chars))
+        guard !indent.isEmpty, !code.isEmpty else { return code }
+        return code.components(separatedBy: "\n").map { indent + $0 }.joined(separator: "\n")
     }
 
     /// Styles a line of a ```mermaid fence as part of a drawn diagram: the first line keeps the

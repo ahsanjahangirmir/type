@@ -93,6 +93,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Whether the edited line began with block syntax before the edit.
     var blockBaseline: Bool?
     private var stepDepth = 0
+    /// Set while ⌥-arrows move the caret a word (see TypeTextView+Navigation).
+    var wordStepDepth = 0
     /// While an edit is processed the page never gets shorter (see `holdHeight`).
     private var holdsHeight = false
     private var heldHeightRequest: CGFloat?
@@ -444,14 +446,16 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if selector == #selector(insertNewline(_:)), newlineBeforeHeading() { return }
         if selector == #selector(insertNewline(_:)), newlineInLinkLabel() { return }
         if selector == #selector(insertNewline(_:)), newlineInComment() { return }
-        if selector == #selector(insertNewline(_:)), newlineInZoomedItem() { return }
-        if selector == #selector(insertTab(_:)), indentInZoomedItem(outdent: false) { return }
-        if selector == #selector(insertBacktab(_:)), indentInZoomedItem(outdent: true) { return }
+        if selector == #selector(insertNewline(_:)), newlineInNestedCode() { return }
         if selector == #selector(insertTab(_:)), moveToTableCell(forward: true) { return }
         if selector == #selector(insertBacktab(_:)), moveToTableCell(forward: false) { return }
+        if selector == #selector(insertTab(_:)), indentInZoomedItem(outdent: false) { return }
+        if selector == #selector(insertBacktab(_:)), indentInZoomedItem(outdent: true) { return }
         if selector == #selector(insertNewline(_:)), breakLineOutsideSpans(continuingList: { [self] closers, openers in
-            config?.continueLists == true && continueListOnNewline(closers: closers, openers: openers) || continueNoteOnNewline(openers: openers)
+            newlineInZoomedItem(openers: openers)
+                || config?.continueLists == true && continueListOnNewline(closers: closers, openers: openers) || continueNoteOnNewline(openers: openers)
         }) { return }
+        if selector == #selector(insertNewline(_:)), newlineInZoomedItem() { return }
         if selector == #selector(insertNewline(_:)), config?.continueLists == true, continueListOnNewline() { return }
         if selector == #selector(insertNewline(_:)), continueNoteOnNewline() { return }
         if selector == #selector(insertTab(_:)) || selector == #selector(insertBacktab(_:)),
@@ -639,29 +643,78 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         return true
     }
 
+    /// Tab / Shift-Tab on list items: each moves a level in or out and takes the lines nested under
+    /// it along (its children and the lines written under it), so the outline keeps its shape; with
+    /// several items selected each line still moves once. A line written under an item (its
+    /// indentation hidden) moves a level too, from the start of its text or in a selection. False
+    /// when a selected line is neither.
     private func indentListItem(outdent: Bool) -> Bool {
         let ns = string as NSString
         let sel = selectedRange()
         let lineRange = ns.lineRange(for: sel)
-        let lines = ns.substring(with: lineRange)
-        guard lines.split(separator: "\n").allSatisfy({ MDPattern.list.firstMatch(in: String($0), range: NSRange(location: 0, length: ($0 as Substring).utf16.count)) != nil }), !lines.isEmpty else { return false }
-        var changed: [String] = []
-        for raw in lines.components(separatedBy: "\n") {
-            if raw.isEmpty { changed.append(raw); continue }
+        guard lineRange.length > 0 else { return false }
+        let map = blockMap
+        // Each changed line's leading blanks: where they are and what replaces them.
+        var edits: [(range: NSRange, text: String)] = []
+        var end = NSMaxRange(lineRange)
+        var carrying: (end: Int, added: String, removed: String)?
+        var location = lineRange.location
+        while location < end {
+            let line = ns.lineRange(for: NSRange(location: location, length: 0))
+            location = NSMaxRange(line)
+            let lead = MarkdownStyler.leadingBlanks(ns, line)
+            let raw = ns.substring(with: line)
+            if let c = carrying, line.location < c.end {
+                // Under an item that moves: the same change, a blank line left as it is.
+                guard !lead.blank else { continue }
+                if outdent {
+                    let blanks = (raw as NSString).substring(to: lead.chars)
+                    let cut = blanks.hasPrefix(c.removed) ? (c.removed as NSString).length : min(lead.chars, (c.removed as NSString).length)
+                    if cut > 0 { edits.append((NSRange(location: line.location, length: cut), "")) }
+                } else if !c.added.isEmpty {
+                    edits.append((NSRange(location: line.location, length: 0), c.added))
+                }
+                continue
+            }
+            carrying = nil
+            // An empty line in a selection stays as it is.
+            if line.length == 0 || ns.character(at: line.location) == 10 { continue }
+            let isItem = MDPattern.list.firstMatch(in: raw, range: NSRange(location: 0, length: line.length)) != nil
+            // A line under an item: from the start of its text (further in, Tab is a tab), or selected.
+            guard isItem || isNoteLine(line) && (sel.length > 0 || sel.location <= line.location + lead.chars) else { return false }
+            var added = "", removed = ""
             if outdent {
-                if raw.hasPrefix("    ") { changed.append(String(raw.dropFirst(4))) }
-                else if raw.hasPrefix("\t") { changed.append(String(raw.dropFirst())) }
-                else if raw.hasPrefix("  ") { changed.append(String(raw.dropFirst(2))) }
-                else { changed.append(raw) }
+                removed = raw.hasPrefix("    ") ? "    " : raw.hasPrefix("\t") ? "\t" : raw.hasPrefix("  ") ? "  " : ""
+                if !removed.isEmpty { edits.append((NSRange(location: line.location, length: (removed as NSString).length), "")) }
             } else {
-                changed.append("    " + raw)
+                added = "    "
+                edits.append((NSRange(location: line.location, length: 0), added))
+            }
+            if isItem, let i = map.itemIndex(at: line.location), map.items[i].children.length > 0 {
+                carrying = (NSMaxRange(map.items[i].range), added, removed)
+                end = max(end, NSMaxRange(map.items[i].range))
             }
         }
-        let result = changed.joined(separator: "\n")
-        let delta = (result as NSString).length - lineRange.length
-        replace(lineRange, with: result, caret: nil)
-        setSelectedRange(sel.length == 0 ? NSRange(location: max(lineRange.location, sel.location + (outdent ? delta : 4)), length: 0) : NSRange(location: lineRange.location, length: (result as NSString).length))
-        renumberListLevels(around: lineRange.location, moved: NSRange(location: lineRange.location, length: (result as NSString).length))
+        guard !edits.isEmpty else { return true }
+        let span = NSRange(location: lineRange.location, length: end - lineRange.location)
+        let result = NSMutableString(string: ns.substring(with: span))
+        for edit in edits.reversed() {
+            result.replaceCharacters(in: NSRange(location: edit.range.location - span.location, length: edit.range.length), with: edit.text)
+        }
+        /// Where `p` goes: with its line's text (in its blanks, to the start of what's left of them).
+        /// The end of the selected lines is the start of the next: it moves only with the lines before it.
+        func moved(_ p: Int, end: Bool = false) -> Int {
+            var shift = 0
+            for edit in edits where edit.range.location < p || !end && edit.range.location == p {
+                if p < NSMaxRange(edit.range) { return edit.range.location + shift }
+                shift += (edit.text as NSString).length - edit.range.length
+            }
+            return p + shift
+        }
+        replace(span, with: result as String, caret: nil)
+        let selected = NSRange(location: lineRange.location, length: moved(NSMaxRange(lineRange), end: true) - lineRange.location)
+        setSelectedRange(sel.length == 0 ? NSRange(location: max(lineRange.location, moved(sel.location)), length: 0) : selected)
+        renumberListLevels(around: lineRange.location, moved: selected)
         return true
     }
 
@@ -991,10 +1044,12 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let r = range ?? selectedRange()
         let ns = string as NSString
         var text = snippet
-        // Block snippets start on their own line.
+        var offset = caretOffset ?? (snippet as NSString).length
+        // Block snippets start on their own line (as drawn: after indentation that is hidden is the start).
         if snippet.hasPrefix("\n") == false, snippet.contains("\n"), r.location > 0,
-           ns.character(at: r.location - 1) != 10 { text = "\n" + text }
-        let offset = (caretOffset ?? (snippet as NSString).length) + ((text as NSString).length - (snippet as NSString).length)
+           ns.character(at: r.location - 1) != 10, !startsDrawnLine(r.location) { text = "\n" + text; offset += 1 }
+        // Where the line's indentation is hidden (in a zoomed item, under an item), the block stays there whole.
+        (text, offset) = indentedTemplate(text, at: r.location, caret: offset)
         replace(r, with: text, caret: r.location + offset)
     }
 
@@ -1199,11 +1254,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             }
             if isNavigating, loc <= ns.length {
                 // Never in front of a bullet, number, checkbox or heading mark: the caret starts at the text.
-                // Moving left from there goes on to the end of the line above.
+                // Stepping back from there (a character or a word) goes on to the end of the line above;
+                // anything else (Home, ⌘←, a click) stays at the text.
                 let line = contentLineRange(at: loc)
                 let textStart = blockPrefixEnd(of: line)
                 if loc >= line.location, loc < textStart {
-                    loc = old == textStart && loc < old && line.location > 0 ? line.location - 1 : textStart
+                    let steppingBack = steppingByCharacter || wordStepDepth > 0
+                    loc = old == textStart && loc < old && line.location > 0 && steppingBack ? line.location - 1 : textStart
                     // The line above may be folded away: the end of the line shown above it.
                     for _ in 0..<8 where loc < line.location && isCollapsed(loc) { loc = snapOutOfCollapsedLines(loc, forward: false) }
                 }
@@ -1392,6 +1449,41 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         return true
     }
 
+    /// The end of the hidden indentation that nests a code line under a list item (or in a zoomed
+    /// item), or nil for a code line without one (or a line that isn't code).
+    private func nestedCodeTextStart(_ line: NSRange) -> Int? {
+        guard let s = textStorage, line.length > 0, line.location < s.length,
+              s.attribute(.typeCodeBlock, at: line.location, effectiveRange: nil) != nil,
+              s.attribute(.typeAtomic, at: line.location, effectiveRange: nil) == nil else { return nil }
+        let ns = string as NSString
+        var end = line.location
+        while end < NSMaxRange(line), isHiddenPrefix(end), ns.character(at: end) == 32 || ns.character(at: end) == 9 { end += 1 }
+        return end > line.location ? end : nil
+    }
+
+    /// Backspace just after the hidden indentation of a nested code line: as at the start of a code
+    /// line on the page. The line joins the one above (the indentation goes with the line break),
+    /// or, after the opening fence, the block's own rules apply.
+    private func backspaceInNestedCode(at location: Int) -> Bool {
+        let line = contentLineRange(at: location)
+        guard line.location > 0, nestedCodeTextStart(line) == location else { return false }
+        if backspaceAfterAtomicLine(at: line.location) { return true }
+        replace(NSRange(location: line.location - 1, length: location - line.location + 1), with: "", caret: line.location - 1)
+        return true
+    }
+
+    /// Return on a nested code line: the new line takes the hidden indentation that nests it, so it
+    /// stays in the block, under the item.
+    func newlineInNestedCode() -> Bool {
+        guard !hasMarkedText() else { return false }
+        let sel = selectedRange()
+        let line = contentLineRange(at: sel.location)
+        guard NSMaxRange(sel) <= NSMaxRange(line), let textStart = nestedCodeTextStart(line), sel.location >= textStart else { return false }
+        let indent = (string as NSString).substring(with: NSRange(location: line.location, length: textStart - line.location))
+        replace(sel, with: "\n" + indent, caret: sel.location + 1 + (indent as NSString).length)
+        return true
+    }
+
     /// Backspace at the start of a code block's first line: an empty block goes, leaving an empty
     /// line in its place; otherwise the whole block is selected, so a second Backspace deletes it.
     /// (An empty first line with more code below just goes, as usual.)
@@ -1476,6 +1568,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if deleteSelectedAtomicLine(sel) { return }
         if deleteKeepingTables(sel) { return }
         if sel.length > 0, needsVisibleDeletion(sel) { deleteVisible(sel); return }
+        if sel.length == 0, backspaceInNestedCode(at: sel.location) { return }
         if sel.length == 0, backspaceInZoom(at: sel.location) { return }
         if sel.length == 0, removeLinePrefix(at: sel.location) { return }
         if sel.length == 0, backspaceInComment(at: sel.location) { return }
@@ -1598,7 +1691,15 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let size = MarkdownStyler.taskBoxSide(bodySize: config.fontSize, font: font)
         let baseline = frag.minY + loc.y
         let midY = baseline - font.capHeight / 2
-        let rect = NSRect(x: frag.minX + loc.x + textContainerOrigin.x, y: midY - size / 2 + textContainerOrigin.y, width: size, height: size)
+        var x = frag.minX + loc.x + textContainerOrigin.x
+        if lineRunsRightToLeft(index), let s = textStorage {
+            // Right to left the box's room (the character it is drawn over, kerned) runs from the box
+            // on the bullet's side to the text: the box takes its right end, the gap faces the text.
+            let ns = s.string as NSString
+            let kern = (s.attribute(.kern, at: index, effectiveRange: nil) as? CGFloat) ?? 0
+            x += (ns.substring(with: NSRange(location: index, length: 1)) as NSString).size(withAttributes: [.font: font]).width + kern - size
+        }
+        let rect = NSRect(x: x, y: midY - size / 2 + textContainerOrigin.y, width: size, height: size)
         return backingAlignedRect(rect, options: .alignAllEdgesNearest)
     }
 

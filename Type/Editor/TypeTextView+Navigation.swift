@@ -90,10 +90,17 @@ extension TypeTextView {
 
     private var rightIsForward: Bool { baseWritingDirection != .rightToLeft }
 
-    override func moveWordForward(_ sender: Any?) { if !moveByVisibleWord(forward: true) { super.moveWordForward(sender) } }
-    override func moveWordBackward(_ sender: Any?) { if !moveByVisibleWord(forward: false) { super.moveWordBackward(sender) } }
-    override func moveWordRight(_ sender: Any?) { if !moveByVisibleWord(forward: rightIsForward) { super.moveWordRight(sender) } }
-    override func moveWordLeft(_ sender: Any?) { if !moveByVisibleWord(forward: !rightIsForward) { super.moveWordLeft(sender) } }
+    override func moveWordForward(_ sender: Any?) { steppingAWord { if !moveByVisibleWord(forward: true) { super.moveWordForward(sender) } } }
+    override func moveWordBackward(_ sender: Any?) { steppingAWord { if !moveByVisibleWord(forward: false) { super.moveWordBackward(sender) } } }
+    override func moveWordRight(_ sender: Any?) { steppingAWord { if !moveByVisibleWord(forward: rightIsForward) { super.moveWordRight(sender) } } }
+    override func moveWordLeft(_ sender: Any?) { steppingAWord { if !moveByVisibleWord(forward: !rightIsForward) { super.moveWordLeft(sender) } } }
+
+    /// A word step back from the start of an item's text goes on to the line above, as a character's does.
+    private func steppingAWord(_ move: () -> Void) {
+        wordStepDepth += 1
+        defer { wordStepDepth -= 1 }
+        move()
+    }
 
     override func moveWordForwardAndModifySelection(_ sender: Any?) {
         if !extendByVisibleWord(forward: true) { super.moveWordForwardAndModifySelection(sender) }

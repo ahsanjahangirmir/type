@@ -6,6 +6,36 @@ import AppKit
 /// and a selection inside a cell covers only its text.
 extension TypeTextView {
     /// Whether a background fill for `range` in `color` is the selection (not a highlight or code background).
+    /// A code block nested under a list item has its background start where its text does, under
+    /// the item's text: TextKit fills the lines inside a background's run from the page's edge.
+    /// Nil when nothing in `rects` reaches past an indent.
+    func indentedCodeBackground(_ rects: UnsafePointer<NSRect>, count: Int, forCharacterRange range: NSRange) -> [NSRect]? {
+        guard count > 0, let s = textStorage, let lm = layoutManager, let container = textContainer, range.location < s.length,
+              s.attribute(.typeCodeBlock, at: range.location, effectiveRange: nil) != nil else { return nil }
+        let origin = textContainerOrigin
+        // On a whole pixel (just outside the text's start), so every line's edge is the same crisp one.
+        let scale = window?.backingScaleFactor ?? 2
+        var out: [NSRect] = [], changed = false
+        for k in 0..<count {
+            var r = rects[k]
+            let g = lm.glyphIndex(for: NSPoint(x: r.midX - origin.x, y: r.midY - origin.y), in: container)
+            let i = lm.characterIndexForGlyph(at: g)
+            if i < s.length, let p = s.attribute(.paragraphStyle, at: i, effectiveRange: nil) as? NSParagraphStyle, p.headIndent > 0 {
+                let line = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+                let inset = container.lineFragmentPadding + p.headIndent
+                if p.baseWritingDirection == .rightToLeft {
+                    let end = ((line.maxX - inset + origin.x) * scale).rounded(.up) / scale
+                    if r.maxX > end - 1 { r.size.width = max(0, end - r.minX); changed = true }
+                } else {
+                    let start = ((line.minX + inset + origin.x) * scale).rounded(.down) / scale
+                    if r.minX < start + 1 { r.size.width = max(0, r.maxX - start); r.origin.x = start; changed = true }
+                }
+            }
+            out.append(r)
+        }
+        return changed ? out : nil
+    }
+
     func isSelectionFill(_ range: NSRange, color: NSColor) -> Bool {
         guard range.length > 0, selectedRanges.contains(where: { NSIntersectionRange($0.rangeValue, range) == range }) else { return false }
         if let selection = selectedTextAttributes[.backgroundColor] as? NSColor, selection == color { return true }
@@ -201,6 +231,9 @@ final class TypeLayoutManager: NSLayoutManager {
 
     override func fillBackgroundRectArray(_ rectArray: UnsafePointer<NSRect>, count rectCount: Int, forCharacterRange charRange: NSRange, color: NSColor) {
         guard let tv = firstTextView as? TypeTextView, tv.isSelectionFill(charRange, color: color) else {
+            if let tv = firstTextView as? TypeTextView, let rects = tv.indentedCodeBackground(rectArray, count: rectCount, forCharacterRange: charRange) {
+                return rects.withUnsafeBufferPointer { super.fillBackgroundRectArray($0.baseAddress!, count: rects.count, forCharacterRange: charRange, color: color) }
+            }
             return super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
         }
         // AppKit clips this call to its own rectangles; the shape is drawn after the pass instead.
@@ -234,9 +267,17 @@ final class TypeLayoutManager: NSLayoutManager {
         NSGraphicsContext.restoreGraphicsState()
     }
 
+    /// Nothing on a collapsed line is drawn. Its glyphs are hidden, but a glyph the typesetter swaps
+    /// in when it lays the line out (a bracket's mirror image, right to left) isn't, and would show
+    /// over the line the collapsed ones sit on.
     override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
-        super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin)
-        (firstTextView as? TypeTextView)?.drawRetractingStrikes(glyphs: glyphsToShow, at: origin)
+        guard let tv = firstTextView as? TypeTextView else { return super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin) }
+        let chars = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        for part in tv.uncollapsedRanges(in: chars) {
+            let glyphs = NSIntersectionRange(glyphRange(forCharacterRange: part, actualCharacterRange: nil), glyphsToShow)
+            if glyphs.length > 0 { super.drawGlyphs(forGlyphRange: glyphs, at: origin) }
+        }
+        tv.drawRetractingStrikes(glyphs: glyphsToShow, at: origin)
     }
 
     /// Nothing is underlined on a collapsed line (a misspelling there would show as a stray mark).

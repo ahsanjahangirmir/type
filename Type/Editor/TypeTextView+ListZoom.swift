@@ -168,8 +168,9 @@ extension TypeTextView {
     /// taking the text after the caret along (the title stays whole when the caret is at its start).
     /// On a line under it: an empty list item ends its list on an empty line, and at the end of a
     /// plain line a new line starts at the same depth, both inside the item. The rest is left to the
-    /// usual handling (`keepWritingInZoomedItem` keeps it inside).
-    func newlineInZoomedItem() -> Bool {
+    /// usual handling (`keepWritingInZoomedItem` keeps it inside). `openers` reopen the inline spans
+    /// the break cuts through (see `breakLineOutsideSpans`, which closes them first).
+    func newlineInZoomedItem(openers: String = "") -> Bool {
         guard let z = listZoomStyle(), !hasMarkedText() else { return false }
         let sel = selectedRange()
         guard sel.length == 0 else { return false }
@@ -182,7 +183,7 @@ extension TypeTextView {
             if at == title.textStart { tail = "" }
             let cut = tail.isEmpty ? end : at
             tail = String(tail.drop { $0 == " " || $0 == "\t" })
-            let inserted = "\n" + title.indent
+            let inserted = "\n" + title.indent + (tail.isEmpty ? "" : openers)
             replace(NSRange(location: cut, length: end - cut), with: inserted + tail, caret: cut + (inserted as NSString).length)
             return true
         }
@@ -260,6 +261,8 @@ extension TypeTextView {
             return true
         }
         guard outdent else { return false }
+        // In code, Shift-Tab does what it does on the page (nothing moves out of the block).
+        if let s = textStorage, lines.location < s.length, s.attribute(.typeCodeBlock, at: lines.location, effectiveRange: nil) != nil { return false }
         var location = lines.location
         while location < NSMaxRange(lines) {
             let line = ns.lineRange(for: NSRange(location: location, length: 0))
@@ -291,6 +294,67 @@ extension TypeTextView {
         return lines.joined(separator: "\n")
     }
 
+    // MARK: Blocks put in where indentation is hidden
+
+    /// The indentation lines put in at `location` must carry to stay where it is, when that
+    /// indentation is hidden: on a line under a zoomed item's title, the line's own (at least the
+    /// item's); on a line written under a list item, that line's. Nil anywhere else, and before the
+    /// line's text starts.
+    func hiddenIndent(forInsertionAt location: Int) -> String? {
+        let ns = string as NSString
+        guard location <= ns.length else { return nil }
+        let line = contentLineRange(at: location)
+        let lead = MarkdownStyler.leadingBlanks(ns, line)
+        guard location >= line.location + lead.chars else { return nil }
+        let own = ns.substring(with: NSRange(location: line.location, length: lead.chars))
+        if let z = listZoomStyle(), line.location > z.title.location, isUnderTitle(line.location, z) {
+            return lead.columns >= z.columns ? own : zoomedItemTitle(z).indent
+        }
+        return isNoteLine(line) ? own : nil
+    }
+
+    /// Whether `line` is a plain line written under a list item, its indentation hidden (see
+    /// `MarkdownStyler.styleContinuationLine`): not an item, quote, code, table or drawn block.
+    func isNoteLine(_ line: NSRange) -> Bool {
+        let ns = string as NSString
+        guard let s = textStorage, line.location < s.length, MarkdownStyler.leadingBlanks(ns, line).chars > 0,
+              s.attribute(.typeHiddenPrefix, at: line.location, effectiveRange: nil) != nil else { return false }
+        let text = ns.substring(with: line)
+        let all = NSRange(location: 0, length: line.length)
+        return MDPattern.list.firstMatch(in: text, range: all) == nil && MDPattern.quote.firstMatch(in: text, range: all) == nil
+            && ![NSAttributedString.Key.typeCodeBlock, .typeQuoteBar, .typeTable, .typeAtomic, .typeBoard]
+                .contains(where: { s.attribute($0, at: line.location, effectiveRange: nil) != nil })
+    }
+
+    /// A block template (a table, a code block, a board…) to put in at `location`, and `caret` (an
+    /// offset in it) moved with it: where the line's indentation is hidden (`hiddenIndent`), every
+    /// line after the first carries it too, so the whole block stays there with its own nesting
+    /// (left at the margin, its lines would leave the item; lifted one by one, flattened).
+    func indentedTemplate(_ text: String, at location: Int, caret: Int) -> (text: String, caret: Int) {
+        guard text.contains("\n"), let indent = hiddenIndent(forInsertionAt: location) else { return (text, caret) }
+        let length = (indent as NSString).length
+        var out = "", mapped = caret
+        var offset = 0   // where the line starts in `text`
+        for (i, line) in text.components(separatedBy: "\n").enumerated() {
+            if i > 0 {
+                out += "\n" + indent
+                if caret >= offset { mapped += length }
+            }
+            out += line
+            offset += (line as NSString).length + 1
+        }
+        return (out, mapped)
+    }
+
+    /// Whether `location` starts a line as it is drawn: nothing before it on the line but indentation
+    /// that is hidden (see `hiddenIndent`).
+    func startsDrawnLine(_ location: Int) -> Bool {
+        let ns = string as NSString
+        let line = ns.lineRange(for: NSRange(location: min(location, ns.length), length: 0))
+        return location == line.location || hiddenIndent(forInsertionAt: location) != nil
+            && MarkdownStyler.leadingBlanks(ns, NSRange(location: line.location, length: location - line.location)).chars == location - line.location
+    }
+
     /// `line` without `columns` columns of its leading blanks (a tab counts four).
     private static func dropColumns(_ columns: Int, from line: String) -> String {
         var left = columns
@@ -317,26 +381,29 @@ extension TypeTextView {
         let end = min(NSMaxRange(z.range), NSMaxRange(ns.lineRange(for: NSRange(location: min(NSMaxRange(edit), ns.length), length: 0))))
         guard start < end else { return }
         let indent = zoomedItemTitle(z).indent
-        let length = (indent as NSString).length
-        // The lines to put back, and the blanks each has now (replaced by the item's indentation).
-        var fixes: [NSRange] = []
+        // The lines to put back, and the blanks each has now. They move in together, keeping their
+        // nesting among themselves (several lines put in at once, as a block's): the least indented
+        // takes the item's indentation, the others as much more as they had.
+        var fixes: [(range: NSRange, columns: Int)] = []
         var location = start
         while location < end {
             let line = ns.lineRange(for: NSRange(location: location, length: 0))
             location = NSMaxRange(line)
             let lead = MarkdownStyler.leadingBlanks(ns, line)
-            if !lead.blank, lead.columns < z.columns { fixes.append(NSRange(location: line.location, length: lead.chars)) }
+            if !lead.blank, lead.columns < z.columns { fixes.append((NSRange(location: line.location, length: lead.chars), lead.columns)) }
         }
-        guard let first = fixes.first, let last = fixes.last else { return }
+        guard let first = fixes.first?.range, let last = fixes.last?.range, let least = fixes.map(\.columns).min() else { return }
         let span = NSRange(location: first.location, length: NSMaxRange(last) - first.location)
         let text = NSMutableString(string: ns.substring(with: span))
-        for fix in fixes.reversed() {
-            text.replaceCharacters(in: NSRange(location: fix.location - span.location, length: fix.length), with: indent)
+        let blanks = fixes.map { indent + Self.dropColumns(least, from: ns.substring(with: $0.range)) }
+        for (fix, new) in zip(fixes, blanks).reversed() {
+            text.replaceCharacters(in: NSRange(location: fix.range.location - span.location, length: fix.range.length), with: new)
         }
         // A position after a fixed line's start moves with the text; in its blanks, to its text.
         func moved(_ p: Int) -> Int {
             var shift = 0
-            for fix in fixes where fix.location <= p {
+            for (fix, new) in zip(fixes.map(\.range), blanks) where fix.location <= p {
+                let length = (new as NSString).length
                 if p <= NSMaxRange(fix) { return fix.location + shift + length }
                 shift += length - fix.length
             }
