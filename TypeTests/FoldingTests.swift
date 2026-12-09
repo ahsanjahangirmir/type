@@ -278,6 +278,66 @@ final class FoldingTests: XCTestCase {
         XCTAssertEqual(hidden("- b", e), "    - x\n    - y\n")
     }
 
+    /// The report: in a zoom, Shift-Tab on an item whose child is folded kept nothing (the list
+    /// flattened, the fold gone) and ⌘Z did nothing. It goes one level out with its children, the
+    /// fold kept, and undo and redo take it back and forth, fold and all.
+    func testShiftTabInAZoomOverAFoldKeepsItAndUndoes() {
+        let md = "- P\n  - a\n    - b\n      - c\n        - d\n- Q\n"
+        let out = "- P\n  - a\n  - b\n    - c\n      - d\n- Q\n"
+        let e = RegressionEditor(md)
+        defer { e.close() }
+        e.spin(0.3)
+        e.tv.zoom(into: 0, animated: false)
+        e.spin(0.4)
+        fold("- c", e)
+        e.caret(at("b\n", e))
+        e.command(#selector(NSResponder.insertBacktab(_:)))
+        settle(e)
+        XCTAssertEqual(e.text, out)
+        XCTAssertEqual(hidden("- c", e), "      - d\n", "c stays folded, hiding d at its new depth")
+        XCTAssertEqual(e.tv.zoomedRange, NSRange(location: 0, length: (out as NSString).range(of: "- Q").location))
+        XCTAssertTrue(e.undo.canUndo)
+        e.undo.undo()
+        settle(e)
+        XCTAssertEqual(e.text, md)
+        XCTAssertEqual(hidden("- c", e), "        - d\n", "undo brings it back as it was, folded")
+        XCTAssertTrue(e.undo.canRedo)
+        e.undo.redo()
+        settle(e)
+        XCTAssertEqual(e.text, out)
+        XCTAssertEqual(hidden("- c", e), "      - d\n")
+    }
+
+    /// The same with the item itself folded, outside a zoom and in one.
+    func testShiftTabOnAFoldedItemGoesOneLevelOutWithAllItHides() {
+        let md = "- P\n  - a\n    - b\n      - c\n        - d\n- Q\n"
+        let out = "- P\n  - a\n  - b\n    - c\n      - d\n- Q\n"
+        for zoom in [false, true] {
+            let e = RegressionEditor(md)
+            defer { e.close() }
+            e.spin(0.3)
+            if zoom {
+                e.tv.zoom(into: 0, animated: false)
+                e.spin(0.4)
+            }
+            fold("- b", e)
+            e.caret(lineEnd("- b", e))
+            e.command(#selector(NSResponder.insertBacktab(_:)))
+            settle(e)
+            XCTAssertEqual(e.text, out, "zoomed: \(zoom)")
+            XCTAssertEqual(hidden("- b", e), "    - c\n      - d\n", "zoomed: \(zoom): still folded, its children with it")
+            e.command(#selector(NSResponder.insertBacktab(_:)))
+            settle(e)
+            XCTAssertEqual(e.text, zoom ? out : "- P\n  - a\n- b\n  - c\n    - d\n- Q\n", "zoomed: \(zoom): \(zoom ? "no further out than the zoom" : "to the margin")")
+            // Two steps either way (in the zoom, the second Shift-Tab is an empty group in this harness).
+            e.undo.undo()
+            e.undo.undo()
+            settle(e)
+            XCTAssertEqual(e.text, md, "zoomed: \(zoom)")
+            XCTAssertEqual(hidden("- b", e), "      - c\n        - d\n", "zoomed: \(zoom)")
+        }
+    }
+
     func testTabOnAFoldedNumberedItemRenumbersAroundIt() {
         let e = RegressionEditor("1. a\n2. b\n    1. x\n3. c\n")
         defer { e.close() }

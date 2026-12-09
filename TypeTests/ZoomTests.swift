@@ -457,6 +457,37 @@ final class ZoomTests: XCTestCase {
         assertWhole(e, outside: ("", "- next\n"))
     }
 
+    /// The report: Shift-Tab in a zoomed item goes one level out, to its parent's column, its children
+    /// carried along; never out past the zoomed item's own top level. Tab takes it back.
+    func testShiftTabInAZoomGoesOneLevelOutWithItsChildren() {
+        let cases: [(md: String, item: String, caret: String, out: String)] = [
+            ("- P\n  - a\n    - b\n      - c\n- Q\n", "- P", "b\n", "- P\n  - a\n  - b\n    - c\n- Q\n"),
+            ("- P\n   - a\n      - b\n         - c\n- Q\n", "- P", "b\n", "- P\n   - a\n   - b\n      - c\n- Q\n"),
+            ("1. P\n   1. a\n      1. b\n         1. c\n2. Q\n", "1. P", "b\n", "1. P\n   1. a\n   2. b\n      1. c\n2. Q\n"),
+            ("- P\n    - a\n        - b\n            - c\n- Q\n", "- P", "b\n", "- P\n    - a\n    - b\n        - c\n- Q\n"),
+        ]
+        for c in cases {
+            let e = zoomed(c.md, into: c.item)
+            defer { e.close() }
+            e.spin(0.4)
+            let after = (c.md as NSString).substring(from: (c.md as NSString).range(of: c.item == "- P" ? "- Q" : "2. Q").location)
+            e.caret(e.index(of: c.caret))
+            e.command(#selector(NSResponder.insertBacktab(_:)))
+            XCTAssertEqual(e.text, c.out, c.md.debugDescription)
+            assertWhole(e, outside: ("", after))
+            // Already at the zoomed item's top level: nothing moves.
+            e.command(#selector(NSResponder.insertBacktab(_:)))
+            XCTAssertEqual(e.text, c.out, "\(c.md.debugDescription): no further out than the zoom")
+            e.command(#selector(NSResponder.insertTab(_:)))
+            XCTAssertEqual(e.text, c.md, "\(c.md.debugDescription): Tab takes it back")
+            assertWhole(e, outside: ("", after))
+            // Three steps: Tab, the Shift-Tab that moved nothing (an empty group in this harness), Shift-Tab.
+            for _ in 0..<3 { e.undo.undo() }
+            XCTAssertEqual(e.text, c.md)
+            assertWhole(e, outside: ("", after))
+        }
+    }
+
     /// Pasted or dropped lines stay inside the item, their structure kept.
     func testPastedLinesStayInside() {
         let md = "- top\n    - a\n- next\n"

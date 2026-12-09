@@ -237,56 +237,31 @@ extension TypeTextView {
         }
         let folded = outlining.hidden.filter { $0.key >= selected.location && $0.key < reach && !isCollapsed($0.key) }
         guard !folded.isEmpty else { return false }
-        let end = max(reach, folded.values.map(NSMaxRange).max() ?? 0)
+        // Where each line goes, as on open items (`listIndentPlan`): the lines shown must all be list items
+        // (or lines written under one), and a folded one's hidden lines follow it.
+        guard let plan = listIndentPlan(outdent: outdent, carried: carried) else { return false }
+        let end = max(reach, NSMaxRange(plan.span), folded.values.map(NSMaxRange).max() ?? 0)
         let range = NSRange(location: selected.location, length: end - selected.location)
-        // Line by line: the lines shown must all be list items, and a folded one's hidden lines follow it.
-        var lines: [(old: NSRange, text: String)] = []
-        var loc = range.location
-        while loc < NSMaxRange(range) {
-            let line = ns.lineRange(for: NSRange(location: loc, length: 0))
-            lines.append((line, ns.substring(with: line)))
-            loc = NSMaxRange(line)
-        }
+        let moves = Dictionary(plan.lines.map { ($0.blanks.location, $0) }, uniquingKeysWith: { first, _ in first })
         var out = ""
         var shifts: [(old: NSRange, new: Int, change: Int)] = []   // each line's new start and how its start changed
-        var following: (end: Int, added: String, removed: String)?
         var newLoc = range.location
-        for (old, raw) in lines {
-            var text = raw
+        var loc = range.location
+        while loc < NSMaxRange(range) {
+            let old = ns.lineRange(for: NSRange(location: loc, length: 0))
+            loc = NSMaxRange(old)
+            var text = ns.substring(with: old)
             var change = 0
-            if let f = following, old.location < f.end {
-                if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    if !f.added.isEmpty { text = f.added + raw; change = (f.added as NSString).length }
-                    if !f.removed.isEmpty {
-                        let cut = raw.hasPrefix(f.removed) ? f.removed : String(raw.prefix(while: { $0 == " " || $0 == "\t" }).prefix(f.removed.count))
-                        text = String(raw.dropFirst(cut.count))
-                        change = -(cut as NSString).length
-                    }
-                }
-            } else {
-                following = nil
-                let body = raw.hasSuffix("\n") ? String(raw.dropLast()) : raw
-                // An empty line in the selection stays as it is.
-                if body.isEmpty { shifts.append((old, newLoc, 0)); out += raw; newLoc += (raw as NSString).length; continue }
-                guard MDPattern.list.firstMatch(in: body, range: NSRange(location: 0, length: (body as NSString).length)) != nil || isNoteLine(old) else { return false }
-                var added = "", removed = ""
-                if outdent {
-                    if raw.hasPrefix("    ") { removed = "    " } else if raw.hasPrefix("\t") { removed = "\t" } else if raw.hasPrefix("  ") { removed = "  " }
-                    text = String(raw.dropFirst(removed.count))
-                    change = -(removed as NSString).length
-                } else {
-                    added = "    "
-                    text = added + raw
-                    change = 4
-                }
-                if let end = carried(old.location) { following = (end, added, removed) }
+            if let move = moves[old.location] {
+                text = move.new + (text as NSString).substring(from: move.blanks.length)
+                change = (move.new as NSString).length - move.blanks.length
             }
             shifts.append((old, newLoc, change))
             out += text
             newLoc += (text as NSString).length
         }
         let delta = (out as NSString).length - range.length
-        guard delta != 0 else { return true }
+        guard out != ns.substring(with: range) else { return true }
         /// Where `p` goes: a line's start stays its start, a place in its text moves with the text.
         func map(_ p: Int, lineStart: Bool = false) -> Int {
             if p < range.location { return p }

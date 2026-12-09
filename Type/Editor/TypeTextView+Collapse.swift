@@ -27,37 +27,42 @@ extension TypeTextView {
         return nil
     }
 
-    /// The whole run of collapsed text around `i` (spans and styler runs together), if `i` is collapsed.
-    func collapsedRun(containing i: Int) -> NSRange? {
+    /// The whole run of collapsed text around `i` (spans and styler runs together), if `i` is collapsed,
+    /// as far as `limit` reaches (all of the text by default). Only a styler run is looked up beyond the
+    /// character it starts at, so a page with nothing collapsed by the styler costs no scan of its runs.
+    func collapsedRun(containing i: Int, within limit: NSRange? = nil) -> NSRange? {
         guard let s = textStorage, isCollapsed(i) else { return nil }
+        let bounds = limit.map { NSIntersectionRange($0, NSRange(location: 0, length: s.length)) } ?? NSRange(location: 0, length: s.length)
+        guard NSLocationInRange(i, bounds) else { return nil }
+        /// The styler's run of collapsed text holding `j`, if it is in one.
+        func stylerRun(at j: Int) -> NSRange? {
+            guard s.attribute(.typeCollapsed, at: j, effectiveRange: nil) != nil else { return nil }
+            var run = NSRange()
+            return s.attribute(.typeCollapsed, at: j, longestEffectiveRange: &run, in: bounds) != nil ? run : nil
+        }
         var start = i, end = i + 1
         for _ in 0..<64 {
             let before = start, after = end
-            if let span = collapsedSpan(containing: start) { start = min(start, span.location) }
-            if let span = collapsedSpan(containing: end - 1) { end = max(end, NSMaxRange(span)) }
-            var run = NSRange()
-            if s.attribute(.typeCollapsed, at: start, longestEffectiveRange: &run, in: NSRange(location: 0, length: s.length)) != nil {
-                start = min(start, run.location)
-            }
-            if s.attribute(.typeCollapsed, at: end - 1, longestEffectiveRange: &run, in: NSRange(location: 0, length: s.length)) != nil {
-                end = max(end, NSMaxRange(run))
-            }
-            if start > 0, isCollapsed(start - 1) { start -= 1 }
-            if end < s.length, isCollapsed(end) { end += 1 }
+            if let span = collapsedSpan(containing: start) { start = max(bounds.location, min(start, span.location)) }
+            if let span = collapsedSpan(containing: end - 1) { end = min(NSMaxRange(bounds), max(end, NSMaxRange(span))) }
+            if let run = stylerRun(at: start) { start = min(start, run.location) }
+            if let run = stylerRun(at: end - 1) { end = max(end, NSMaxRange(run)) }
+            if start > bounds.location, isCollapsed(start - 1) { start -= 1 }
+            if end < NSMaxRange(bounds), isCollapsed(end) { end += 1 }
             if start == before && end == after { break }
         }
         return NSRange(location: start, length: end - start)
     }
 
-    /// The parts of `chars` that aren't on collapsed lines, in order.
+    /// The parts of `chars` that aren't on collapsed lines, in order. Each lookup keeps to `chars`.
     func uncollapsedRanges(in chars: NSRange) -> [NSRange] {
         guard let s = textStorage else { return [chars] }
         var parts: [NSRange] = [], i = chars.location
         let end = min(NSMaxRange(chars), s.length)
+        let drawn = NSRange(location: i, length: max(0, end - i))
         while i < end {
-            if let run = collapsedRun(containing: i) { i = NSMaxRange(run); continue }
-            var next = end
-            if let span = collapsedSpans.first(where: { $0.location > i }) { next = min(next, span.location) }
+            if let run = collapsedRun(containing: i, within: drawn) { i = NSMaxRange(run); continue }
+            var next = min(end, firstCollapsedSpan(after: i)?.location ?? end)
             var plain = NSRange()
             if s.attribute(.typeCollapsed, at: i, longestEffectiveRange: &plain, in: NSRange(location: i, length: next - i)) == nil {
                 next = NSMaxRange(plain)
@@ -66,6 +71,16 @@ extension TypeTextView {
             i = next
         }
         return parts
+    }
+
+    /// The first collapsed span (view state) that starts after `i`.
+    func firstCollapsedSpan(after i: Int) -> NSRange? {
+        var lo = 0, hi = collapsedSpans.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if collapsedSpans[mid].location > i { hi = mid } else { lo = mid + 1 }
+        }
+        return lo < collapsedSpans.count ? collapsedSpans[lo] : nil
     }
 
     /// Replaces the view-state spans. Each is widened to whole lines; overlapping ones merge.

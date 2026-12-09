@@ -657,60 +657,167 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         return true
     }
 
+    /// A line Tab or Shift-Tab moves: its leading blanks, and the blanks that take their place.
+    struct LineIndent {
+        var blanks: NSRange
+        var new: String
+    }
+
+    /// What Tab / Shift-Tab does to the selected lines (see `indentListItem`), and the stretch it
+    /// reaches over: the selected lines through all the items in them carry (`carried` says where an
+    /// item's carried lines end, given where its line starts).
+    ///
+    /// A list item moves a level out to its parent's column, never further out than the lines under
+    /// the item zoomed into; or a level in, under the item before it at the same level, at the column
+    /// that item's children have, or with none, one level deeper than it, nested as the list already
+    /// nests (four spaces when it doesn't yet). With nothing before it, it goes a level deeper where
+    /// it is. A selected item whose previous sibling moves too stays that item's sibling. What an
+    /// item carries moves with it by as much, so its children keep their depth under it. A line
+    /// written under an item moves from the start of its text or in a selection: in by four spaces,
+    /// or out by four (a tab, two), no further out than the item it is under.
+    ///
+    /// Nil when a selected line is neither an item nor a line written under one.
+    func listIndentPlan(outdent: Bool, carried: (Int) -> Int?) -> (span: NSRange, lines: [LineIndent])? {
+        let ns = string as NSString
+        let sel = selectedRange()
+        let selected = ns.lineRange(for: sel)
+        guard selected.length > 0 else { return nil }
+        let map = blockMap
+        let zoom = listZoomStyle()
+        func blanks(of line: NSRange) -> String {
+            ns.substring(with: NSRange(location: line.location, length: MarkdownStyler.leadingBlanks(ns, line).chars))
+        }
+        /// The blanks of the least indented line under item `j`, if it has any.
+        func childBlanks(of j: Int) -> String? {
+            let children = map.items[j].children
+            var least: (columns: Int, blanks: String)?
+            var at = children.location
+            while at < NSMaxRange(children) {
+                let line = ns.lineRange(for: NSRange(location: at, length: 0))
+                at = NSMaxRange(line)
+                let lead = MarkdownStyler.leadingBlanks(ns, line)
+                guard !lead.blank, lead.columns < (least?.columns ?? .max) else { continue }
+                least = (lead.columns, ns.substring(with: NSRange(location: line.location, length: lead.chars)))
+            }
+            return least?.blanks
+        }
+        /// What nests `inner` (blanks) a level deeper than `outer`.
+        func step(from outer: String, to inner: String) -> String {
+            inner.hasPrefix(outer) && inner.count > outer.count ? String(inner.dropFirst(outer.count))
+                : String(repeating: " ", count: max(1, Self.columns(of: inner) - Self.columns(of: outer)))
+        }
+        /// How the list of item `j` nests a level: as `j` is nested in its parent, or its children in it,
+        /// or the nearest item of its list nested in another; four spaces when nothing there is nested.
+        func nesting(_ j: Int) -> String {
+            let own = blanks(of: map.items[j].line)
+            if let p = map.items[j].parent { return step(from: blanks(of: map.items[p].line), to: own) }
+            if let child = childBlanks(of: j) { return step(from: own, to: child) }
+            let list = map.items[j].list
+            if let k = map.items.indices.filter({ map.items[$0].list == list && map.items[$0].parent != nil }).min(by: { abs($0 - j) < abs($1 - j) }),
+               let p = map.items[k].parent {
+                return step(from: blanks(of: map.items[p].line), to: blanks(of: map.items[k].line))
+            }
+            return "    "
+        }
+        var plan: [LineIndent] = []
+        var indented: [Int: String] = [:]   // the blanks each item Tab moves takes, by its index
+        var end = NSMaxRange(selected)
+        var carrying: (end: Int, old: String, new: String)?
+        var location = selected.location
+        while location < end {
+            let line = ns.lineRange(for: NSRange(location: location, length: 0))
+            location = NSMaxRange(line)
+            let lead = MarkdownStyler.leadingBlanks(ns, line)
+            let old = ns.substring(with: NSRange(location: line.location, length: lead.chars))
+            if let c = carrying, line.location < c.end {
+                // Under an item that moves: by as much, a blank line left as it is.
+                guard !lead.blank else { continue }
+                let new = Self.blanks(old, carriedFrom: c.old, to: c.new)
+                if new != old { plan.append(LineIndent(blanks: NSRange(location: line.location, length: lead.chars), new: new)) }
+                continue
+            }
+            carrying = nil
+            // An empty line in a selection stays as it is.
+            if line.length == 0 || ns.character(at: line.location) == 10 { continue }
+            let raw = ns.substring(with: line)
+            let isItem = MDPattern.list.firstMatch(in: raw, range: NSRange(location: 0, length: line.length)) != nil
+            // A line under an item: from the start of its text (further in, Tab is a tab), or selected.
+            guard isItem || isNoteLine(line) && (sel.length > 0 || sel.location <= line.location + lead.chars) else { return nil }
+            var new: String
+            if isItem, let i = map.itemIndex(at: line.location) {
+                if outdent {
+                    new = map.items[i].parent.map { blanks(of: map.items[$0].line) } ?? ""
+                } else {
+                    let siblings = map.siblings(of: i)
+                    if let k = siblings.firstIndex(of: i), k > 0 {
+                        let before = siblings[k - 1]
+                        new = indented[before] ?? childBlanks(of: before) ?? blanks(of: map.items[before].line) + nesting(before)
+                    } else {
+                        new = old + nesting(i)
+                    }
+                    indented[i] = new
+                }
+            } else if outdent {
+                // A line under an item (or a list line in code): out a level, no further than the item it is under.
+                let cut = old.hasPrefix("    ") || old.hasPrefix("\t") ? 4 : old.hasPrefix("  ") ? 2 : 0
+                new = Self.dropping(cut, columnsFrom: old)
+                if let i = map.itemIndex(containing: line.location), map.items[i].line.location != line.location,
+                   Self.columns(of: new) <= map.items[i].indent {
+                    new = blanks(of: map.items[i].line)
+                }
+            } else {
+                new = old + "    "
+            }
+            // Never out of the item zoomed into.
+            if outdent, let z = zoom, z.holds(line.location), Self.columns(of: new) < z.columns {
+                new = lead.columns <= z.columns ? old : zoomIndent(z, in: ns)
+            }
+            if new != old { plan.append(LineIndent(blanks: NSRange(location: line.location, length: lead.chars), new: new)) }
+            if isItem, let stop = carried(line.location) {
+                carrying = (stop, old, new)
+                end = max(end, stop)
+            }
+        }
+        return (NSRange(location: selected.location, length: end - selected.location), plan)
+    }
+
+    /// The blanks `blanks` of a line an item carries become, when the item's own go from `old` to `new`:
+    /// the same change, so the line keeps its depth under the item.
+    static func blanks(_ blanks: String, carriedFrom old: String, to new: String) -> String {
+        if blanks.hasPrefix(old) { return new + blanks.dropFirst(old.count) }
+        let delta = columns(of: new) - columns(of: old)
+        return delta >= 0 ? String(repeating: " ", count: delta) + blanks : dropping(-delta, columnsFrom: blanks)
+    }
+
+    /// `blanks` without its first `columns` columns (a tab counts four; one cut through keeps the rest as spaces).
+    static func dropping(_ columns: Int, columnsFrom blanks: String) -> String {
+        var left = columns
+        var rest = Substring(blanks)
+        while left > 0, let c = rest.first {
+            left -= c == "\t" ? 4 : 1
+            rest = rest.dropFirst()
+        }
+        return String(repeating: " ", count: max(0, -left)) + rest
+    }
+
     /// Tab / Shift-Tab on list items: each moves a level in or out and takes the lines nested under
     /// it along (its children and the lines written under it), so the outline keeps its shape; with
     /// several items selected each line still moves once. A line written under an item (its
     /// indentation hidden) moves a level too, from the start of its text or in a selection. False
-    /// when a selected line is neither.
+    /// when a selected line is neither. (See `listIndentPlan` for where each goes.)
     private func indentListItem(outdent: Bool) -> Bool {
         let ns = string as NSString
         let sel = selectedRange()
         let lineRange = ns.lineRange(for: sel)
         guard lineRange.length > 0 else { return false }
         let map = blockMap
+        guard let plan = listIndentPlan(outdent: outdent, carried: { start in
+            map.itemIndex(at: start).flatMap { map.items[$0].children.length > 0 ? NSMaxRange(map.items[$0].range) : nil }
+        }) else { return false }
         // Each changed line's leading blanks: where they are and what replaces them.
-        var edits: [(range: NSRange, text: String)] = []
-        var end = NSMaxRange(lineRange)
-        var carrying: (end: Int, added: String, removed: String)?
-        var location = lineRange.location
-        while location < end {
-            let line = ns.lineRange(for: NSRange(location: location, length: 0))
-            location = NSMaxRange(line)
-            let lead = MarkdownStyler.leadingBlanks(ns, line)
-            let raw = ns.substring(with: line)
-            if let c = carrying, line.location < c.end {
-                // Under an item that moves: the same change, a blank line left as it is.
-                guard !lead.blank else { continue }
-                if outdent {
-                    let blanks = (raw as NSString).substring(to: lead.chars)
-                    let cut = blanks.hasPrefix(c.removed) ? (c.removed as NSString).length : min(lead.chars, (c.removed as NSString).length)
-                    if cut > 0 { edits.append((NSRange(location: line.location, length: cut), "")) }
-                } else if !c.added.isEmpty {
-                    edits.append((NSRange(location: line.location, length: 0), c.added))
-                }
-                continue
-            }
-            carrying = nil
-            // An empty line in a selection stays as it is.
-            if line.length == 0 || ns.character(at: line.location) == 10 { continue }
-            let isItem = MDPattern.list.firstMatch(in: raw, range: NSRange(location: 0, length: line.length)) != nil
-            // A line under an item: from the start of its text (further in, Tab is a tab), or selected.
-            guard isItem || isNoteLine(line) && (sel.length > 0 || sel.location <= line.location + lead.chars) else { return false }
-            var added = "", removed = ""
-            if outdent {
-                removed = raw.hasPrefix("    ") ? "    " : raw.hasPrefix("\t") ? "\t" : raw.hasPrefix("  ") ? "  " : ""
-                if !removed.isEmpty { edits.append((NSRange(location: line.location, length: (removed as NSString).length), "")) }
-            } else {
-                added = "    "
-                edits.append((NSRange(location: line.location, length: 0), added))
-            }
-            if isItem, let i = map.itemIndex(at: line.location), map.items[i].children.length > 0 {
-                carrying = (NSMaxRange(map.items[i].range), added, removed)
-                end = max(end, NSMaxRange(map.items[i].range))
-            }
-        }
+        let edits = plan.lines.map { (range: $0.blanks, text: $0.new) }
         guard !edits.isEmpty else { return true }
-        let span = NSRange(location: lineRange.location, length: end - lineRange.location)
+        let span = plan.span
         let result = NSMutableString(string: ns.substring(with: span))
         for edit in edits.reversed() {
             result.replaceCharacters(in: NSRange(location: edit.range.location - span.location, length: edit.range.length), with: edit.text)
@@ -1754,12 +1861,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         // Quote bars
         palette.accent.dynamicAlpha(0.55).setFill()
         for (range, _) in attributeRuns(.typeQuoteBar, in: visible, whole: true) where !isCollapsed(range.location) {
-            let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            var union = NSRect.null
-            lm.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in union = union.union(used) }
-            guard !union.isNull else { continue }
-            let bar = NSRect(x: textContainerOrigin.x + 1, y: union.minY + textContainerOrigin.y + 2, width: 3, height: union.height - 4)
-            NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
+            for (part, rightToLeft) in quoteBarParts(range) {
+                let glyphs = lm.glyphRange(forCharacterRange: part, actualCharacterRange: nil)
+                var union = NSRect.null
+                lm.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in union = union.union(used) }
+                guard !union.isNull else { continue }
+                NSBezierPath(roundedRect: quoteBarRect(union, rightToLeft: rightToLeft), xRadius: 1.5, yRadius: 1.5).fill()
+            }
         }
 
         // Horizontal rules (accent-colored while selected, before Backspace deletes them)
@@ -1793,6 +1901,35 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
         // Folded lines' capsules and rings
         drawFoldDecorations(in: visible)
+    }
+
+    /// A quote's lines in runs that keep one direction, each with whether it runs right to left: its
+    /// bar is drawn on the side its lines start, so each run has its own.
+    func quoteBarParts(_ quote: NSRange) -> [(range: NSRange, rightToLeft: Bool)] {
+        let ns = string as NSString
+        var parts: [(range: NSRange, rightToLeft: Bool)] = []
+        var location = quote.location
+        while location < NSMaxRange(quote) {
+            let line = ns.lineRange(for: NSRange(location: location, length: 0))
+            let part = NSIntersectionRange(line, quote)
+            location = NSMaxRange(line)
+            let rightToLeft = lineRunsRightToLeft(line.location)
+            if let last = parts.last, last.rightToLeft == rightToLeft {
+                parts[parts.count - 1].range = NSUnionRange(last.range, part)
+            } else {
+                parts.append((part, rightToLeft))
+            }
+        }
+        return parts
+    }
+
+    /// A quote's bar beside lines whose used rectangles are `union` (container coordinates): a little in
+    /// from the column's left edge, or right to left, mirrored, as far in from its right.
+    func quoteBarRect(_ union: NSRect, rightToLeft: Bool) -> NSRect {
+        let width: CGFloat = 3, inset: CGFloat = 1
+        let column = textContainer?.size.width ?? columnWidth
+        let x = rightToLeft ? textContainerOrigin.x + column - inset - width : textContainerOrigin.x + inset
+        return NSRect(x: x, y: union.minY + textContainerOrigin.y + 2, width: width, height: union.height - 4)
     }
 
     // MARK: Images

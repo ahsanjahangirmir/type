@@ -22,6 +22,53 @@ final class HiddenTextTests: XCTestCase {
         return e
     }
 
+    // MARK: Drawing near what is hidden
+
+    /// Which of the lines drawn show, near a fold, is found from those lines alone: on a long page it
+    /// costs what it does on a short one (it scanned the whole page's runs, several times a line).
+    func testFindingTheLinesThatShowNearAFoldCostsNoMoreOnALongPage() throws {
+        var drawing: [String] = []
+        func cost(_ sections: Int) throws -> Double {
+            let e = RegressionEditor(ScrollPerformanceTests.document(sections: sections), width: 700)
+            defer { e.close() }
+            e.spin(0.4)
+            let ns = e.text as NSString
+            let anchor = ns.range(of: "# Section 1\n").location
+            e.tv.fold(anchor, animated: false)
+            e.spin(0.2)
+            XCTAssertTrue(e.tv.isFolded(anchor))
+            let chars = NSRange(location: anchor, length: 3000)
+            let parts = e.tv.uncollapsedRanges(in: chars)
+            XCTAssertEqual(parts.first?.location, anchor, "the folded line shows")
+            XCTAssertGreaterThan(parts.count, 1, "what it hides doesn't")
+            var times: [Double] = []
+            for _ in 0..<15 {
+                let t = ProcessInfo.processInfo.systemUptime
+                for _ in 0..<20 { _ = e.tv.uncollapsedRanges(in: chars) }
+                times.append((ProcessInfo.processInfo.systemUptime - t) / 20)
+            }
+            // What drawing those characters' glyphs takes (reported, not checked: it is mostly the glyphs').
+            let lm = e.tv.layoutManager!
+            let glyphs = lm.glyphRange(forCharacterRange: chars, actualCharacterRange: nil)
+            let rep = try XCTUnwrap(e.tv.bitmapImageRepForCachingDisplay(in: e.tv.bounds.intersection(NSRect(x: 0, y: 0, width: 800, height: 3000))))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            var draws: [Double] = []
+            for _ in 0..<15 {
+                let t = ProcessInfo.processInfo.systemUptime
+                lm.drawGlyphs(forGlyphRange: glyphs, at: e.tv.textContainerOrigin)
+                draws.append(ProcessInfo.processInfo.systemUptime - t)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            drawing.append("\(sections) sections: \(draws.sorted()[draws.count / 2] * 1000) ms")
+            return times.sorted()[times.count / 2]
+        }
+        let short = try cost(4), long = try cost(140)
+        print("uncollapsedRanges over 3000 chars by a fold: \(short * 1000) ms on a short page, \(long * 1000) ms on a long one")
+        print("drawGlyphs over 3000 chars by a fold: \(drawing.joined(separator: ", "))")
+        XCTAssertLessThanOrEqual(long, short * 5 + 0.0002, "\(long * 1000) ms on a long page against \(short * 1000) ms on a short one")
+    }
+
     // MARK: The end of the page
 
     func testTypingAtTheEndOfAZoomStaysInTheZoomedSection() {

@@ -146,7 +146,7 @@ extension TypeTextView {
 
     /// The indentation of a line at the zoomed item's top level: as such a line has it, or the
     /// item's own followed by spaces.
-    private func zoomIndent(_ z: MarkdownStyler.ListZoom, in ns: NSString) -> String {
+    func zoomIndent(_ z: MarkdownStyler.ListZoom, in ns: NSString) -> String {
         var location = NSMaxRange(z.title)
         let end = min(NSMaxRange(z.range), ns.length)
         while location < end {
@@ -369,12 +369,14 @@ extension TypeTextView {
     /// After an edit while zoomed into a list item: a line under its title that lost the indentation
     /// nesting it in the item (a joined or ended line, a removed prefix, pasted or dropped text) gets
     /// it back, so the text stays inside, and the caret stays after it. Never while undoing or
-    /// redoing: that puts the text back as it was.
+    /// redoing: that puts the text back as it was. Nor in the outline's own edits (`applyOutlineEdit`,
+    /// which `suspended` marks): those keep their lines inside themselves, and an edit made here then
+    /// would be one their undo doesn't know of.
     func keepWritingInZoomedItem() {
         let o = outlining
         guard let edit = o.zoomEdit else { return }
         o.zoomEdit = nil
-        guard !o.keepingZoomWhole, let z = listZoomStyle(), undoManager?.isUndoing != true, undoManager?.isRedoing != true,
+        guard o.suspended == 0, !o.keepingZoomWhole, let z = listZoomStyle(), undoManager?.isUndoing != true, undoManager?.isRedoing != true,
               !hasMarkedText() else { return }
         let ns = string as NSString
         let start = max(NSMaxRange(z.title), ns.lineRange(for: NSRange(location: min(edit.location, ns.length), length: 0)).location)
