@@ -510,11 +510,14 @@ extension TypeTextView {
             let heading = (string as NSString).lineRange(for: NSRange(location: zoom.location, length: 0))
             return NSRange(location: NSMaxRange(heading), length: NSMaxRange(zoom) - NSMaxRange(heading))
         }
-        guard let move = BlockMover.move(in: string, selection: selectedRange(), direction: direction, folded: outlining.folds, limit: limit) else {
-            bumpBlock(at: selectedRange(), direction: direction)
+        guard let move = BlockMover.move(in: string, selection: selectedRange(), direction: direction, folded: outlining.folds,
+                                         hidden: outlining.hidden, limit: limit) else {
+            let plan = BlockMover.plan(blockMap, selection: selectedRange(), direction: direction, folded: outlining.folds,
+                                       hidden: outlining.hidden, limit: limit)
+            bumpBlocks(plan?.units, direction: direction)
             return false
         }
-        let folds = Set(outlining.folds.map(move.map))
+        let folds = foldsKept(by: move)
         animateMove(move) { [self] in
             applyOutlineEdit(move.range, with: move.text, selection: move.selection, folds: folds, actionName: "Move")
         }
@@ -537,6 +540,7 @@ extension TypeTextView {
         breakUndoCoalescing()
         um?.disableUndoRegistration()
         outlining.suspended += 1
+        carryBlockViews(replacing: range, with: text)
         replace(range, with: text, caret: nil, select: selection)
         outlining.suspended -= 1
         um?.enableUndoRegistration()

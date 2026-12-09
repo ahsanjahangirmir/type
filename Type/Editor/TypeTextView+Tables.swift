@@ -429,16 +429,11 @@ extension TypeTextView {
     /// The grid spans the widest row (shorter rows end in empty cells) and stops
     /// at the text column when the table is wider than it.
     func drawTableGrid(_ table: NSRange) {
-        guard let config else { return }
         let columns = tableBorders(table)
         let rows = tableRowRects(table).map(\.rect)
-        guard let firstRow = rows.first, let lastRow = rows.last, columns.count >= 2 else { return }
-        let pad = MarkdownStyler.tableRowPadding(fontSize: config.fontSize)
-        let top = (firstRow.minY - pad).rounded()
-        let bottom = (lastRow.maxY + pad).rounded()
+        guard let rect = tableGridRect(columns: columns, rows: rows) else { return }
         // Hairlines sit halfway between the text of neighbouring rows.
         let lines = zip(rows, rows.dropFirst()).map { (($0.maxY + $1.minY) / 2).rounded() }
-        let rect = NSRect(x: columns.first!, y: top, width: columns.last! - columns.first!, height: bottom - top)
         let outline = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
         NSGraphicsContext.saveGraphicsState()
         outline.addClip()
@@ -451,5 +446,18 @@ extension TypeTextView {
         palette.rule.setStroke()
         outline.lineWidth = 1
         outline.stroke()
+    }
+
+    /// The rect a table's grid is drawn in (on whole points, so it can reach a little past its rows' lines).
+    func tableGridRect(_ table: NSRange) -> NSRect? {
+        tableGridRect(columns: tableBorders(table), rows: tableRowRects(table).map(\.rect))
+    }
+
+    private func tableGridRect(columns: [CGFloat], rows: [NSRect]) -> NSRect? {
+        guard let config, let firstRow = rows.first, let lastRow = rows.last, columns.count >= 2 else { return nil }
+        let pad = MarkdownStyler.tableRowPadding(fontSize: config.fontSize)
+        let top = (firstRow.minY - pad).rounded()
+        let bottom = (lastRow.maxY + pad).rounded()
+        return NSRect(x: columns.first!, y: top, width: columns.last! - columns.first!, height: bottom - top)
     }
 }
