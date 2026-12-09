@@ -105,10 +105,10 @@ extension TypeTextView {
         // The end of a run is the start of the next shown line, which is fine. At the end of the
         // page it usually isn't: there the caret would sit after the hidden text, and typing would
         // add to it (a folded last section). The empty line under a drawn block is its own line.
-        if location == NSMaxRange(run) && (location < length || emptyLineFollowsDrawnBlock(run)) { return location }
+        if location == NSMaxRange(run) && (location < length || emptyLineFollowsDrawnBlock(run) || emptyLineFollowsFold(run)) { return location }
         if location < run.location { return location }
         let after = NSMaxRange(run)
-        let canGoForward = after < length || (after == length && emptyLineFollowsDrawnBlock(run))
+        let canGoForward = after < length || (after == length && (emptyLineFollowsDrawnBlock(run) || emptyLineFollowsFold(run)))
         if forward && canGoForward { return after }
         if run.location > 0 { return run.location - 1 }
         return after
@@ -119,8 +119,20 @@ extension TypeTextView {
     func caretRestsOnCollapsedLine(_ location: Int) -> Bool {
         let length = (string as NSString).length
         guard length > 0, location <= length, let run = collapsedRun(containing: min(location, length - 1)) else { return false }
-        if location == length && emptyLineFollowsDrawnBlock(run) { return false }
+        if location == length && (emptyLineFollowsDrawnBlock(run) || emptyLineFollowsFold(run)) { return false }
         return location >= run.location && (location < NSMaxRange(run) || location == length)
+    }
+
+    /// Whether folded lines end the page with a newline, so the page's empty last line sits under
+    /// the folded line and the caret can rest there: a fold keeps to the lines it hid, so what's
+    /// typed there shows. Outside a zoom it can't (that line is the zoomed-away page's).
+    func emptyLineFollowsFold(_ run: NSRange) -> Bool {
+        let ns = string as NSString
+        let length = ns.length
+        guard NSMaxRange(run) == length, length > 0, ns.character(at: length - 1) == 10,
+              collapsedSpan(containing: length - 1) != nil else { return false }
+        if let zoom = outlining.zoom, NSMaxRange(zoom) < length { return false }
+        return outlining.hidden.values.contains { NSLocationInRange(length - 1, $0) }
     }
 
     /// Whether collapsed text that ends the page is a drawn block (a diagram's or board's source)

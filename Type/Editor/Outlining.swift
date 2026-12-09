@@ -4,6 +4,8 @@ import AppKit
 struct OutlineViewState: Equatable {
     /// Where each folded heading or list item starts.
     var folds: [Int] = []
+    /// The lines each fold hides (a fold keeps to the lines it hid, see `Outlining.hidden`).
+    var hidden: [Int: NSRange] = [:]
     /// The section zoomed into.
     var zoom: NSRange?
     /// Where the page was scrolled before zooming in.
@@ -17,7 +19,8 @@ final class Outlining {
     /// Where each folded heading or list item starts. The lines they hide are worked out again from
     /// the text (BlockMap) after every edit.
     var folds: Set<Int> = []
-    /// What each fold hid when last laid out, so an edit that reaches into one can drop it.
+    /// What each fold hides. A fold keeps to the lines it hid: lines written below it later (which
+    /// the section or item takes in) stay in sight, and an edit that reaches into one drops it.
     var hidden: [Int: NSRange] = [:]
     /// The section zoomed into: its heading line through its last line. It follows edits inside it.
     var zoom: NSRange?
@@ -25,6 +28,10 @@ final class Outlining {
     /// Moves and undo apply their own mapping of the folds; edits made meanwhile leave them alone.
     var suspended = 0
     var refreshScheduled = false
+    /// The edit being made and the text it takes away, so the folds can follow it (see `TypeTextView.foldsWillChange`).
+    var pendingEdit: (range: NSRange, removed: NSString)?
+    /// Set while lists are renumbered around a fold's move: a number changed in a hidden line keeps the fold.
+    var keepsHiddenLineEdits = 0
     var observer: NSObjectProtocol?
     /// Counts edits, so the block map is worked out once per version of the text.
     var version = 0
@@ -50,6 +57,6 @@ final class Outlining {
     var motion: OutlineMotionView?
 
     var state: OutlineViewState {
-        OutlineViewState(folds: folds.sorted(), zoom: zoom, zoomScrollY: zoomScrollY)
+        OutlineViewState(folds: folds.sorted(), hidden: hidden, zoom: zoom, zoomScrollY: zoomScrollY)
     }
 }

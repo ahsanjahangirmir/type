@@ -32,7 +32,9 @@ extension TypeTextView {
     /// Shows the chevron for the heading or list item under `point` (view coordinates), or hides it.
     func updateFoldHover(at point: NSPoint?) {
         let o = outlining
-        guard let point, let lm = layoutManager, let tc = textContainer, !hasMarkedText(), o.motion == nil else { return setFoldHover(nil) }
+        // While lines slide, the chevron stays as it is (the motion's end looks again).
+        if point != nil, o.motion != nil { return }
+        guard let point, let lm = layoutManager, let tc = textContainer, !hasMarkedText() else { return setFoldHover(nil) }
         let origin = textContainerOrigin
         // The line's band runs from the chevron in the margin to the column's right edge.
         guard point.x >= origin.x - 34, point.x <= origin.x + columnWidth + 8 else { return setFoldHover(nil) }
@@ -56,18 +58,46 @@ extension TypeTextView {
             chevron.show(false)
             return
         }
-        let size = FoldChevronView.size
-        let frame = NSRect(x: textContainerOrigin.x - 24 - size / 2 + 4, y: (mid - size / 2).rounded(), width: size, height: size)
+        let frame = foldChevronFrame(anchor, lineMid: mid)
         let moved = o.hoverAnchor != anchor
         o.hoverAnchor = anchor
         chevron.color = palette.muted
         chevron.hoverColor = palette.ink
-        if moved {
-            chevron.frame = frame
-            chevron.setFolded(isFolded(anchor), animated: false)
-        }
+        if chevron.frame != frame { chevron.frame = frame }
+        // Folded or unfolded some other way (the keys, a capsule) while the pointer stayed: it turns.
+        if moved || chevron.isFolded != isFolded(anchor) { chevron.setFolded(isFolded(anchor), animated: !moved && chevron.isShown) }
         chevron.show(true)
     }
+
+    /// Where the chevron for the line at `anchor` sits: in the margin beside a heading, and just
+    /// left of a list item's bullet, number or box (clear of the bullet's hover halo), at any depth.
+    func foldChevronFrame(_ anchor: Int, lineMid: CGFloat) -> NSRect {
+        let size = FoldChevronView.size
+        var center = NSPoint(x: textContainerOrigin.x - 20, y: lineMid)
+        if blockMap.itemIndex(at: anchor) != nil, let ring = foldedBulletRingRect(anchor) {
+            let halo = ring.box ? ring.rect.width : BulletHaloView.haloDiameter(ring: ring.rect, room: bulletHaloRoom(anchor, ink: ring.ink))
+            let left = min(ring.rect.minX, ring.ink.midX - halo / 2)
+            center = NSPoint(x: max(size / 2, left - Self.chevronGap - FoldChevronView.inkWidth / 2), y: ring.rect.midY)
+        }
+        // On the pixel grid (half points on Retina), so it centres on a ring or line that sits between points.
+        let scale = window?.backingScaleFactor ?? 2
+        func pixel(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
+        return NSRect(x: pixel(center.x - size / 2), y: pixel(center.y - size / 2), width: size, height: size)
+    }
+
+    /// The column moved (a new width): the chevron leaves the place its line was, and comes back over
+    /// whatever line the pointer is on once the text has rewrapped.
+    func columnMovedUnderFoldHover() {
+        setFoldHover(nil)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.outlining.motion == nil, let window = self.window, window.isKeyWindow else { return }
+            let point = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            self.updateFoldHover(at: self.visibleRect.contains(point) ? point : nil)
+        }
+    }
+
+    /// The room between a list item's chevron and its bullet's halo.
+    static let chevronGap: CGFloat = 5
 
     /// Hides the chevron when its line folded away or no longer folds.
     func hideFoldChevronIfStale() {
@@ -273,12 +303,17 @@ final class FoldHoverOwner: NSResponder {
 /// right while folded. It fades in and turns with a spring.
 final class FoldChevronView: NSView {
     static let size: CGFloat = 18
+    /// How wide the drawn "v" is.
+    static let inkWidth: CGFloat = 8
     var onClick: (() -> Void)?
     var color: NSColor = .secondaryLabelColor { didSet { updateColor() } }
     var hoverColor: NSColor = .labelColor
     private let shape = CAShapeLayer()
     private var shown = false
     private var folded = false
+    /// Whether it shows (or is fading in), and whether it's turned to say "folded".
+    var isShown: Bool { shown }
+    var isFolded: Bool { folded }
     private var hovering = false
     private var tracking: NSTrackingArea?
 
