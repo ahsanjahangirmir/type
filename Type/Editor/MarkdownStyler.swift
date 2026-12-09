@@ -477,10 +477,11 @@ final class MarkdownStyler {
         }
         func check(_ start: Int, ordered: Bool, _ rightToLeft: Bool?) {
             guard checked.insert(start).inserted else { return }
-            // The list's first line before the range, and its first item or note after it.
-            var outside: Int? = start < range.location ? start : nil
+            // The list's first line before the range, and its first item or note after it: either set
+            // otherwise than the list now runs (an edit joined lists, or split one) and all of it restyles.
+            var outside: [Int] = start < range.location ? [start] : []
             var location = NSMaxRange(range)
-            while outside == nil, location < ns.length {
+            while location < ns.length {
                 let line = ns.lineRange(for: NSRange(location: location, length: 0))
                 location = NSMaxRange(line)
                 let kind = Self.listLine(ns, line, code: code)
@@ -488,10 +489,11 @@ final class MarkdownStyler {
                 // A line of the list set as one (not a block that keeps the page's direction).
                 if kind != .blank, Self.codeBlock(at: line.location, in: code) == nil,
                    ![NSAttributedString.Key.typeTable, .typeAtomic, .typeBoard].contains(where: { s.attribute($0, at: line.location, effectiveRange: nil) != nil }) {
-                    outside = line.location
+                    outside.append(line.location)
+                    break
                 }
             }
-            guard let outside, stale(outside, rightToLeft) else { return }
+            guard outside.contains(where: { stale($0, rightToLeft) }) else { return }
             // The whole list.
             var end = start
             location = start
@@ -603,9 +605,10 @@ final class MarkdownStyler {
     }
 
     /// The direction of the first strong character in `range`, as the bidi algorithm finds a
-    /// paragraph's (rule P2): true for one of class R or AL (Hebrew and Arabic letters…), false for
-    /// class L (Latin, Greek, Han…), nil when there is none. Digits (Arabic-Indic ones too), marks,
-    /// punctuation and spaces are weak or neutral and don't count.
+    /// paragraph's (rule P2): true for one of class R or AL (Hebrew and Arabic letters…), false for a
+    /// letter of class L (Latin, Greek, Han…), nil when there is none. Digits (Arabic-Indic ones too),
+    /// marks, punctuation and spaces are weak or neutral and don't count, and neither do class L's few
+    /// characters that aren't letters (Devanagari digits, Roman numerals): a letter decides.
     static func firstStrongRightToLeft(_ ns: NSString, _ range: NSRange) -> Bool? {
         var end = NSMaxRange(range)
         // The paragraph's own text only, up to a paragraph separator (rule P1).
@@ -652,8 +655,16 @@ final class MarkdownStyler {
             || (0x10800...0x10FFF).contains(scalar) || (0x1E800...0x1EFFF).contains(scalar)
     }
 
-    /// Letters (Unicode's L classes, no marks): left to right, outside `mayRunRightToLeft`.
-    private static let letters = CharacterSet.letters.subtracting(.nonBaseCharacters)
+    /// Letters (Unicode's L classes, no marks): left to right, outside `mayRunRightToLeft`. Not the
+    /// modifier letters the bidi algorithm takes as neutral (class ON), as it does punctuation (ˈ, ʹ…).
+    private static let letters: CharacterSet = {
+        var set = CharacterSet.letters.subtracting(.nonBaseCharacters)
+        for (a, b) in [(0x02B9, 0x02BA), (0x02C6, 0x02CF), (0x02EC, 0x02EC), (0x0374, 0x0374), (0x2E2F, 0x2E2F),
+                       (0xA67F, 0xA67F), (0xA717, 0xA71F), (0xA788, 0xA788)] as [(UInt32, UInt32)] {
+            set.remove(charactersIn: Unicode.Scalar(a)!...Unicode.Scalar(b)!)
+        }
+        return set
+    }()
 
     /// The characters that end a paragraph for the bidi algorithm (class B).
     private static let paragraphSeparators: Set<unichar> = [0x0A, 0x0D, 0x1C, 0x1D, 0x1E, 0x85, 0x2029]

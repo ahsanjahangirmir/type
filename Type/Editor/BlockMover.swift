@@ -225,9 +225,13 @@ enum BlockMover {
             let start = ranges.map(\.location).min()!, end = ranges.map(contentEnd).max()!
             return NSRange(location: start, length: end - start)
         }
+        let open = openEnd(map)
         func plan(_ units: [NSRange], _ neighbour: [NSRange]?, siblings: [Int] = []) -> Plan? {
             guard !units.isEmpty, units.allSatisfy(inside) else { return nil }
-            let n = neighbour.flatMap { $0.isEmpty || !$0.allSatisfy(inside) ? nil : $0 }
+            var n = neighbour.flatMap { $0.isEmpty || !$0.allSatisfy(inside) ? nil : $0 }
+            // Nothing trades places with code or a comment left open at the page's end: what went after it
+            // would become code (or hidden), and it would take in what came after it. They nudge.
+            if let open, let m = n, (units + m).contains(where: { NSMaxRange($0) > open.location }) { n = nil }
             return Plan(units: span(units), neighbour: n.map(span), siblings: n == nil ? [] : siblings)
         }
 
@@ -320,10 +324,11 @@ enum BlockMover {
     ///
     /// Nil (the run nudges) where the parent has no sibling at its level beside it under the same heading
     /// (the first or last section under it or on the page, or a higher heading next), or where a skipped level
-    /// is at either end of the crossing: it crosses only from beside a subsection at its own level (or none)
-    /// to beside one (or none). Beside one at another level there it would take that one in, go into it or
-    /// sit deeper than its next sibling; leaving one at another level behind, it couldn't cross back. So
-    /// every crossing has its way back, byte for byte, with the other key.
+    /// would trap it: the subsection it ends up just before (or leaves just after, going up) must be at its own
+    /// level, or none, and the one it ends up just after (or leaves just before, going down) at its level or
+    /// deeper, or none. Before a deeper one it would take that one in; after a shallower one it would go into
+    /// it; before a shallower one it would sit deeper than its next sibling. A deeper one before it is passed
+    /// as it is on the way back. So every crossing has its way back, byte for byte, with the other key.
     static func crossing(_ map: BlockMap, _ run: (first: BlockMap.Section, last: BlockMap.Section),
                          _ direction: Direction) -> NSRange? {
         guard let parent = map.ancestors(of: run.first).last else { return nil }
@@ -346,10 +351,24 @@ enum BlockMover {
         // The subsection it lands beside there: the target's last going up, its first going down.
         let there = subsections(map, of: target)
         let landed = direction == .up ? there.last : there.first
-        for beside in [left, landed] {
-            if let beside, beside.level != run.first.level { return nil }
-        }
+        // Before and after it once it has crossed (going down, it leaves `left` before it; going up, `landed` is).
+        let (before, after) = direction == .down ? (left, landed) : (landed, left)
+        if let after, after.level != run.first.level { return nil }
+        if let before, before.level < run.first.level { return nil }
         return head(map, direction == .up ? parent : target)
+    }
+
+    /// Code or a comment left open at the page's end, if any: an unclosed fence or `<!--` runs on to the
+    /// end (taking in any heading after it), so it is the page's last block.
+    static func openEnd(_ map: BlockMap) -> NSRange? {
+        guard let last = map.blocks.last, last.kind == .code || last.kind == .comment else { return nil }
+        let text = map.text.substring(with: last.range)
+        if last.kind == .comment { return text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("-->") ? nil : last.range }
+        // Closed by a line of the opening fence's run exactly (as `MarkdownStyler.scanBlocks` takes it).
+        let lines = text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard let opening = lines.first, let mark = opening.first else { return nil }
+        let fence = String(opening.prefix { $0 == mark })
+        return lines.count >= 2 && lines.last == fence ? nil : last.range
     }
 
     /// The sections right under `section` (none between them), in order.

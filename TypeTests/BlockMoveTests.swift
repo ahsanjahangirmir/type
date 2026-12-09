@@ -1081,17 +1081,34 @@ extension BlockMoveModelTests {
     func testCrossingNudgesRatherThanSkipALevel() {
         XCTAssertNil(moved("# A\n\n## A1\n\n# B\n\nintro\n\n### odd\n\n## B1\n", "## A1", .down), "it would take in B's ### odd")
         XCTAssertNil(moved("# A\n\n### a\n\n# B\n\n## B1\n", "### a", .down), "it would sit deeper than B1, its next sibling")
-        XCTAssertNil(moved("# A\n\n### odd\n\n# B\n\n## B1\n", "## B1", .up), "A's last subsection is deeper than it")
+        // A deeper section before it is passed as it is, there and back (the review: else a section could be held).
+        assertCrosses("# A\n\n### odd\n\n# B\n\n## B1\n", "## B1", .up, "# A\n\n### odd\n\n## B1\n\n# B\n")
         XCTAssertNil(moved("# A\n\n## A1\n\n# B\n\n### b\n", "### b", .up), "it would go into A1")
         // Under its parent, a deeper section before its first sibling isn't its sibling (as before): it nudges.
         let skipped = "# P\n\n### X\n\nx\n\n## Y\n\ny\n\n# Q\n\n## Z\n"
         XCTAssertNil(moved(skipped, "### X", .down), "Y, not X, is P's last subsection")
         XCTAssertNil(moved(skipped, "## Y", .up), "X, not Y, is P's first")
-        XCTAssertNil(moved(skipped, "## Y", .down), "leaving X, deeper, behind, it couldn't come back up past it")
+        assertCrosses(skipped, "## Y", .down, "# P\n\n### X\n\nx\n\n# Q\n\n## Y\n\ny\n\n## Z\n")
         // Beside subsections at its own level, or where there are none, nothing skips that didn't before.
         assertCrosses("# A\n\n### a\n\n# B\n\n### b\n", "### a", .down, "# A\n\n# B\n\n### a\n\n### b\n")
         assertCrosses("# A\n\n### a\n\n# B\n\nbeta\n", "### a", .down, "# A\n\n# B\n\nbeta\n\n### a\n")
         assertCrosses(skipped, "## Z", .up, "# P\n\n### X\n\nx\n\n## Y\n\ny\n\n## Z\n\n# Q\n")
+    }
+
+    /// The review: nothing trades places with code or a comment left open at the page's end. What went
+    /// after it would become code (or hidden), and moved up it would take in what came after it: it nudges.
+    func testNothingTradesPlacesWithAnUnclosedFenceAtThePagesEnd() {
+        let open = "# A\n\na\n\n# T\n\n```\ncode\n"
+        XCTAssertNil(moved("# P\n\n## B\n\nb\n\n# T\n\n```\ncode\n", "## B", .down), "crossing into it")
+        XCTAssertNil(moved(open, "# A", .down), "passing it")
+        XCTAssertNil(moved(open, "# T", .up), "taken up past a section, it would take that in")
+        XCTAssertNil(moved("para\n\n```\ncode\n", "para", .down))
+        XCTAssertNil(moved("para\n\n```\ncode\n", "code", .up))
+        XCTAssertNil(moved("para\n\n<!-- open\nhidden\n", "para", .down))
+        // Closed, they trade places as before.
+        XCTAssertEqual(moved("para\n\n```\ncode\n```\n", "para", .down)?.text, "```\ncode\n```\n\npara\n")
+        XCTAssertNotNil(moved("# A\n\na\n\n# T\n\n```\ncode\n```\n", "# A", .down))
+        XCTAssertNotNil(moved("para\n\n<!-- closed -->\n", "para", .down))
     }
 
     func testAFoldedSectionCrossesLikeAnUnfoldedOne() {

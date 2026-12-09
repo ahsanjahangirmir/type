@@ -559,6 +559,19 @@ final class ListItemEditingTests: XCTestCase {
         XCTAssertFalse(e.tv.lineRunsRightToLeft(e.index(of: "- לחם")))
     }
 
+    /// The review: renumbering a line can join lists whose later one ran the other way; all of the
+    /// joined list runs as its first item then, the lines after the edit too.
+    func testJoiningListsTurnsAllOfTheLaterOne() {
+        let e = RegressionEditor("- Milk\n- Eggs\n1. חלב\n- לחם\n- עוד\n")
+        defer { e.close() }
+        e.spin(0.3)
+        XCTAssertTrue(e.tv.lineRunsRightToLeft(e.index(of: "- לחם")), "a list of its own")
+        e.event { e.tv.replace(NSRange(location: e.index(of: "1. חלב"), length: 3), with: "- ", caret: nil) }
+        e.spin(0.2)
+        XCTAssertEqual(e.text, "- Milk\n- Eggs\n- חלב\n- לחם\n- עוד\n")
+        for line in ["- חלב", "- לחם", "- עוד"] { XCTAssertFalse(e.tv.lineRunsRightToLeft(e.index(of: line)), line) }
+    }
+
     /// A list with no letter in its first `listDirectionItems` items runs as TextKit takes it (no key
     /// typed in a long list of numbers reads all of it); a letter before then still decides.
     func testAListsDirectionIsReadFromItsFirstItems() {
@@ -575,7 +588,8 @@ final class ListItemEditingTests: XCTestCase {
     func testLettersOfEveryScriptDecideALinesDirection() {
         let cases: [(String, Bool?)] = [("Привет мир", false), ("日本語 שלום", false), ("“שלום”", true), ("— hello", false),
                                         ("🎉 hello", false), ("🎉 שלום", true), ("🎉 2026", nil), ("—", nil), ("\u{200F}hello", true),
-                                        ("\u{200E}שלום", false), ("ά שלום", false), ("٢٠٢٦ report", false), ("٢٠٢٦", nil), ("، שלום", true)]
+                                        ("\u{200E}שלום", false), ("ά שלום", false), ("٢٠٢٦ report", false), ("٢٠٢٦", nil), ("، שלום", true),
+                                        ("ˈשלום", true), ("ʹhello", false), ("१२३", nil), ("Ⅳ", nil)]
         for (text, rightToLeft) in cases {
             XCTAssertEqual(MarkdownStyler.firstStrongRightToLeft(text as NSString, NSRange(location: 0, length: (text as NSString).length)), rightToLeft, text)
         }
