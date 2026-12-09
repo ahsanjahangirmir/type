@@ -24,6 +24,11 @@ extension TypeTextView {
         let oldBottom = max(oldMoved.maxY, oldOther.maxY)
         let before = Motion.reduced ? nil : moveShot(seen(visB, glide: carried.scroll), also: [oldMovedPaint, oldOtherPaint])
         change()
+        // The lines the move wrote are laid out from their top before anything is measured. The page lays out
+        // out of order: measured first, blocks that moved down past a tall one (a chapter's own text) would get
+        // a place guessed for the lines above them, screens off where the page then shows them, and the page
+        // would scroll to the guess and the slide land there.
+        layoutManager?.ensureLayout(forCharacterRange: NSRange(location: move.range.location, length: (move.text as NSString).length))
         // Images, diagrams and boards are placed after an edit; the bitmaps need them where they go.
         layoutImageViews()
         keepOnScreen(move.moved)

@@ -540,7 +540,9 @@ extension OutlineEditTests {
         XCTAssertEqual(zoomed(e), (swapped as NSString).substring(with: NSRange(location: 7, length: (section as NSString).length)),
                        "the zoom holds all of A still")
         XCTAssertEqual(e.controller.zoomTrail, trail, "the breadcrumbs stay")
-        XCTAssertFalse(move(e, .up), "A2 is first under A's text now: it nudges")
+        // First under A, a subsection would cross into the section before A (the user's rule since 8b6f80c): A is
+        // the zoom (and the first section on the page), so it nudges.
+        XCTAssertFalse(move(e, .up), "A2 is first under A's text now: crossing would leave the zoom, so it nudges")
         e.tv.setSelectedRange(NSRange(location: at("alpha", e), length: at("## A2", e) + 5 - at("alpha", e)))
         XCTAssertFalse(move(e, .down), "A's own text with a subsection would take A along: it nudges")
         XCTAssertEqual(e.text, swapped)

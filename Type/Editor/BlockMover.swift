@@ -13,9 +13,12 @@ import Foundation
 ///   past the blocks around it. Anything else passing a list passes all of it, never splitting it.
 /// - A heading, folded or not, carries its section (everything under it, up to the next heading of the
 ///   same or a higher level) and moves among the sections beside it at its level, under the same heading:
-///   it passes the one above or below whole. Where none is (the text at the start of the section it's in,
-///   a higher heading ending that section, a deeper one before its first sibling, the page's edge), it
-///   nudges: a section never takes in what it passes, nor leaves the section it's in. See `sectionRun`.
+///   it passes the one above or below whole. At the first or last of them it crosses into its parent's
+///   sibling, as in an outliner: down, it becomes the first subsection of the parent's next sibling (after
+///   that one's own text); up, the last of the previous one's, passing its own parent's heading and text.
+///   Where it can't (no sibling parent there, a higher heading next, a skipped level, a deeper section
+///   before its first sibling, the page's edge, the zoom's), it nudges: a section never takes in what it
+///   passes, and keeps its level. See `sectionRun` and `crossing`.
 /// - Anything else passes a folded section whole (its heading and what the fold hides), and an unfolded
 ///   heading as its line, so a paragraph steps into or out of a section.
 /// - A bulleted and a numbered list next to each other are two lists.
@@ -277,7 +280,9 @@ enum BlockMover {
             let other = direction == .up
                 ? map.sections.first { $0.level == level && NSMaxRange($0.range) == run.first.range.location }
                 : map.sections.first { $0.level == level && $0.range.location == NSMaxRange(run.last.range) }
-            return plan(units, other.map { [whole($0)] })
+            if let other { return plan(units, [whole(other)]) }
+            // At the edge of its parent, it crosses into the parent's sibling (or nudges where it can't).
+            return plan(units, crossing(map, run, direction).map { [$0] })
         }
 
         let n = direction == .up ? i - 1 : j + 1
@@ -290,10 +295,10 @@ enum BlockMover {
     /// whole, as a list item's notes and children count as the item. Nil when only the page holds them (its
     /// text before the first heading, and a section).
     ///
-    /// Moving among its siblings, a section never takes in anything or leaves its parent: the one passed is a
-    /// section at the same level, which ends where the run starts (or starts where it ends). The section above
-    /// ending a section's own text, a higher heading below, or a deeper section before the first sibling (a
-    /// skipped level) are no sibling at that level: the run nudges there.
+    /// Moving among its siblings, a section never takes in anything: the one passed is a section at the same
+    /// level, which ends where the run starts (or starts where it ends). Past the first or last of them it
+    /// crosses into its parent's sibling (see `crossing`); a deeper section before the first sibling (a skipped
+    /// level) is no sibling at that level, and the run nudges there.
     static func sectionRun(_ map: BlockMap, first: Int, last: Int) -> (first: BlockMap.Section, last: BlockMap.Section)? {
         func chain(_ p: Int) -> [BlockMap.Section] {
             guard let s = map.section(containing: p) else { return [] }
@@ -305,6 +310,69 @@ enum BlockMover {
         // One holds the other: the outer one moves (none: the page holds them).
         if d == a.count || d == b.count { return d == 0 ? nil : (a[d - 1], a[d - 1]) }
         return (a[d], b[d])
+    }
+
+    /// What a run of sibling sections at the edge of their parent passes to cross into the parent's sibling,
+    /// as an outliner moves an item past its parent's first or last child: going down, the next parent's
+    /// heading and its own text, so the run is that parent's first subsections; going up, their own parent's
+    /// heading and its own text, so the run is the previous parent's last subsections, after everything in it.
+    /// The parent's own text always stays with it, under its heading, and the run keeps its level.
+    ///
+    /// Nil (the run nudges) where the parent has no sibling at its level beside it under the same heading
+    /// (the first or last section under it or on the page, or a higher heading next), or where a skipped level
+    /// is at either end of the crossing: it crosses only from beside a subsection at its own level (or none)
+    /// to beside one (or none). Beside one at another level there it would take that one in, go into it or
+    /// sit deeper than its next sibling; leaving one at another level behind, it couldn't cross back. So
+    /// every crossing has its way back, byte for byte, with the other key.
+    static func crossing(_ map: BlockMap, _ run: (first: BlockMap.Section, last: BlockMap.Section),
+                         _ direction: Direction) -> NSRange? {
+        guard let parent = map.ancestors(of: run.first).last else { return nil }
+        let siblings = subsections(map, of: parent)
+        guard let i = siblings.firstIndex(of: run.first), let j = siblings.firstIndex(of: run.last) else { return nil }
+        // The subsection it leaves beside in its parent, and the parent it crosses into.
+        let left: BlockMap.Section?
+        let target: BlockMap.Section?
+        switch direction {
+        case .up:
+            guard i == siblings.startIndex else { return nil }
+            left = j + 1 < siblings.endIndex ? siblings[j + 1] : nil
+            target = map.sections.first { $0.level == parent.level && NSMaxRange($0.range) == parent.range.location }
+        case .down:
+            guard j == siblings.endIndex - 1 else { return nil }
+            left = i > siblings.startIndex ? siblings[i - 1] : nil
+            target = map.sections.first { $0.level == parent.level && $0.range.location == NSMaxRange(parent.range) }
+        }
+        guard let target else { return nil }
+        // The subsection it lands beside there: the target's last going up, its first going down.
+        let there = subsections(map, of: target)
+        let landed = direction == .up ? there.last : there.first
+        for beside in [left, landed] {
+            if let beside, beside.level != run.first.level { return nil }
+        }
+        return head(map, direction == .up ? parent : target)
+    }
+
+    /// The sections right under `section` (none between them), in order.
+    static func subsections(_ map: BlockMap, of section: BlockMap.Section) -> [BlockMap.Section] {
+        var out: [BlockMap.Section] = []
+        for s in map.sections where s.range.location > section.range.location && s.range.location < NSMaxRange(section.range) {
+            // Each section under it is right under it, or inside the last one that is.
+            if let last = out.last, NSLocationInRange(s.range.location, last.range) { continue }
+            out.append(s)
+        }
+        return out
+    }
+
+    /// A section's heading and its own text, up to its first subsection, without the blank lines after them.
+    static func head(_ map: BlockMap, _ section: BlockMap.Section) -> NSRange {
+        let ns = map.text
+        var end = subsections(map, of: section).first?.range.location ?? NSMaxRange(section.range)
+        while end > NSMaxRange(section.heading) {
+            let line = ns.lineRange(for: NSRange(location: end - 1, length: 0))
+            guard ns.substring(with: line).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { break }
+            end = line.location
+        }
+        return NSRange(location: section.range.location, length: max(end, NSMaxRange(section.heading)) - section.range.location)
     }
 
     /// The page's blocks, each list taken whole (a top-level item and its siblings of the same kind).
