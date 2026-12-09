@@ -56,6 +56,10 @@ final class Outlining {
     var onZoomChange: (() -> Void)?
     /// Called when lines fold or unfold (the scroll rail's heading marks move).
     var onLayoutChange: (() -> Void)?
+    /// Called after the outline's own edits (a move, Tab on folded items, their undo) with where each line
+    /// went: the outline card, the rail and the current heading follow the headings at once, rather than
+    /// show them where they were until the page is read again.
+    var onOutlineEdit: ((EditLineMap) -> Void)?
 
     /// The chevron beside a hovered heading or list item.
     let chevron = FoldChevronView()

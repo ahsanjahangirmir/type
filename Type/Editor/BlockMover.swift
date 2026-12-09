@@ -11,8 +11,13 @@ import Foundation
 ///   the first or last of them it stays (it never leaves its list or its parent item).
 /// - A whole list (a one-item list, or a selection holding every item of a list) is one block: it moves
 ///   past the blocks around it. Anything else passing a list passes all of it, never splitting it.
-/// - A folded section is one block (its heading and everything under it); an unfolded heading is a
-///   line of its own.
+/// - A heading, folded or not, carries its section (everything under it, up to the next heading of the
+///   same or a higher level) and moves among the sections beside it at its level, under the same heading:
+///   it passes the one above or below whole. Where none is (the text at the start of the section it's in,
+///   a higher heading ending that section, a deeper one before its first sibling, the page's edge), it
+///   nudges: a section never takes in what it passes, nor leaves the section it's in. See `sectionRun`.
+/// - Anything else passes a folded section whole (its heading and what the fold hides), and an unfolded
+///   heading as its line, so a paragraph steps into or out of a section.
 /// - A bulleted and a numbered list next to each other are two lists.
 enum BlockMover {
     enum Direction { case up, down }
@@ -41,14 +46,17 @@ enum BlockMover {
         var siblings: [Int] = []
     }
 
-    /// What can move at `selection`, or nil when nothing does (the edge of the page, its list, or the zoomed section).
-    /// `folded` holds the anchors of folded headings: a folded section moves as one block. `limit` keeps the
-    /// move inside a range (the zoomed section, its heading excluded).
+    /// What can move at `selection`, or nil when nothing does (the edge of the page, its list, its section,
+    /// or the zoomed section). `folded` holds the anchors of folded headings and items, `hidden` what each
+    /// hides: anything but a heading passes a folded section as one block. `limit` keeps the move inside a
+    /// range (the zoomed section, its heading excluded). Without `sections`, a heading is a line of its own
+    /// (on the page under a zoomed list item, where a `#` line is text on the page).
     static func move(in string: String, selection: NSRange, direction: Direction, folded: Set<Int> = [],
-                     hidden: [Int: NSRange] = [:], limit: NSRange? = nil) -> Move? {
+                     hidden: [Int: NSRange] = [:], limit: NSRange? = nil, sections: Bool = true) -> Move? {
         let ns = string as NSString
         let map = BlockMap(ns)
-        guard let plan = plan(map, selection: selection, direction: direction, folded: folded, hidden: hidden, limit: limit),
+        guard let plan = plan(map, selection: selection, direction: direction, folded: folded, hidden: hidden, limit: limit,
+                              sections: sections),
               let neighbour = plan.neighbour else { return nil }
         let unit = plan.units, other = neighbour
 
@@ -182,7 +190,7 @@ enum BlockMover {
     /// The blocks at `selection` and the block they would pass `direction`; nil when no block is there
     /// (a blank line, an empty page). Ranges are whole lines without their last newline.
     static func plan(_ map: BlockMap, selection: NSRange, direction: Direction, folded: Set<Int> = [],
-                     hidden: [Int: NSRange] = [:], limit: NSRange? = nil) -> Plan? {
+                     hidden: [Int: NSRange] = [:], limit: NSRange? = nil, sections: Bool = true) -> Plan? {
         let ns = map.text
         guard ns.length > 0 else { return nil }
         var first = selection.location, last = selection.length > 0 ? NSMaxRange(selection) - 1 : selection.location
@@ -249,8 +257,54 @@ enum BlockMover {
         let blocks = self.blocks(map, folded: folded, hidden: hidden)
         let touched = blocks.indices.filter { NSIntersectionRange(blocks[$0], NSRange(location: first, length: last - first + 1)).length > 0 }
         guard let i = touched.first, let j = touched.last else { return nil }
+
+        // A heading among them (folded or not): sections move, each heading carrying its own.
+        if sections, blocks[i...j].contains(where: { map.section(at: $0.location) != nil }) {
+            /// A section's heading and what's under it, without the blank lines after it.
+            func whole(_ s: BlockMap.Section) -> NSRange {
+                NSRange(location: s.range.location, length: max(NSMaxRange(s.body), NSMaxRange(s.heading)) - s.range.location)
+            }
+            guard let run = sectionRun(map, first: blocks[i].location, last: blocks[j].location),
+                  inside(whole(run.first)), inside(whole(run.last)) else {
+                // The page (or the zoomed section) holds them: they nudge, each heading with its section.
+                let held = blocks[i...j].compactMap { map.section(at: $0.location).map(whole) }
+                return plan(Array(blocks[i...j]) + held, nil)
+            }
+            let units = [whole(run.first), whole(run.last)]
+            // Only a run at one level moves (siblings past a skipped level would take in the one passed).
+            guard run.first.level == run.last.level else { return plan(units, nil) }
+            let level = run.first.level
+            let other = direction == .up
+                ? map.sections.first { $0.level == level && NSMaxRange($0.range) == run.first.range.location }
+                : map.sections.first { $0.level == level && $0.range.location == NSMaxRange(run.last.range) }
+            return plan(units, other.map { [whole($0)] })
+        }
+
         let n = direction == .up ? i - 1 : j + 1
         return plan(Array(blocks[i...j]), blocks.indices.contains(n) ? [blocks[n]] : nil)
+    }
+
+    /// The sections a press moves when the blocks it touches (from the one at `first` to the one at `last`)
+    /// hold a heading: the fewest sections side by side under one heading (or at the page's top) that hold
+    /// them all. A block in a section's own text counts as that section, and a section holding another moves
+    /// whole, as a list item's notes and children count as the item. Nil when only the page holds them (its
+    /// text before the first heading, and a section).
+    ///
+    /// Moving among its siblings, a section never takes in anything or leaves its parent: the one passed is a
+    /// section at the same level, which ends where the run starts (or starts where it ends). The section above
+    /// ending a section's own text, a higher heading below, or a deeper section before the first sibling (a
+    /// skipped level) are no sibling at that level: the run nudges there.
+    static func sectionRun(_ map: BlockMap, first: Int, last: Int) -> (first: BlockMap.Section, last: BlockMap.Section)? {
+        func chain(_ p: Int) -> [BlockMap.Section] {
+            guard let s = map.section(containing: p) else { return [] }
+            return map.ancestors(of: s) + [s]
+        }
+        let a = chain(first), b = chain(last)
+        var d = 0
+        while d < min(a.count, b.count), a[d] == b[d] { d += 1 }
+        // One holds the other: the outer one moves (none: the page holds them).
+        if d == a.count || d == b.count { return d == 0 ? nil : (a[d - 1], a[d - 1]) }
+        return (a[d], b[d])
     }
 
     /// The page's blocks, each list taken whole (a top-level item and its siblings of the same kind).
@@ -441,11 +495,13 @@ extension BlockMover {
         }
 
         /// The blocks a press would move, here (see `BlockMover.plan`); nil when the selection reaches out of
-        /// the lines under the item (onto its title) or holds no block.
+        /// the lines under the item (onto its title) or holds no block. A `#` line here is text on the page
+        /// (a heading starts its line there), so it moves as its line, carrying nothing.
         func plan(selection: NSRange, direction: Direction, folded: Set<Int> = [], hidden: [Int: NSRange] = [:]) -> Plan? {
             guard page.length > 0, selection.location >= range.location else { return nil }
             let (f, h) = pageFolds(folded, hidden)
-            guard let plan = BlockMover.plan(BlockMap(page), selection: onPage(selection), direction: direction, folded: f, hidden: h) else { return nil }
+            guard let plan = BlockMover.plan(BlockMap(page), selection: onPage(selection), direction: direction, folded: f, hidden: h,
+                                             sections: false) else { return nil }
             return Plan(units: here(plan.units), neighbour: plan.neighbour.map(here), siblings: [])
         }
 
@@ -453,7 +509,8 @@ extension BlockMover {
         func move(selection: NSRange, direction: Direction, folded: Set<Int> = [], hidden: [Int: NSRange] = [:]) -> Move? {
             guard page.length > 0, selection.location >= range.location else { return nil }
             let (f, h) = pageFolds(folded, hidden)
-            guard let m = BlockMover.move(in: page as String, selection: onPage(selection), direction: direction, folded: f, hidden: h) else { return nil }
+            guard let m = BlockMover.move(in: page as String, selection: onPage(selection), direction: direction, folded: f, hidden: h,
+                                          sections: false) else { return nil }
             // Each line the move writes, back with the indentation of the line it was (one it adds has none).
             var source: [Int: Line] = [:]
             for l in lines where l.page >= m.range.location && l.page <= NSMaxRange(m.range) { source[m.map(l.page)] = l }

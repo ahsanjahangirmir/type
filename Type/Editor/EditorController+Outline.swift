@@ -8,7 +8,21 @@ extension EditorController {
     func attachOutline(_ tv: TypeTextView) {
         tv.outlining.onZoomChange = { [weak self] in self?.outlineZoomChanged() }
         tv.outlining.onLayoutChange = { [weak self] in self?.rail.placeMarks() }
+        tv.outlining.onOutlineEdit = { [weak self] lines in self?.outlineFollows(lines) }
         tv.outlining.pageTitle = { [weak self] in self?.title }
+    }
+
+    /// The outline's own edit moved lines (a section carries its subheadings along): the outline card, the
+    /// rail and the current heading take each heading where its line went now. The page is read again
+    /// as after any edit, which then agrees.
+    func outlineFollows(_ lines: EditLineMap) {
+        let moved = outline.compactMap { item in lines(item.location).map { OutlineItem(id: $0, level: item.level, title: item.title) } }
+            .sorted { $0.location < $1.location }
+        guard moved != outline else { return }
+        outline = moved
+        // The rail places its marks once the folds are laid out after the edit (`onLayoutChange`).
+        rail.setHeadings(moved)
+        updateCurrentHeading()
     }
 
     /// Counts and headings for `text`; while zoomed, only the section's.

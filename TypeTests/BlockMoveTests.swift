@@ -91,14 +91,19 @@ final class BlockMoveModelTests: XCTestCase {
         // Folded when the section held "alpha"; "written later" was typed below the fold since, and shows.
         let md = "# A\n\nalpha\n\nwritten later\n\n# B\n\nbeta\n"
         let hidden = [0: NSRange(location: 4, length: 7)]
-        let swapped = "written later\n\n# A\n\nalpha\n\n# B\n\nbeta\n"
-        XCTAssertEqual(moved(md, NSRange(location: 0, length: 0), .down, folded: [0], hidden: hidden)?.text, swapped,
-                       "the folded line and what it hides pass the line that shows below them")
-        XCTAssertEqual(moved(md, NSRange(location: 14, length: 0), .up, folded: [0], hidden: hidden)?.text, swapped,
-                       "and that line passes them as one block")
-        // A fold hiding its whole section carries all of it.
+        // The heading moves its whole section, what shows below the fold too, past the next section. (The folded
+        // line and what it hid passed "written later" alone before; a heading now always carries its section, so
+        // the line written below its fold stays in it rather than being left to the section above.)
+        let sections = "# B\n\nbeta\n\n# A\n\nalpha\n\nwritten later\n"
+        XCTAssertEqual(moved(md, NSRange(location: 0, length: 0), .down, folded: [0], hidden: hidden)?.text, sections,
+                       "the folded heading carries its section, what it hides and what shows below it")
+        // A line that shows below the fold still passes the folded heading and what it hides as one block.
+        XCTAssertEqual(moved(md, NSRange(location: 14, length: 0), .up, folded: [0], hidden: hidden)?.text,
+                       "written later\n\n# A\n\nalpha\n\n# B\n\nbeta\n", "and that line passes them as one block")
+        // A fold hiding its whole section carries all of it, past the whole next section. (It passed only the
+        // heading line "# B" before; the user's decision: a heading passes sections of its level whole.)
         XCTAssertEqual(moved(md, NSRange(location: 0, length: 0), .down, folded: [0], hidden: [0: NSRange(location: 4, length: 22)])?.text,
-                       "# B\n\n# A\n\nalpha\n\nwritten later\n\nbeta\n")
+                       sections)
     }
 
     func testTheBlockPassedIsWhereItLandsBothWays() {
@@ -183,16 +188,31 @@ final class BlockMoveEditorTests: XCTestCase {
         XCTAssertEqual(e.text, md)
         XCTAssertTrue(e.tv.isFolded(at("# A", in: e)), "undo folds it again")
 
-        // A heading moved up past a folded section leaves its lines to that section: it opens too.
+        // A paragraph moved up past the heading of its section joins the folded section above: it opens too.
+        // (This was a heading moved up past the folded section, leaving its lines to it; a heading now carries
+        // its lines, so the case is a paragraph leaving its heading instead.)
         let two = "# A\n\nalpha\n\n# B\n\nbeta\n"
         let f = LiveEditor(two)
         defer { f.close() }
         f.tv.fold(0, animated: false)
-        f.caret(at: at("# B", in: f))
+        f.caret(at: at("beta", in: f))
         XCTAssertTrue(step(f) { f.tv.moveBlocks(.up) })
-        XCTAssertEqual(f.text, "# B\n\n# A\n\nalpha\n\nbeta\n")
+        XCTAssertEqual(f.text, "# A\n\nalpha\n\nbeta\n\n# B\n")
         XCTAssertFalse(f.tv.isCollapsed(at("beta", in: f)))
         XCTAssertFalse(f.tv.isCollapsed(at("alpha", in: f)))
+        XCTAssertTrue(f.tv.outlining.folds.isEmpty)
+
+        // A heading moved up past the folded section takes its own lines with it: the fold stays as it was.
+        let g = LiveEditor(two)
+        defer { g.close() }
+        g.tv.fold(0, animated: false)
+        g.caret(at: at("# B", in: g))
+        XCTAssertTrue(step(g) { g.tv.moveBlocks(.up) })
+        XCTAssertEqual(g.text, "# B\n\nbeta\n\n# A\n\nalpha\n")
+        XCTAssertTrue(g.tv.isFolded(at("# A", in: g)), "the section it passed stays folded")
+        XCTAssertEqual(g.tv.outlining.hidden[at("# A", in: g)].map { (g.text as NSString).substring(with: $0) }, "\nalpha\n",
+                       "hiding what it hid")
+        XCTAssertFalse(g.tv.isCollapsed(at("beta", in: g)))
     }
 
     func testInsideAZoomedListItemMovesStayAmongItsChildren() {
@@ -470,10 +490,9 @@ struct MoveFilm {
 
     /// Where a slide shows its blocks `t` seconds in (a frame at a time, on whole pixels).
     func offset(_ spring: MoveSpring, at t: CFTimeInterval) -> CGFloat {
-        let frame = MoveSpring.frame(start + t, since: spring.start)
-        guard frame < spring.frames else { return 0 }
+        // As the stage draws it: a frame at a time, and cut short where a long move is (see `MoveStage.plan`).
         let scale = tv.window?.backingScaleFactor ?? 2
-        return (spring.value(after: Double(max(0, frame)) / MoveSpring.rate).offset * scale).rounded() / scale
+        return (spring.drawn(MoveSpring.frame(start + t, since: spring.start)).offset * scale).rounded() / scale
     }
 
     /// The page in `rect`, as the screen shows it `t` seconds after `start`.
@@ -619,5 +638,342 @@ struct MoveFilm {
         e.tv.finishOutlineMotion()
         e.spin(0.1)
         return (seams, diff(tail, MoveFilm(e.tv).frame(at: 0, rect: vis)), applied)
+    }
+}
+
+// MARK: - Sections
+
+/// The user's decision: a heading, folded or not, carries its section (everything under it up to the next
+/// heading of its level or higher) and passes the whole section beside it at its level, under the same
+/// heading; where none is, it nudges.
+extension BlockMoveModelTests {
+    private func span(_ md: String, _ from: String, _ to: String) -> NSRange {
+        let ns = md as NSString
+        let a = ns.range(of: from), b = ns.range(of: to)
+        precondition(a.location != NSNotFound && b.location != NSNotFound, "\(from) \(to)")
+        return NSRange(location: a.location, length: NSMaxRange(b) - a.location)
+    }
+
+    private func selection(_ md: String, _ at: String) -> NSRange {
+        let r = (md as NSString).range(of: at)
+        precondition(r.location != NSNotFound, at)
+        return NSRange(location: r.location, length: 0)
+    }
+
+    /// The move inside `limit` (a zoomed section's text), applied.
+    private func moved(_ md: String, _ selection: NSRange, _ direction: BlockMover.Direction, limit: NSRange) -> String? {
+        BlockMover.move(in: md, selection: selection, direction: direction, limit: limit)
+            .map { (md as NSString).replacingCharacters(in: $0.range, with: $0.text) }
+    }
+
+    /// What a press would move and pass, as text (nil neighbour: it nudges).
+    private func planned(_ md: String, _ selection: NSRange, _ direction: BlockMover.Direction,
+                         limit: NSRange? = nil) -> (units: String, neighbour: String?)? {
+        let ns = md as NSString
+        guard let p = BlockMover.plan(BlockMap(ns), selection: selection, direction: direction, limit: limit) else { return nil }
+        return (ns.substring(with: p.units), p.neighbour.map { ns.substring(with: $0) })
+    }
+
+    func testAHeadingCarriesItsSectionPastTheSectionBesideIt() {
+        let md = "# A\n\nalpha\n\n## A1\n\ndeep\n\n# B\n\nbeta\n"
+        let swapped = "# B\n\nbeta\n\n# A\n\nalpha\n\n## A1\n\ndeep\n"
+        let up = moved(md, "# B", .up)
+        XCTAssertEqual(up?.text, swapped, "B passes all of A, its subsection too")
+        XCTAssertEqual(up?.move.selection, NSRange(location: 0, length: 0), "the caret stays on the heading")
+        XCTAssertEqual(up?.move.oldMoved, NSRange(location: 25, length: 9), "the moved blocks are all of B")
+        XCTAssertEqual(up?.move.oldNeighbour, NSRange(location: 0, length: 23), "and the passed block all of A")
+        XCTAssertEqual(moved(md, "# A", .down)?.text, swapped, "A passes all of B")
+        // Deeper down, sections trade places the same way under their parent.
+        let deep = "# P\n\nintro\n\n## One\n\n1\n\n### One.a\n\n1a\n\n## Two\n\n2\n\n# Q\n"
+        let traded = "# P\n\nintro\n\n## Two\n\n2\n\n## One\n\n1\n\n### One.a\n\n1a\n\n# Q\n"
+        XCTAssertEqual(moved(deep, "## Two", .up)?.text, traded)
+        XCTAssertEqual(moved(deep, "## One", .down)?.text, traded)
+        // A caret anywhere on the heading's line moves it; anything else still passes a heading as its line.
+        XCTAssertEqual(moved(md, NSRange(location: 27, length: 0), .up)?.text, swapped)
+        XCTAssertEqual(moved(md, "beta", .up)?.text, "# A\n\nalpha\n\n## A1\n\ndeep\n\nbeta\n\n# B\n", "a paragraph steps out of its section")
+    }
+
+    func testASectionNudgesWhereNoSectionOfItsLevelIsBesideIt() {
+        let md = "intro\n\n# A\n\nalpha\n\n## A1\n\ndeep\n\n# B\n\nbeta\n"
+        // Its parent's own text above it (it would take that text in).
+        XCTAssertNil(moved(md, "## A1", .up))
+        XCTAssertEqual(planned(md, selection(md, "## A1"), .up)?.units, "## A1\n\ndeep", "it nudges whole")
+        XCTAssertNotNil(planned(md, selection(md, "## A1"), .up))
+        XCTAssertNil(planned(md, selection(md, "## A1"), .up)?.neighbour)
+        // A higher heading below it (it would leave its parent).
+        XCTAssertNil(moved(md, "## A1", .down))
+        // The page's own text before its first heading, and the page's end.
+        XCTAssertNil(moved(md, "# A", .up))
+        XCTAssertEqual(planned(md, selection(md, "# A"), .up)?.units, "# A\n\nalpha\n\n## A1\n\ndeep")
+        XCTAssertNil(moved(md, "# B", .down))
+        // A deeper section before the first of its level (a skipped level) is no sibling: both nudge.
+        let skipped = "# P\n\n### X\n\nx\n\n## Y\n\ny\n"
+        XCTAssertNil(moved(skipped, "## Y", .up))
+        XCTAssertNil(moved(skipped, "### X", .down))
+        // The page's text still passes a heading as its line, stepping into its section.
+        XCTAssertEqual(moved(md, "intro", .down)?.text, "# A\n\nintro\n\nalpha\n\n## A1\n\ndeep\n\n# B\n\nbeta\n")
+    }
+
+    func testASelectionMovesTheSectionsItTouchesOnce() {
+        let md = "# A\n\nalpha\n\n## A1\n\ndeep\n\n# B\n\nbeta\n\n# C\n\ngamma\n"
+        let ab = "# C\n\ngamma\n\n# A\n\nalpha\n\n## A1\n\ndeep\n\n# B\n\nbeta\n"
+        XCTAssertEqual(moved(md, span(md, "alpha", "# B"), .down)?.text, ab, "A's text and B's heading: A and B move, past C")
+        XCTAssertEqual(moved(md, span(md, "## A1", "# B"), .down)?.text, ab, "a subsection and the next section: A and B")
+        XCTAssertEqual(moved(md, span(md, "# B", "# C"), .up)?.text, "# B\n\nbeta\n\n# C\n\ngamma\n\n# A\n\nalpha\n\n## A1\n\ndeep\n",
+                       "two headings: their sections pass A")
+        XCTAssertEqual(moved(md, span(md, "alpha", "## A1"), .down)?.text, "# B\n\nbeta\n\n# A\n\nalpha\n\n## A1\n\ndeep\n\n# C\n\ngamma\n",
+                       "a section's own text and its subsection: the section moves")
+        XCTAssertEqual(moved(md, span(md, "beta", "gamma"), .up)?.text, "# B\n\nbeta\n\n# C\n\ngamma\n\n# A\n\nalpha\n\n## A1\n\ndeep\n",
+                       "B's text and C's: B and C")
+        // Only the page holds its own text and a section: they nudge.
+        let intro = "intro\n\n# A\n\nalpha\n\n# B\n\nbeta\n"
+        XCTAssertNil(moved(intro, span(intro, "intro", "# A"), .down))
+        XCTAssertEqual(planned(intro, span(intro, "intro", "# A"), .down)?.units, "intro\n\n# A\n\nalpha")
+        // Sections at two levels under one parent (a skipped level) nudge.
+        let mixed = "# P\n\n### X\n\nx\n\n## Y\n\ny\n\n## Z\n\nz\n"
+        XCTAssertNil(moved(mixed, span(mixed, "### X", "## Y"), .down))
+    }
+
+    func testSectionsKeepTheBlankLinesWhereTheyAre() {
+        XCTAssertEqual(moved("## A\ntext\n## B\nbee\n", "## A", .down)?.text, "## B\nbee\n## A\ntext\n", "none are added")
+        XCTAssertEqual(moved("Intro\n## A\ntext\n## B\nbee", "## B", .up)?.text, "Intro\n## B\nbee\n## A\ntext")
+        XCTAssertEqual(moved("# A\n\nalpha\n\n\n# B\nbeta\n\n", "# B", .up)?.text, "# B\nbeta\n\n\n# A\n\nalpha\n\n")
+    }
+
+    func testAFoldedHeadingMovesItsSectionLikeAnUnfoldedOne() {
+        let md = "# A\n\nalpha\n\n## A1\n\ndeep\n\n# B\n\nbeta\n"
+        let a1 = 12
+        let swapped = "# B\n\nbeta\n\n# A\n\nalpha\n\n## A1\n\ndeep\n"
+        XCTAssertEqual(moved(md, "# B", .up, folded: [a1])?.text, swapped, "past a section with a folded subsection")
+        let down = moved(md, "# A", .down, folded: [0, a1])
+        XCTAssertEqual(down?.text, swapped, "a folded section and its folded subsection")
+        XCTAssertEqual(down?.move.map(a1), 23, "the subsection's fold follows it")
+        XCTAssertNil(moved(md, "## A1", .up, folded: [a1]), "a folded subsection nudges where an unfolded one does")
+    }
+
+    func testInAZoomedSectionSectionsKeepInsideIt() {
+        let md = "intro\n\n# A\n\nalpha\n\n## A1\n\none\n\n## A2\n\ntwo\n\n# B\n\nbeta\n"
+        let ns = md as NSString
+        let heading = ns.lineRange(for: NSRange(location: ns.range(of: "# A").location, length: 0))
+        let limit = NSRange(location: NSMaxRange(heading), length: ns.range(of: "# B").location - NSMaxRange(heading))
+        XCTAssertEqual(moved(md, selection(md, "## A2"), .up, limit: limit), "intro\n\n# A\n\nalpha\n\n## A2\n\ntwo\n\n## A1\n\none\n\n# B\n\nbeta\n")
+        XCTAssertNil(moved(md, selection(md, "## A1"), .up, limit: limit))
+        XCTAssertNil(moved(md, selection(md, "## A2"), .down, limit: limit))
+        // The section's own text and a subsection: on the page the section moves; zoomed into it, it nudges.
+        let both = span(md, "alpha", "## A1")
+        XCTAssertEqual(moved(md, both, .down)?.text, "intro\n\n# B\n\nbeta\n\n# A\n\nalpha\n\n## A1\n\none\n\n## A2\n\ntwo\n")
+        XCTAssertNil(moved(md, both, .down, limit: limit))
+        XCTAssertEqual(planned(md, both, .down, limit: limit)?.units, "alpha\n\n## A1\n\none")
+        XCTAssertNil(planned(md, both, .down, limit: limit)?.neighbour)
+        // The zoomed heading is outside what shows: nothing moves or nudges.
+        XCTAssertNil(planned(md, selection(md, "# A"), .down, limit: limit))
+    }
+
+    /// Under a zoomed list item a `#` line is text on that page (no heading there): it moves as its line, as before.
+    func testUnderAZoomedItemAHashLineMovesAsItsLine() {
+        let md = "- item\n    # note\n\n    text\n\n    more\n- other\n"
+        let ns = md as NSString
+        let start = NSMaxRange(ns.lineRange(for: NSRange(location: 0, length: 0)))
+        let nested = BlockMover.Nested(ns, lines: NSRange(location: start, length: ns.range(of: "- other").location - start), columns: 4)
+        let m = nested.move(selection: selection(md, "# note"), direction: .down)
+        XCTAssertEqual(m.map { ns.replacingCharacters(in: $0.range, with: $0.text) }, "- item\n    text\n\n    # note\n\n    more\n- other\n")
+    }
+}
+
+extension BlockMoveEditorTests {
+    /// Boards keep their views and what they had collapsed when they move, told apart by where their lines
+    /// go when two are written alike (they were found by their text, so the first went to the first written so).
+    func testTwoBoardsWrittenAlikeKeepTheirViewsWhenTheySwap() {
+        let board = "<!-- board -->\n- Todo\n    - card\n- Doing\n    - x\n"
+        let md = board + "\n" + board + "\nafter\n"
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.spin(0.6)
+        let tv = e.tv
+        guard let first = tv.boardViews.first, let b = first.controller.board, tv.boardViews.count == 2 else { return XCTFail("no boards") }
+        first.controller.toggleCollapsed(b.columns[1].title.uid)
+        e.spin(0.4)
+        let views = tv.boardViews.map(ObjectIdentifier.init), memory = tv.boardMemory
+        XCTAssertEqual(memory, [BoardMemory(collapsedColumns: ["Doing"]), BoardMemory()])
+        tv.selectBoard(at: 0)
+        XCTAssertTrue(step(e) { tv.moveBlocks(.down) })
+        XCTAssertEqual(e.text, md)
+        XCTAssertEqual(tv.selectedRange().location, (board as NSString).length + 1, "the moved board is the second now")
+        XCTAssertEqual(tv.boardViews.map(ObjectIdentifier.init), views.reversed(), "its view goes with it")
+        XCTAssertEqual(tv.boardMemory, memory.reversed(), "with what it had collapsed")
+        tv.undoManager!.undo()
+        tv.finishOutlineMotion()
+        XCTAssertEqual(tv.boardViews.map(ObjectIdentifier.init), views, "undo puts them back")
+        XCTAssertEqual(tv.boardMemory, memory)
+    }
+
+    /// Boards inside a moved section go with it, two written alike too.
+    func testBoardsInAMovedSectionKeepTheirViews() {
+        let board = "<!-- board -->\n- Todo\n    - card\n- Doing\n    - x\n"
+        let md = "# A\n\n" + board + "\n# B\n\n" + board
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.spin(0.6)
+        let tv = e.tv
+        guard let first = tv.boardViews.first, let b = first.controller.board, tv.boardViews.count == 2 else { return XCTFail("no boards") }
+        first.controller.toggleCollapsed(b.columns[1].title.uid)
+        e.spin(0.4)
+        let views = tv.boardViews.map(ObjectIdentifier.init), memory = tv.boardMemory
+        XCTAssertEqual(memory, [BoardMemory(collapsedColumns: ["Doing"]), BoardMemory()])
+        e.caret(at: at("# B", in: e))
+        XCTAssertTrue(step(e) { tv.moveBlocks(.up) })
+        XCTAssertEqual(e.text, "# B\n\n" + board + "\n# A\n\n" + board)
+        XCTAssertEqual(tv.boardViews.map(ObjectIdentifier.init), views.reversed(), "each board goes with its section")
+        XCTAssertEqual(tv.boardMemory, memory.reversed(), "with what it had collapsed")
+        tv.undoManager!.undo()
+        tv.finishOutlineMotion()
+        XCTAssertEqual(e.text, md)
+        XCTAssertEqual(tv.boardViews.map(ObjectIdentifier.init), views, "undo puts them back")
+        XCTAssertEqual(tv.boardMemory, memory)
+    }
+
+    /// A block taller than the window stays where it is while its first line shows (it went to the top
+    /// before, scrolling the page by what it passed); scrolled off above, its top comes to the top.
+    func testATallBlockStaysPutWhileItsFirstLineShows() {
+        let long = (1...40).map { "Line \($0) of a long stretch, with words enough to fill most of the line." }.joined(separator: "\n\n")
+        let code = "```\n" + (1...90).map { "let line\($0) = \($0)" }.joined(separator: "\n") + "\n```"
+        for (md, caret) in [("intro\n\n# A\n\n" + long + "\n\n# B\n\nbeta\n", "# A"), ("intro\n\n" + code + "\n\nshort\n", "```")] {
+            let e = LiveEditor(md)
+            defer { e.close() }
+            e.spin(0.3)
+            let tv = e.tv
+            e.caret(at: at(caret, in: e))
+            let y = tv.visibleRect.minY
+            XCTAssertTrue(step(e) { tv.moveBlocks(.down) })
+            XCTAssertGreaterThan(tv.band(NSRange(location: at(caret, in: e), length: 1)).minY, 60, "\(caret) moved down")
+            XCTAssertEqual(tv.visibleRect.minY, y, "\(caret): its first line still shows, so the page stays")
+            // Scrolled so its first line is out of sight above, it comes to the top as it moves back up.
+            let scroll = tv.enclosingScrollView!
+            scroll.contentView.setBoundsOrigin(NSPoint(x: 0, y: tv.band(NSRange(location: at(caret, in: e), length: 1)).minY + 300))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            e.spin(0.1)
+            XCTAssertTrue(step(e) { tv.moveBlocks(.up) })
+            let top = tv.band(NSRange(location: at(caret, in: e), length: 1)).minY
+            XCTAssertTrue(tv.visibleRect.minY <= top && top < tv.visibleRect.minY + 60, "\(caret): its top shows at the top")
+        }
+    }
+}
+
+// MARK: Tall sections on film
+
+extension BlockMoveFilmTests {
+    /// Paragraphs, each a block of a line or so.
+    static func paragraphs(_ word: String, _ n: Int) -> String {
+        (1...n).map { "\(word) paragraph \($0), with words enough in it to run most of the way across." }.joined(separator: "\n\n")
+    }
+
+    /// One press on a long page, filmed (see `MoveFilm.tall`): its first frame is the page as it was and its
+    /// last the page as it is, to the pixel, and no frame between shows a stretch of bare page taller than the
+    /// page's own and the room a short section leaves behind it while the one it passes is on its way (200 pt:
+    /// what a bitmap holding too little leaves is most of a window); `scrolls` says whether the page moves,
+    /// `moves` whether the blocks do (or only nudge).
+    func assertTallMoveFilms(_ md: String, caret: String, _ dir: BlockMover.Direction, scrollTo: String? = nil, above: CGFloat = 0,
+                             scrolls: Bool, moves: Bool = true, file: StaticString = #filePath, line: UInt = #line) {
+        let r = MoveFilm.tall(md, caret: caret, dir, scrollTo: scrollTo, above: above)
+        let tag = "\(caret) \(dir)"
+        XCTAssertEqual(r.moved, moves, "\(tag) moves, or nudges", file: file, line: line)
+        XCTAssertEqual(r.start, 0, "\(tag): the first frame is the page as it was", file: file, line: line)
+        XCTAssertEqual(r.end, 0, "\(tag): the last frame is the page as it is", file: file, line: line)
+        XCTAssertLessThan(r.gap, r.page + 200, "\(tag): a frame shows \(r.gap) pt of bare page (the page's own: \(r.page) pt)", file: file, line: line)
+        XCTAssertEqual(abs(r.scrolled) > 0.5, scrolls, "\(tag): scrolled \(r.scrolled)", file: file, line: line)
+    }
+
+    /// A section taller than the window passes a short one, and the short one passes it, coming from out of
+    /// sight; at the page's text above it, it nudges.
+    func testATallSectionSlidesWithoutAJump() {
+        let md = "Opening paragraph.\n\n# A\n\n" + Self.paragraphs("Long", 30) + "\n\n# B\n\nA short section.\n\n# C\n\n"
+            + Self.paragraphs("Closing", 12) + "\n"
+        assertTallMoveFilms(md, caret: "# A", .down, scrolls: false)
+        assertTallMoveFilms(md, caret: "# B", .up, scrolls: false)
+        assertTallMoveFilms(md, caret: "# A", .up, scrolls: false, moves: false)
+    }
+
+    /// A short section passing one screens tall glides the page the whole way (cut short once, where it goes
+    /// fastest); a tall one partly scrolled off above comes to the top as it moves.
+    func testAShortSectionPassingATallOneGlidesTheWholeWay() {
+        let md = "Opening paragraph.\n\n# A\n\n" + Self.paragraphs("Long", 80) + "\n\n# B\n\nA short section.\n\n# C\n\n"
+            + Self.paragraphs("Closing", 12) + "\n"
+        assertTallMoveFilms(md, caret: "# B", .up, scrollTo: "# B", above: 300, scrolls: true)
+        assertTallMoveFilms(md, caret: "# A", .down, scrollTo: "Long paragraph 5,", scrolls: true)
+    }
+
+    /// A paragraph passing code three windows tall: the page glides screens away. (The glide was cut to a
+    /// window's height before, so the page jumped at the press.)
+    func testAParagraphPassingTallCodeGlides() {
+        let code = "```\n" + (1...150).map { "let line\($0) = \($0)" }.joined(separator: "\n") + "\n```"
+        let md = Self.paragraphs("Opening", 4) + "\n\nThe paragraph that moves.\n\n" + code + "\n\n" + Self.paragraphs("Closing", 12) + "\n"
+        assertTallMoveFilms(md, caret: "The paragraph that moves", .down, scrolls: true)
+        let moved = Self.paragraphs("Opening", 4) + "\n\n" + code + "\n\nThe paragraph that moves.\n\n" + Self.paragraphs("Closing", 12) + "\n"
+        assertTallMoveFilms(moved, caret: "The paragraph that moves", .up, scrollTo: "The paragraph that moves", above: 300, scrolls: true)
+    }
+}
+
+extension MoveFilm {
+    /// One press on a long page (the caret at `caret`, the line holding `scrollTo` scrolled to `above` below the
+    /// top), filmed every other frame: the pixels its first frame differs by from the page before and its last
+    /// from the page after; how far the page scrolled; and the tallest stretch of rows of nothing but page
+    /// colour in any frame, and on the page before or after (points).
+    static func tall(_ md: String, caret: String, _ dir: BlockMover.Direction, scrollTo: String?, above: CGFloat)
+        -> (moved: Bool, start: Int, end: Int, scrolled: CGFloat, gap: CGFloat, page: CGFloat) {
+        let e = LiveEditor(md)
+        defer { e.close() }
+        e.window.appearance = NSAppearance(named: .aqua)
+        e.spin(0.3)
+        let tv = e.tv
+        let ns = md as NSString
+        e.caret(at: ns.range(of: caret).location)
+        e.spin(0.05)
+        if let scrollTo, let scroll = tv.enclosingScrollView {
+            let scale = tv.window?.backingScaleFactor ?? 2
+            let y = ((tv.caretRect(at: ns.range(of: scrollTo).location).minY - above) * scale).rounded() / scale
+            scroll.contentView.setBoundsOrigin(NSPoint(x: 0, y: max(0, y)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            e.spin(0.1)
+        }
+        let visB = tv.visibleRect
+        let before = MoveFilm(tv).frame(at: 0, rect: visB)
+        let moved = tv.moveBlocks(dir)
+        let visA = tv.visibleRect
+        let film = MoveFilm(tv)
+        let first = film.frame(at: 0.001, rect: visA)
+        var gap: CGFloat = 0
+        for k in stride(from: 1, through: 150, by: 2) {
+            gap = max(gap, bare(film.frame(at: Double(k) / MoveSpring.rate + 0.001, rect: visA, washes: false), tv))
+        }
+        let last = film.frame(at: 3, rect: visA)
+        tv.finishOutlineMotion()
+        e.spin(0.1)
+        let after = MoveFilm(tv).frame(at: 0, rect: visA)
+        return (moved, diff(first, before), diff(last, after), visA.minY - visB.minY, gap, max(bare(before, tv), bare(after, tv)))
+    }
+
+    /// The tallest stretch of rows of nothing but page colour in `image` (the page in the visible rect), in points.
+    static func bare(_ image: CGImage, _ tv: TypeTextView) -> CGFloat {
+        let ctx = context(image.width, image.height)
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let px = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        let paper = context(1, 1)
+        paper.setFillColor(tv.pageColor)
+        paper.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+        let p = paper.data!.assumingMemoryBound(to: UInt8.self)
+        let (r, g, b) = (Int(p[0]), Int(p[1]), Int(p[2]))
+        var run = 0, best = 0
+        for y in 0..<image.height {
+            var empty = true
+            var x = 0
+            while x < image.width {
+                let i = (y * image.width + x) * 4
+                if abs(Int(px[i]) - r) > 8 || abs(Int(px[i + 1]) - g) > 8 || abs(Int(px[i + 2]) - b) > 8 { empty = false; break }
+                x += 2
+            }
+            run = empty ? run + 1 : 0
+            best = max(best, run)
+        }
+        return CGFloat(best) * tv.visibleRect.width / CGFloat(image.width)
     }
 }

@@ -510,7 +510,8 @@ extension TypeTextView {
     // MARK: Moving blocks
 
     /// ⌥⌘↑ / ⌥⌘↓: moves the block at the caret, or every block the selection touches, past its
-    /// neighbour. At the top or bottom (of the page, its list, or the zoomed section) the block only nudges.
+    /// neighbour; a heading carries its section past the section beside it at its level (see BlockMover).
+    /// At the top or bottom (of the page, its list, its section, or the zoomed section) the block only nudges.
     @discardableResult
     func moveBlocks(_ direction: BlockMover.Direction) -> Bool {
         let selection = selectedRange()
@@ -575,7 +576,7 @@ extension TypeTextView {
         breakUndoCoalescing()
         um?.disableUndoRegistration()
         outlining.suspended += 1
-        carryBlockViews(replacing: range, with: text)
+        carryBlockViews(replacing: range, with: text, lines: lines)
         replace(range, with: text, caret: nil, select: selection)
         outlining.suspended -= 1
         um?.enableUndoRegistration()
@@ -596,6 +597,7 @@ extension TypeTextView {
         outlining.hidden = hidden
         outlining.folds = folds
         if !folds.isEmpty { startOutlineTracking() }
+        outlining.onOutlineEdit?(lines)
         refreshOutline()
         setSelectedRange(selection)
         // Zoomed out by the edit (undoing a move made outside the zoom): what changed comes into sight.

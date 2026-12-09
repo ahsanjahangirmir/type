@@ -66,7 +66,7 @@ extension TypeTextView {
     /// each following its heading or list item where `lines` takes it, and the lines each then hides (by
     /// default, the folds now). A fold stays only while it hides the same lines as before, still right under
     /// its own, and its section takes in nothing new below them: one the edit would make hide more (a block
-    /// moved in under a folded heading, or the lines under a heading moved up past it) opens, so an edit
+    /// moved in under a folded heading, or a paragraph moved up past its own heading into it) opens, so an edit
     /// never hides text; so does one whose lines it splits up or rearranges (the undo of a move made inside a
     /// section folded since), so what changes shows. A fold keeps to exactly the lines it hid, so lines
     /// written below it since it closed (which its section took in, and which show) stay in sight, and may
@@ -119,8 +119,10 @@ extension TypeTextView {
     /// Before `range` is replaced with `text` (a move, or its undo): boards and diagrams keep their
     /// views, each with its own state (collapsed columns, folded cards, the room it measured, its
     /// drawing), when blocks swap places. Their views go by order on the page, so they are put in
-    /// the order the blocks will come in, each found in the new text by its own source.
-    func carryBlockViews(replacing range: NSRange, with text: String) {
+    /// the order the blocks will come in: each where `lines` takes its first line (a board or diagram
+    /// starts a line, and moves whole, inside a moved section too), or else found in the new text by
+    /// its own source.
+    func carryBlockViews(replacing range: NSRange, with text: String, lines: EditLineMap? = nil) {
         let ns = string as NSString
         let new = text as NSString
         let delta = new.length - range.length
@@ -133,6 +135,8 @@ extension TypeTextView {
                 if NSMaxRange(r) <= range.location { out.append(r.location); continue }
                 if r.location >= NSMaxRange(range) { out.append(r.location + delta); continue }
                 guard NSIntersectionRange(r, range).length == r.length else { return nil }
+                // Two blocks written alike (two boards copied from one) are told apart by where they go.
+                if let p = lines?(r.location) { out.append(p); continue }
                 let source = ns.substring(with: r)
                 var search = NSRange(location: 0, length: new.length)
                 var found = NSRange(location: NSNotFound, length: 0)

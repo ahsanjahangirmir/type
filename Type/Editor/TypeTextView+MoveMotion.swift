@@ -26,7 +26,7 @@ extension TypeTextView {
         change()
         // Images, diagrams and boards are placed after an edit; the bitmaps need them where they go.
         layoutImageViews()
-        keepOnScreen(band(move.moved))
+        keepOnScreen(move.moved)
         let moved = band(move.moved), other = band(move.neighbour)
         let movedPaint = paintBand(move.moved), otherPaint = paintBand(move.neighbour)
         guard let before, !moved.isNull, !oldMoved.isNull, !other.isNull, !oldOther.isNull,
@@ -52,15 +52,15 @@ extension TypeTextView {
                                                          below(to, max(movedPaint.maxY, otherPaint.maxY))))
         }
         let passed = carried.track(move.oldNeighbour)
-        if let spring = stage.slide(move.neighbour, from: oldOther, to: other, paint: (oldOtherPaint, otherPaint),
-                                    carried: passed, lifted: passed?.lifted ?? false),
+        if let slide = stage.slide(move.neighbour, from: oldOther, to: other, paint: (oldOtherPaint, otherPaint),
+                                   carried: passed, lifted: passed?.lifted ?? false),
            let wash = passed?.wash {
-            stage.wash(move.neighbour, spring, from: wash, settled: true)
+            stage.wash(move.neighbour, on: slide, from: wash, settled: true)
         }
         // The moved blocks pass over their neighbour, on the page's colour, with the wash riding on them.
         let mover = carried.track(move.oldMoved)
-        if let spring = stage.slide(move.moved, from: oldMoved, to: moved, paint: (oldMovedPaint, movedPaint), carried: mover, lifted: true) {
-            stage.wash(move.moved, spring, from: mover?.wash ?? 0, settled: false)
+        if let slide = stage.slide(move.moved, from: oldMoved, to: moved, paint: (oldMovedPaint, movedPaint), carried: mover, lifted: true) {
+            stage.wash(move.moved, on: slide, from: mover?.wash ?? 0, settled: false)
         }
         stage.run()
     }
@@ -71,19 +71,21 @@ extension TypeTextView {
         finishOutlineMotion()
         guard let range, window != nil else { return }
         let visB = visibleRect
-        keepOnScreen(band(range))
+        keepOnScreen(range)
         guard !Motion.reduced else { return }
         let rect = band(range), paint = paintBand(range)
-        guard !rect.isNull, let stage = MoveStage(self, before: nil, from: visB, glide: carried.scroll, also: [paint]) else { return }
+        // The blocks go a few points out and back: a section taller than the window is drawn only around what shows.
+        guard !rect.isNull, let stage = MoveStage(self, before: nil, from: visB, glide: carried.scroll, also: [paint],
+                                                  reach: 4 * abs(MoveSpring.bumpReach)) else { return }
         for track in carried.tracks where track.range != range { settle(track, on: stage) }
         // A push toward the edge, from wherever the blocks are (a held key brings them in still moving).
         let track = carried.track(range)
         let push = MoveSpring.bump * (direction == .up ? -1 : 1)
-        if let spring = stage.slide(range, from: rect, to: rect, paint: (paint, paint), carried: track, push: push,
-                                    response: MoveSpring.bumpResponse, lifted: track?.lifted ?? false),
+        if let slide = stage.slide(range, from: rect, to: rect, paint: (paint, paint), carried: track, push: push,
+                                   response: MoveSpring.bumpResponse, lifted: track?.lifted ?? false),
            let wash = track?.wash {
             // The wash of the move that brought the blocks here goes on fading with them.
-            stage.wash(range, spring, from: wash, settled: true)
+            stage.wash(range, on: slide, from: wash, settled: true)
         }
         stage.run()
     }
@@ -93,9 +95,9 @@ extension TypeTextView {
     /// A block still settling from the last press, left to settle where it is.
     private func settle(_ track: MoveMotion.Carried.Track, on stage: MoveStage) {
         let rest = band(track.range), paint = paintBand(track.range)
-        guard !rest.isNull, let spring = stage.slide(track.range, from: track.band, to: rest, paint: (paint, paint),
-                                                     carried: track, lifted: track.lifted) else { return }
-        if let wash = track.wash { stage.wash(track.range, spring, from: wash, settled: true) }
+        guard !rest.isNull, let slide = stage.slide(track.range, from: track.band, to: rest, paint: (paint, paint),
+                                                    carried: track, lifted: track.lifted) else { return }
+        if let wash = track.wash { stage.wash(track.range, on: slide, from: wash, settled: true) }
     }
 
     /// Where the running move's blocks are on screen, as they show and how fast they go (nothing when none runs).
@@ -167,15 +169,25 @@ extension TypeTextView {
         DispatchQueue.main.asyncAfter(deadline: .now() + end + 0.05) { [weak state] in state?.stopObserving() }
     }
 
-    /// Scrolls so `rect` (the moved blocks) shows, with some room around it.
-    private func keepOnScreen(_ rect: NSRect) {
+    /// Scrolls so the blocks at `range` (the moved blocks) show, with some room around them. Blocks taller
+    /// than the view (a long section) show from their top: they stay where they are while their first line
+    /// shows, and otherwise their top goes to the top.
+    private func keepOnScreen(_ range: NSRange) {
+        let rect = band(range)
         guard !rect.isNull, let scroll = enclosingScrollView else { return }
         let clip = scroll.contentView
         let vis = visibleRect
         let top = vis.minY + scroll.contentInsets.top, bottom = vis.maxY - scroll.contentInsets.bottom
         let room = min(48, max(0, (bottom - top - rect.height) / 2))
         var y = clip.bounds.origin.y
-        if rect.minY < top + 4 || rect.height > bottom - top {
+        if rect.height > bottom - top {
+            let ns = string as NSString
+            var line = ns.lineRange(for: NSRange(location: range.location, length: 0))
+            if line.length > 1, ns.character(at: NSMaxRange(line) - 1) == 10 { line.length -= 1 }
+            let first = band(line)
+            guard rect.minY < top + 4 || (first.isNull ? rect.minY : first.maxY) > bottom - 4 else { return }
+            y += rect.minY - (top + room)
+        } else if rect.minY < top + 4 {
             y += rect.minY - (top + room)
         } else if rect.maxY > bottom - 4 {
             y += rect.maxY - (bottom - room)
@@ -230,6 +242,12 @@ extension TypeTextView {
 }
 
 /// Puts one press's motion together over the page: the slides, what they cover, the washes.
+///
+/// Everything is laid out first and drawn in `run`, once the press's frames are planned. A slide shows the
+/// page as it was until it swaps to the page as it is; each bitmap holds a screen beyond what showed (see
+/// `moveShot`). A long move (a section passing one taller than the window, the page gliding screens away)
+/// would show more than that: it is cut once, at the swap, where everything jumps on toward where it lands
+/// by the same share of the way left, so no stretch the bitmaps don't hold ever shows (see `plan`).
 @MainActor
 private final class MoveStage {
     unowned let view: TypeTextView
@@ -241,26 +259,48 @@ private final class MoveStage {
     let before: MoveShot
     let after: MoveShot
     private let unchanged: Bool
+    /// The visible rect after the press: the overlay's place, and where the slides rest.
+    private let visA: NSRect
     /// Everything slides in here; it glides with the page when the press scrolled.
     private let content = CALayer()
-    private var springs: [MoveSpring] = []
-    private var covers: [NSRect] = []
-    private var lower: [CALayer] = [], upper: [CALayer] = [], washes: [CALayer] = []
+    /// The page gliding from where it showed at the press to where it was scrolled, if it was.
+    private var glide: MoveSpring?
+    private var slides: [Slide] = []
+    private var washes: [(range: NSRange, slide: Int, from: CGFloat, settled: Bool)] = []
     /// Taken away when the blocks land (the washes stay to fade).
     private var landed: [CALayer] = []
-    private var washEnd: CFTimeInterval = 0
+
+    /// A band of the page sliding from where it was to where it is.
+    private struct Slide {
+        /// The blocks (nil: nothing the next press follows), where they rest, and where they draw then and now.
+        var range: NSRange?
+        var to: NSRect
+        var paint: (from: NSRect, to: NSRect)
+        /// What it shows until the swap (the page before, or what the last press showed) and after it.
+        var first: MovePiece?
+        var last: MovePiece?
+        /// Where `first` rests, when it is the page before there (nil when it's carried over from the last press).
+        var band: NSRect?
+        var spring: MoveSpring
+        var lifted: Bool
+        /// Seconds into the press it swaps to `last` (0: it doesn't).
+        var swap: CFTimeInterval = 0
+    }
 
     /// `before` is the page before the press (nil when it didn't change), `visB` the visible rect then,
-    /// `glide` the page still gliding from the last press; `also` are bands the slides need drawn.
-    init?(_ view: TypeTextView, before: MoveShot?, from visB: NSRect, glide: MoveSpring?, also: [NSRect]) {
+    /// `glide` the page still gliding from the last press; `also` are bands the slides need drawn, out to
+    /// `reach` beyond what shows (a screen at most).
+    init?(_ view: TypeTextView, before: MoveShot?, from visB: NSRect, glide: MoveSpring?, also: [NSRect], reach: CGFloat? = nil) {
         let visA = view.visibleRect
-        // The page glides from where it showed to where it was scrolled (a screen at most).
-        let scrolled = max(-visA.height, min(visA.height, visA.minY - visB.minY))
-        let total = scrolled + (glide?.offset ?? 0)
+        // The page glides from where it showed to where it was scrolled, however far that is: a long glide
+        // is cut short (see `plan`), never started nearer than where the page showed.
+        let total = visA.minY - visB.minY + (glide?.offset ?? 0)
         let gliding = abs(total) > 0.25 || abs(glide?.velocity ?? 0) > 1
         let seen = gliding ? visA.union(visA.offsetBy(dx: 0, dy: -total)) : visA
-        guard let after = view.moveShot(seen, also: also) else { return nil }
+        let near = reach.map { r in also.map { $0.intersection(seen.insetBy(dx: 0, dy: -r)) } } ?? also
+        guard let after = view.moveShot(seen, also: near) else { return nil }
         self.view = view
+        self.visA = visA
         self.after = after
         self.before = before ?? after
         unchanged = before == nil
@@ -270,83 +310,194 @@ private final class MoveStage {
         geometry = MoveGeometry(overlay: overlay.bounds.size, top: visA.minY, scale: view.window?.backingScaleFactor ?? 2)
         content.frame = overlay.bounds
         overlay.layer?.addSublayer(content)
-        if gliding {
-            // The whole page, over the page's colour, glides; the text view under it doesn't show.
-            let page = CALayer()
-            page.frame = overlay.bounds
-            page.backgroundColor = view.pageColor
-            overlay.layer?.insertSublayer(page, below: content)
-            let image = geometry.layer(after.whole)
-            content.addSublayer(image)
-            landed += [page, image]
-            let spring = MoveSpring(start: start, offset: total, velocity: glide?.velocity ?? 0)
-            geometry.slide(content, spring)
-            state.scroll = spring
-            springs.append(spring)
-        }
+        if gliding { self.glide = MoveSpring(start: start, offset: total, velocity: glide?.velocity ?? 0) }
     }
 
     /// Slides the blocks at `range` (nil: nothing the next press follows) from `from` (their lines in
     /// the page before) to `to`, or on from where `carried` has them. `paint` is where they draw, when
-    /// that reaches past their lines (a table's outline). Returns the spring they follow.
+    /// that reaches past their lines (a table's outline). Returns the slide, for its wash; nil when
+    /// nothing of it can be drawn.
     @discardableResult
     func slide(_ range: NSRange?, from: NSRect, to: NSRect, paint: (from: NSRect, to: NSRect)? = nil,
                carried track: MoveMotion.Carried.Track? = nil, push: CGFloat = 0, response: CFTimeInterval? = nil,
-               lifted: Bool = false) -> MoveSpring? {
+               lifted: Bool = false) -> Int? {
         let paint = paint ?? (from, to)
         let first: MovePiece?
+        let band: NSRect?
         let spring: MoveSpring
         if let track {
             first = track.piece.moved(by: to.minY - track.band.minY, exact: track.piece.exact && track.band == to)
+            band = nil
             spring = MoveSpring(start: start, offset: track.band.minY - to.minY + track.spring.offset,
                                 velocity: track.spring.velocity + push, response: response ?? track.spring.response)
         } else {
             first = before.piece(paint.from)?.moved(by: to.minY - from.minY, exact: unchanged && from == to)
+            band = paint.from.offsetBy(dx: 0, dy: to.minY - from.minY)
             spring = MoveSpring(start: start, offset: from.minY - to.minY, velocity: push, response: response ?? MoveSpring.response)
         }
         let last = first?.exact == true ? nil : after.piece(paint.to)
-        guard let shown = first ?? last else { return nil }
-        // Drawn as the page was until it goes fastest, then as the page is.
-        let swap = first != nil && last != nil ? spring.fastest : 0
-        for (piece, early) in [(first, true), (last, false)] {
-            guard let piece else { continue }
-            let layer = geometry.layer(piece)
-            if lifted { layer.backgroundColor = view.pageColor }
-            geometry.slide(layer, spring)
-            if swap > 0 { geometry.show(layer, start: start, until: swap, early: early) }
-            if lifted { upper.append(layer) } else { lower.append(layer) }
-        }
-        covers += [paint.from, paint.to]
-        springs.append(spring)
-        if let range {
-            state.tracks.append(.init(range: range, band: to, spring: spring, first: shown, last: swap > 0 ? last : nil,
-                                      swap: start + swap, lifted: lifted))
-        }
-        return spring
+        guard first != nil || last != nil else { return nil }
+        slides.append(Slide(range: range, to: to, paint: paint, first: first, last: last, band: band, spring: spring, lifted: lifted))
+        return slides.count - 1
     }
 
-    /// The accent wash over the blocks at `range`, riding on their spring; `from` is how strong it shows now.
-    func wash(_ range: NSRange, _ spring: MoveSpring, from: CGFloat, settled: Bool) {
-        let rect = view.washRect(range)
-        guard !rect.isNull else { return }
-        let wash = MoveWash(start: start, from: from, settled: settled)
-        let layer = geometry.wash(rect, color: view.washColor)
-        geometry.slide(layer, spring)
-        geometry.fade(layer, wash)
-        washes.append(layer)
-        washEnd = max(washEnd, wash.end)
-        if let i = state.tracks.lastIndex(where: { $0.range == range }) { state.tracks[i].wash = wash }
+    /// The accent wash over the blocks at `range`, riding on `slide`; `from` is how strong it shows now.
+    func wash(_ range: NSRange, on slide: Int, from: CGFloat, settled: Bool) {
+        washes.append((range, slide, from, settled))
     }
 
-    /// Puts the layers up and lets them run.
+    /// Plans the frames, puts the layers up and lets them run.
     func run() {
+        let cut = plan()
+        if let cut {
+            glide?.cut = (cut.frame, cut.scale)
+            for k in slides.indices {
+                slides[k].spring.cut = (cut.frame, cut.scale)
+                if slides[k].first != nil && slides[k].last != nil { slides[k].swap = Double(cut.frame) / MoveSpring.rate }
+            }
+        } else {
+            for k in slides.indices where slides[k].first != nil && slides[k].last != nil { slides[k].swap = slides[k].spring.fastest }
+        }
+        if let glide {
+            // The whole page, over the page's colour, glides; the text view under it doesn't show. It is the page as
+            // it is, or (where that holds too little of where the glide starts) as it was until the cut.
+            let page = CALayer()
+            page.frame = overlay.bounds
+            page.backgroundColor = view.pageColor
+            overlay.layer?.insertSublayer(page, below: content)
+            landed.append(page)
+            var images = [(after.whole, false)]
+            if let cut, let early = cut.early { images = [(early.whole, true), (after.whole, false)] }
+            for (piece, early) in images {
+                let image = geometry.layer(piece)
+                if images.count > 1 { geometry.show(image, start: start, until: Double(cut!.frame) / MoveSpring.rate, early: early) }
+                content.addSublayer(image)
+                landed.append(image)
+            }
+            geometry.slide(content, glide)
+            state.scroll = glide
+        }
         // What the slides draw is covered (the real text under it is already where it ends up).
-        let covering = covers.filter { !$0.isNull }.map { geometry.cover($0, color: view.pageColor) }
-        for layer in covering + lower + upper + washes { content.addSublayer(layer) }
+        let covering = slides.flatMap { [$0.paint.from, $0.paint.to] }.filter { !$0.isNull }.map { geometry.cover($0, color: view.pageColor) }
+        var lower: [CALayer] = [], upper: [CALayer] = []
+        for s in slides {
+            for (piece, early) in [(s.first, true), (s.last, false)] {
+                guard let piece else { continue }
+                let layer = geometry.layer(piece)
+                if s.lifted { layer.backgroundColor = view.pageColor }
+                geometry.slide(layer, s.spring)
+                if s.swap > 0 { geometry.show(layer, start: start, until: s.swap, early: early) }
+                if s.lifted { upper.append(layer) } else { lower.append(layer) }
+            }
+            if let range = s.range, let shown = s.first ?? s.last {
+                state.tracks.append(.init(range: range, band: s.to, spring: s.spring, first: shown, last: s.swap > 0 ? s.last : nil,
+                                          swap: start + s.swap, lifted: s.lifted))
+            }
+        }
+        var washLayers: [CALayer] = []
+        var washEnd: CFTimeInterval = 0
+        for w in washes {
+            let rect = view.washRect(w.range)
+            guard !rect.isNull else { continue }
+            let wash = MoveWash(start: start, from: w.from, settled: w.settled)
+            let layer = geometry.wash(rect, color: view.washColor)
+            geometry.slide(layer, slides[w.slide].spring)
+            geometry.fade(layer, wash)
+            washLayers.append(layer)
+            washEnd = max(washEnd, wash.end)
+            if let i = state.tracks.lastIndex(where: { $0.range == w.range }) { state.tracks[i].wash = wash }
+        }
+        for layer in covering + lower + upper + washLayers { content.addSublayer(layer) }
         landed += covering + lower + upper
         state.overlay = overlay
         view.outlining.moveMotion = state
+        let springs = [glide].compactMap { $0 } + slides.map(\.spring)
         view.finishMove(state, landing: springs.map(\.duration).max() ?? 0, end: washEnd, layers: landed)
+    }
+
+    // MARK: Planning the frames
+
+    /// Where the press is cut, if it must be: from `frame` on, everything shows `scale` of the way it still has
+    /// to go, and the page glides on as it is (`early`: the page as it was, shown until then, where the page
+    /// as it is holds too little of where the glide starts). Nil when every frame shows only what the bitmaps
+    /// hold as it is (each slide swapping where it goes fastest).
+    private func plan() -> (frame: Int, scale: CGFloat, early: MoveShot?)? {
+        let frames = ([glide].compactMap { $0 } + slides.map(\.spring)).map(\.frames).max() ?? 1
+        let scale = view.window?.backingScaleFactor ?? 2
+        let slack = 1 / scale + 0.01
+        /// Each spring's offset at every frame, worked out once.
+        func offsets(_ s: MoveSpring?) -> [CGFloat] {
+            guard let s else { return Array(repeating: 0, count: frames + 1) }
+            let n = s.frames
+            return (0...frames).map { $0 < n ? s.value(after: Double($0) / MoveSpring.rate).offset : 0 }
+        }
+        let page = offsets(glide)
+        let own = slides.map { offsets($0.spring) }
+        // What the covers hide of the page image (the slides draw there), as merged spans of y.
+        var covered: [(CGFloat, CGFloat)] = []
+        for r in slides.flatMap({ [$0.paint.from, $0.paint.to] }) where !r.isNull {
+            covered.append((r.minY, r.maxY))
+        }
+        covered.sort { $0.0 < $1.0 }
+        var merged: [(CGFloat, CGFloat)] = []
+        for c in covered {
+            if let last = merged.last, c.0 <= last.1 { merged[merged.count - 1].1 = max(last.1, c.1) } else { merged.append(c) }
+        }
+        /// Whether `piece` holds what shows of `band` (where it rests) with the page at `offset` from rest.
+        func holds(_ piece: MovePiece, _ band: NSRect, _ offset: CGFloat) -> Bool {
+            let lo = max(band.minY, visA.minY - offset), hi = min(band.maxY, visA.maxY - offset)
+            return hi <= lo + slack || (piece.rect.minY <= lo + slack && piece.rect.maxY >= hi - slack)
+        }
+        /// Whether `image` holds what shows of the page outside the covers with it `offset` from rest.
+        func pageHolds(_ image: MoveShot, _ offset: CGFloat) -> Bool {
+            var lo = visA.minY - offset
+            let hi = visA.maxY - offset
+            for c in merged where c.1 > lo && c.0 < hi {
+                if c.0 > lo + slack && !(image.rect.minY <= lo + slack && image.rect.maxY >= c.0 - slack) { return false }
+                lo = max(lo, c.1)
+            }
+            return hi <= lo + slack || (image.rect.minY <= lo + slack && image.rect.maxY >= hi - slack)
+        }
+        /// Whether frame `i` shows only what the bitmaps hold, with the slides at `swap` and offsets after it times `k`.
+        func shows(_ i: Int, swap: (Int) -> Int, k: CGFloat, image: MoveShot?) -> Bool {
+            let p = page[i] * (i >= swap(-1) ? k : 1)
+            if glide != nil, let image, !pageHolds(image, p) { return false }
+            for (n, s) in slides.enumerated() {
+                let late = i >= swap(n)
+                let o = p + own[n][i] * (late ? k : 1)
+                if late || s.first == nil, let last = s.last {
+                    if !holds(last, s.paint.to, o) { return false }
+                } else if let first = s.first, let band = s.band, !holds(first, band, o) {
+                    return false
+                }
+            }
+            return true
+        }
+        // As the slides would go uncut: each swaps where it goes fastest.
+        let fastest = slides.map { s in s.first != nil && s.last != nil ? Int((s.spring.fastest * MoveSpring.rate).rounded()) : Int.max }
+        let mainFastest = [glide].compactMap { $0 }.map { Int(($0.fastest * MoveSpring.rate).rounded()) }.first
+            ?? fastest.filter { $0 < Int.max }.min() ?? 1
+        if (0...frames).allSatisfy({ shows($0, swap: { $0 < 0 ? Int.max : fastest[$0] }, k: 1, image: after) }) { return nil }
+        // The latest swap no later than where the motion goes fastest that the page as it was (or is) holds up to.
+        let earlies: [(image: MoveShot, before: Bool)] = unchanged ? [(after, false)] : [(after, false), (before, true)]
+        var cutFrame = 1, early: MoveShot?
+        search: for f in stride(from: max(1, min(mainFastest, frames)), through: 1, by: -1) {
+            for e in earlies where (0..<f).allSatisfy({ shows($0, swap: { _ in Int.max }, k: 1, image: e.image) }) {
+                cutFrame = f
+                early = e.before && glide != nil ? e.image : nil
+                break search
+            }
+        }
+        // The most of the way left that the page as it is holds, from the cut on.
+        func fits(_ k: CGFloat) -> Bool { (cutFrame...frames).allSatisfy { shows($0, swap: { _ in cutFrame }, k: k, image: after) } }
+        var lo: CGFloat = 0, hi: CGFloat = 1
+        if fits(1) { lo = 1 } else {
+            for _ in 0..<14 {
+                let mid = (lo + hi) / 2
+                if fits(mid) { lo = mid } else { hi = mid }
+            }
+        }
+        return (cutFrame, lo, early)
     }
 }
 
@@ -446,7 +597,8 @@ struct MoveSpring {
     static let response: CFTimeInterval = 0.34
     static let bumpResponse: CFTimeInterval = 0.26
     /// How hard a bump pushes the blocks toward the edge (points per second): about 5 points out.
-    static let bump: CGFloat = 5 * 2 * .pi / CGFloat(bumpResponse) * CGFloat(M_E)
+    static let bump: CGFloat = bumpReach * 2 * .pi / CGFloat(bumpResponse) * CGFloat(M_E)
+    static let bumpReach: CGFloat = 5
     /// Slides are drawn a frame at a time, this many a second, on whole pixels.
     static let rate: Double = 120
 
@@ -454,6 +606,8 @@ struct MoveSpring {
     var offset: CGFloat
     var velocity: CGFloat
     var response: CFTimeInterval = MoveSpring.response
+    /// From this frame on, it shows `scale` of where the spring is (a long move cut short, see MoveStage).
+    var cut: (frame: Int, scale: CGFloat)?
 
     private var omega: Double { 2 * .pi / response }
 
@@ -472,10 +626,17 @@ struct MoveSpring {
         return (CGFloat((x0 + b * t) * e), CGFloat((b - w * (x0 + b * t)) * e))
     }
 
+    /// Where frame `i` shows the blocks and how fast they go (at rest from frame `frames` on), cut short from `cut` on.
+    func drawn(_ i: Int, frames n: Int? = nil) -> (offset: CGFloat, velocity: CGFloat) {
+        guard i < (n ?? frames) else { return (0, 0) }
+        let v = value(after: Double(max(0, i)) / MoveSpring.rate)
+        guard let cut, i >= cut.frame else { return v }
+        return (v.offset * cut.scale, v.velocity * cut.scale)
+    }
+
     /// The motion as it shows at `time` (a frame at a time), restarted there.
     func shown(at time: CFTimeInterval) -> MoveSpring {
-        let frame = MoveSpring.frame(time, since: start)
-        let v = frame >= frames ? (offset: CGFloat(0), velocity: CGFloat(0)) : value(after: Double(max(0, frame)) / MoveSpring.rate)
+        let v = drawn(MoveSpring.frame(time, since: start))
         return MoveSpring(start: time, offset: v.offset, velocity: v.velocity, response: response)
     }
 
@@ -585,7 +746,7 @@ struct MoveGeometry {
         let n = spring.frames
         let minY = layer.frame.minY, half = layer.frame.height / 2
         let values = (0...n).map { i -> CGFloat in
-            let offset = i < n ? spring.value(after: Double(i) / MoveSpring.rate).offset : 0
+            let offset = spring.drawn(i, frames: n).offset
             // Down the page is down the layer's y.
             return ((minY - offset) * scale).rounded() / scale + half
         }

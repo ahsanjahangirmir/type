@@ -261,13 +261,15 @@ final class OutlineEditTests: XCTestCase {
     // MARK: A fold hiding less than its section
 
     /// The report: a section folded, then a line written below its fold. The folded heading and what it
-    /// hides are one block; the line that shows below is its own.
+    /// hides are one block to what passes them; the line that shows below is its own. The heading itself
+    /// moves its whole section. (It moved as what it hides before, passing "hi"; the user chose sections, so
+    /// "hi" stays in A's section rather than being left behind under "one".)
     func testAFoldHidingLessThanItsSectionMovesAsWhatItHides() {
         let md = "one\n\n## A\ntext\nhi\n## B\nbee\n"
         let hiddenText = NSRange(location: 10, length: 5)
-        let moved = "one\n\nhi\n## A\ntext\n## B\nbee\n"
         let ns = md as NSString
-        for (at, direction) in [("## A", BlockMover.Direction.down), ("hi", .up)] {
+        for (at, direction, moved) in [("## A", BlockMover.Direction.down, "one\n\n## B\nbee\n## A\ntext\nhi\n"),
+                                       ("hi", .up, "one\n\nhi\n## A\ntext\n## B\nbee\n")] {
             let m = BlockMover.move(in: md, selection: NSRange(location: ns.range(of: at).location, length: 0), direction: direction,
                                     folded: [5], hidden: [5: hiddenText])
             XCTAssertEqual(m.map { ns.replacingCharacters(in: $0.range, with: $0.text) }, moved, "\(at) \(direction)")
@@ -289,15 +291,16 @@ final class OutlineEditTests: XCTestCase {
         let typed = "one\n\n## A\ntext\nhi\n## B\nbee\n"
         XCTAssertEqual(e.text, typed)
         XCTAssertEqual(hidden("## A", e), "text\n")
-        let moved = "one\n\nhi\n## A\ntext\n## B\nbee\n"
+        // The folded heading carries its section, "hi" too, past B. (It passed "hi" alone before the user chose sections.)
         e.caret(lineStart("## A", e))
         XCTAssertTrue(move(e, .down))
-        XCTAssertEqual(e.text, moved, "the folded heading passes the line below it, and B keeps its own")
+        XCTAssertEqual(e.text, "one\n\n## B\nbee\n## A\ntext\nhi\n", "the folded heading carries its section past B")
         XCTAssertEqual(hidden("## A", e), "text\n", "it stays folded, hiding what it hid")
         XCTAssertTrue(shown("hi", e))
         undo(e)
         XCTAssertEqual(e.text, typed)
         XCTAssertEqual(hidden("## A", e), "text\n")
+        let moved = "one\n\nhi\n## A\ntext\n## B\nbee\n"
         e.caret(at("hi", e) + 1)
         XCTAssertTrue(move(e, .up), "the line below the fold moves")
         XCTAssertEqual(e.text, moved)
@@ -428,5 +431,117 @@ final class OutlineEditTests: XCTestCase {
         e.tv.unfold(a, animated: false)
         e.spin(0.1)
         XCTAssertEqual(rail.headings.map(\.title), ["Top", "A", "Inner", "B"])
+    }
+}
+
+// MARK: - Sections moving whole
+
+extension OutlineEditTests {
+    /// The user's decision in the editor: a heading carries its section; folds inside it (a subsection, a list
+    /// item) go along closed, hiding exactly what they hid; undo and redo are one step each.
+    func testASectionMovesWithItsFoldsAsOneStep() {
+        let md = "# A\n\nalpha\n\n- item\n    - child\n\n## A1\n\nsub text\n\n# B\n\nbeta\n"
+        let e = editor(md)
+        defer { e.close() }
+        fold(e, "- item")
+        fold(e, "## A1")
+        let folds = e.tv.outlining.folds
+        let ranges = folds.reduce(into: [Int: NSRange]()) { $0[$1] = e.tv.foldedRange(at: $1) }
+        XCTAssertEqual(ranges.count, 2)
+        XCTAssertEqual(hidden("- item", e), "    - child\n")
+        XCTAssertEqual(hidden("## A1", e), "\nsub text\n")
+        e.caret(at("# B", e))
+        let caret = e.sel.location - at("# B", e)
+        XCTAssertTrue(move(e, .up))
+        let swapped = "# B\n\nbeta\n\n# A\n\nalpha\n\n- item\n    - child\n\n## A1\n\nsub text\n"
+        XCTAssertEqual(e.text, swapped)
+        XCTAssertEqual(e.sel, NSRange(location: caret, length: 0), "the caret stays where it was on the heading")
+        // Every line of A moved down by B's length ("# B\n\nbeta\n\n"): so does each fold, hiding the same lines.
+        let shift = 11
+        XCTAssertEqual(e.tv.outlining.folds, Set(folds.map { $0 + shift }), "both folds stay closed")
+        for (anchor, r) in ranges {
+            XCTAssertEqual(e.tv.foldedRange(at: anchor + shift), NSRange(location: r.location + shift, length: r.length),
+                           "the fold at \(anchor) hides exactly what it hid")
+        }
+        XCTAssertTrue(shown("beta", e))
+        XCTAssertTrue(shown("alpha", e))
+        undo(e)
+        XCTAssertEqual(e.text, md, "one undo puts it all back")
+        XCTAssertEqual(e.tv.outlining.folds, folds)
+        for (anchor, r) in ranges { XCTAssertEqual(e.tv.foldedRange(at: anchor), r) }
+        redo(e)
+        XCTAssertEqual(e.text, swapped, "one redo moves it all again")
+        XCTAssertEqual(hidden("- item", e), "    - child\n")
+        XCTAssertEqual(hidden("## A1", e), "\nsub text\n")
+    }
+
+    /// Zoomed into a section, its subsections trade places and the zoom keeps all of the section (the
+    /// breadcrumbs stay); one moved with the section's own text would take the section out of it: it nudges.
+    func testInAZoomedSectionSubsectionsMoveAndTheZoomStaysWhole() {
+        let md = "intro\n\n# A\n\nalpha\n\n## A1\n\none\n\n## A2\n\ntwo\n\n# B\n\nbeta\n"
+        let e = editor(md)
+        defer { e.close() }
+        zoom(e, into: "# A")
+        let section = zoomed(e)!
+        XCTAssertTrue(section.hasPrefix("# A\n") && section.contains("two"))
+        let trail = e.controller.zoomTrail
+        e.caret(at("## A2", e))
+        XCTAssertTrue(move(e, .up))
+        let swapped = "intro\n\n# A\n\nalpha\n\n## A2\n\ntwo\n\n## A1\n\none\n\n# B\n\nbeta\n"
+        XCTAssertEqual(e.text, swapped)
+        XCTAssertEqual(zoomed(e), (swapped as NSString).substring(with: NSRange(location: 7, length: (section as NSString).length)),
+                       "the zoom holds all of A still")
+        XCTAssertEqual(e.controller.zoomTrail, trail, "the breadcrumbs stay")
+        XCTAssertFalse(move(e, .up), "A2 is first under A's text now: it nudges")
+        e.tv.setSelectedRange(NSRange(location: at("alpha", e), length: at("## A2", e) + 5 - at("alpha", e)))
+        XCTAssertFalse(move(e, .down), "A's own text with a subsection would take A along: it nudges")
+        XCTAssertEqual(e.text, swapped)
+        XCTAssertNotNil(e.tv.zoomedRange)
+        e.caret(at("## A2", e))
+        undo(e)
+        XCTAssertEqual(e.text, md)
+        XCTAssertEqual(zoomed(e), section)
+    }
+
+    /// The outline card, the heading rail and the current heading have a moved section's headings where they
+    /// went at once, not only when the page is read again a moment later.
+    func testTheOutlineFollowsAMovedSectionAtOnce() {
+        let md = "# A\n\nalpha\n\n## A1\n\ndeep\n\n# B\n\nbeta\n"
+        let e = editor(md)
+        defer { e.close() }
+        let rail = e.controller.rail
+        let deadline = Date().addingTimeInterval(3)
+        while rail.headings.count < 3 && Date() < deadline { e.spin(0.05) }
+        XCTAssertEqual(e.controller.outline.map(\.title), ["A", "A1", "B"])
+        // A paragraph passing a heading moves that heading's line: the outline has it there at once.
+        e.caret(at("beta", e))
+        var stepped = false
+        e.event { stepped = e.tv.moveBlocks(.up) }
+        e.tv.finishOutlineMotion()
+        XCTAssertTrue(stepped)
+        XCTAssertEqual(e.text, "# A\n\nalpha\n\n## A1\n\ndeep\n\nbeta\n\n# B\n")
+        XCTAssertEqual(e.controller.outline.map(\.location), [0, 12, 31], "B's line is where it went")
+        XCTAssertEqual(rail.headings.map(\.location), [0, 12, 31])
+        undo(e)
+        e.spin(0.4)
+        XCTAssertEqual(e.text, md)
+        XCTAssertEqual(e.controller.outline.map(\.location), [0, 12, 25])
+        // A section carries its subheadings along.
+        e.caret(at("# B", e))
+        e.controller.updateCurrentHeading()
+        XCTAssertEqual(e.controller.currentHeading?.title, "B")
+        var moved = false
+        e.event { moved = e.tv.moveBlocks(.up) }
+        e.tv.finishOutlineMotion()
+        XCTAssertTrue(moved)
+        XCTAssertEqual(e.controller.outline.map(\.title), ["B", "A", "A1"], "the outline has them where they went")
+        XCTAssertEqual(e.controller.outline.map(\.location), [0, 11, 23])
+        XCTAssertEqual(rail.headings.map(\.title), ["B", "A", "A1"], "so does the rail")
+        XCTAssertEqual(rail.headings.map(\.location), [0, 11, 23])
+        XCTAssertEqual(e.controller.currentHeading?.title, "B", "the caret is under B still")
+        settle(e)
+        e.spin(0.4)
+        XCTAssertEqual(e.controller.outline.map(\.location), [0, 11, 23], "reading the page again agrees")
+        XCTAssertEqual(rail.headings.map(\.title), ["B", "A", "A1"])
     }
 }
