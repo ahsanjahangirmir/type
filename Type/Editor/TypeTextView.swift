@@ -1164,30 +1164,54 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         var above: [(width: Int, indent: String, item: Bool)] = []
         // Numbers count per level: a nested numbered item starts its own list.
         var levels: [(width: Int, next: Int)] = []
+        // Fenced code (a diagram's too) keeps its own indentation: its opening fence takes part as any
+        // line, and the lines in it move with it (the style's mark at the fence's depth, the code's own
+        // indentation after the mark), nothing in them read as a mark to take off.
+        var starts: [Int] = []
+        var p = lineRange.location
+        for l in lines { starts.append(p); p += (l as NSString).length + 1 }
+        let code = MarkdownStyler.scanBlocks(ns).code.filter { NSIntersectionRange($0, lineRange).length > 0 }
+        var fences: [Int: (old: String, new: String)] = [:]
+        func fence(_ at: Int) -> (old: String, new: String) {
+            if let f = fences[at] { return f }
+            let f = leading(ns.substring(with: ns.lineRange(for: NSRange(location: at, length: 0))))
+            return (f, f)
+        }
         var updated: [String] = []
         for (i, line) in lines.enumerated() {
             if blank(line) && lines.count > 1 { updated.append(line); continue }
             let indent = leading(line)
-            let w = width(indent)
-            while let last = above.last, last.width >= w { above.removeLast() }
-            let owner = above.last
-            if tableRows.contains(i) {
-                updated.append(line)
-                above.append((w, indent, false))
-                continue
-            }
-            // A nested line keeps its place (a list item or quote under its parent, or the text under it
-            // the style is taken off), unless what it sits under, styled along with it, is no longer a
-            // list item: then it goes to that line's depth. A heading, which can't be nested, goes to the margin.
-            var body = String(line.dropFirst(indent.count))
-            for r in [MDPattern.heading, MDPattern.quote, MDPattern.list] {
-                body = r.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: "")
-            }
             var keep = indent
-            if kind == .heading && !newPrefix.isEmpty && !allHave {
-                keep = ""
-            } else if let owner, !owner.item {
-                keep = owner.indent
+            var body: String
+            var depth: Int?
+            if let block = code.first(where: { NSLocationInRange(starts[i], $0) }), block.location != starts[i] {
+                let base = fence(block.location)
+                keep = base.new
+                body = String(line.dropFirst(line.hasPrefix(base.old) ? base.old.count : indent.count))
+            } else {
+                let w = width(indent)
+                while let last = above.last, last.width >= w { above.removeLast() }
+                let owner = above.last
+                if tableRows.contains(i) {
+                    updated.append(line)
+                    above.append((w, indent, false))
+                    continue
+                }
+                // A nested line keeps its place (a list item or quote under its parent, or the text under
+                // it the style is taken off), unless what it sits under, styled along with it, is no longer
+                // a list item: then it goes to that line's depth. A heading, which can't be nested, goes
+                // to the margin.
+                body = String(line.dropFirst(indent.count))
+                for r in [MDPattern.heading, MDPattern.quote, MDPattern.list] {
+                    body = r.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: "")
+                }
+                if kind == .heading && !newPrefix.isEmpty && !allHave {
+                    keep = ""
+                } else if let owner, !owner.item {
+                    keep = owner.indent
+                }
+                if code.contains(where: { $0.location == starts[i] }) { fences[starts[i]] = (indent, keep) }
+                depth = w
             }
             var prefix = allHave ? "" : newPrefix
             if kind == .numbered && !allHave {
@@ -1199,7 +1223,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             }
             let new = keep + prefix + body
             updated.append(new)
-            above.append((w, keep, isItem(new)))
+            if let depth { above.append((depth, keep, isItem(new))) }
         }
         let result = updated.joined(separator: "\n") + (trailingNewline ? "\n" : "")
         let caretDelta = (result as NSString).length - lineRange.length

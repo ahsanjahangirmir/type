@@ -651,6 +651,46 @@ final class LeftoverFixesTests: XCTestCase {
         XCTAssertEqual(deep.text, "Intro:\n  1. a\n    1. a1\n  2. b\n")
     }
 
+    /// The fourth review: fenced code keeps its own indentation under a line style; its lines move with
+    /// their fence, and nothing in them is taken for a mark.
+    func testALineStyleKeepsCodesOwnIndentation() {
+        let top = "```swift\nfunc f() {\n    return 1\n}\n# note\n- x\n```\n"
+        for (md, from, style, want) in [
+            (top, "```swift", "quote", "> ```swift\n> func f() {\n>     return 1\n> }\n> # note\n> - x\n> ```\n"),
+            (top, "```swift", "body", top),
+            ("- Config\n    ```yaml\n    server:\n      port: 80\n    ```\n", "    ```yaml", "quote",
+             "- Config\n    > ```yaml\n    > server:\n    >   port: 80\n    > ```\n"),
+        ] {
+            let e = editor(md)
+            defer { e.close() }
+            let start = e.index(of: from)
+            e.select(NSRange(location: start, length: (e.text as NSString).length - 1 - start))
+            e.event { style == "quote" ? e.controller.quote() : e.controller.heading(0) }
+            XCTAssertEqual(e.text, want, "\(style) on \(md.debugDescription)")
+        }
+    }
+
+    /// The fourth review: redo refolds on the next undo only an item it opened.
+    func testUndoAfterRedoLeavesAnItemOpenedBeforeTheRedo() {
+        let e = editor("- item\n    - child\n- next\n")
+        defer { e.close() }
+        e.tv.fold(0, animated: false)
+        e.spin(0.1)
+        e.caret(e.index(of: "item"))
+        slash(e, "hr")
+        e.spin(0.1)
+        e.undo.undo()
+        e.spin(0.1)
+        XCTAssertTrue(e.tv.isFolded(0))
+        e.tv.unfold(0, animated: false)
+        e.spin(0.1)
+        e.undo.redo()
+        e.spin(0.1)
+        e.undo.undo()
+        e.spin(0.1)
+        XCTAssertFalse(e.tv.isFolded(0), "open before the redo: open after its undo")
+    }
+
     // MARK: 4. Diagrams and images nested under an item
 
     private func waitForDiagrams(_ e: RegressionEditor) {

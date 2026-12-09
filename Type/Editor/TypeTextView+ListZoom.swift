@@ -440,10 +440,11 @@ extension TypeTextView {
         um.registerUndo(withTarget: self) { [weak um] tv in
             guard tv.undoManager === um, (tv.string as NSString).length == length else { return }
             if !tv.foldHidesZoom(anchor) { tv.restoreFolds([anchor], hidden: hidden.map { [anchor: $0] } ?? [:]) }
-            um?.registerUndo(withTarget: tv) { tv in
-                guard (tv.string as NSString).length == length else { return }
+            // Redo opens it only if it's folded then (and refolds on the next undo only what it opened).
+            um?.registerUndo(withTarget: tv) { [weak um] tv in
+                guard tv.undoManager === um, (tv.string as NSString).length == length, tv.isFolded(anchor) else { return }
+                tv.registerRefold(anchor, hidden: tv.outlining.hidden[anchor], length: length)
                 tv.unfold(anchor, animated: false)
-                tv.registerRefold(anchor, hidden: hidden, length: length)
             }
         }
     }
