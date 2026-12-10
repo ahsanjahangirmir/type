@@ -82,7 +82,7 @@ struct HeadingRail: View {
                         if !dragged, NSEvent.modifierFlags.contains(.option), let onZoom { onZoom(marks[i]) } else { onSelect(marks[i]) }
                     }
             )
-            .pointerStyle(.default)
+            .pointerStyle(.link)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Headings")
             .accessibilityValue(inView.min().map { marks[$0].title } ?? "")

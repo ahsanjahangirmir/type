@@ -306,7 +306,7 @@ final class TableTests: XCTestCase {
         XCTAssertEqual(e.tv.selectedRange().location, 6)
         e.tv.deleteBackward(nil)
         XCTAssertEqual(e.text, "| a | b |\n| --- | --- |\n| 1 | 2 |")
-        XCTAssertEqual(e.tv.selectedRange().location, 6, "Backspace at the start of a cell stays put")
+        XCTAssertEqual(e.tv.selectedRange().location, 3, "Backspace at the start of a cell steps back to the end of the one before")
     }
 }
 

@@ -85,12 +85,10 @@ extension TypeTextView {
         return true
     }
 
-    /// Pointer moved: the hand cursor over a link while ⌘ is held, and the hover preview.
+    /// Pointer moved: the page link's hover preview (the text view sets the hand while ⌘ is held).
     func pageLinkMouseMoved(_ event: NSEvent) {
         guard let handler = pageLinks else { return }
-        let link = pageLink(atPoint: convert(event.locationInWindow, from: nil))
-        if link != nil, event.modifierFlags.contains(.command) { NSCursor.pointingHand.set() }
-        handler.hoverPageLink(link)
+        handler.hoverPageLink(pageLink(atPoint: convert(event.locationInWindow, from: nil)))
     }
 
     /// Where `range` is drawn (its first line), in view coordinates.

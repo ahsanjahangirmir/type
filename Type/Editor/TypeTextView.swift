@@ -67,6 +67,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     private var fades: [(range: NSRange, start: CFTimeInterval)] = []
     private var fadeLink: CADisplayLink?
     static let fadeDuration: CFTimeInterval = 0.13
+    /// Checklist strikethroughs drawing in or out (see `StrikeReveal`).
+    var strikeReveals: [StrikeReveal] = []
+    var strikeLink: CADisplayLink?
     /// Formats to turn on (true) or off (false) for the next typed character;
     /// set by ⌘B, ⌘I… when nothing is selected, like a word processor.
     var pendingFormats: [InlineFormat: Bool] = [:]
@@ -76,6 +79,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     var rejoin: (closeStart: Int, markers: String, location: Int)?
     /// A selection made by Shift-Option-arrows, with the end it grows from.
     var wordSelection: (anchor: Int, range: NSRange)?
+    /// The fixed end of the selection, however it was made (a caret's place when a selection grows from
+    /// it, kept while the selection keeps it as one of its ends): its other end is the one that moves.
+    var selectionAnchor: Int?
     /// Where a deletion just happened, to drop spans left empty.
     var emptySpanCheck: Int?
     /// Markers the edited line showed before the edit (an increase afterwards is healed).
@@ -83,6 +89,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     var healingSuspended = false
     /// Programmatic edits (toolbar, slash menu, paste of Markdown) may create structure; typing and deleting may not.
     var programmaticDepth = 0
+    /// Where the board starts whose edit undo or redo is taking back (see `commitBoard`), so the
+    /// selection can be settled once it's done; and the selection and the text's length as it began.
+    var boardEditUndone: Int?
+    var selectionBeforeUndo: (range: NSRange, length: Int)?
     var userEditDepth = 0
     /// Set while paste, cut, Delete, a drop or an input method changes the text: like typing, they
     /// may not change part of what a fold, the zoom or a drawn block hides (see TypeTextView+Collapse).
@@ -90,6 +100,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Whether the edited line began with block syntax before the edit.
     var blockBaseline: Bool?
     private var stepDepth = 0
+    /// Set while ⌥-arrows move the caret a word (see TypeTextView+Navigation).
+    var wordStepDepth = 0
     /// While an edit is processed the page never gets shorter (see `holdHeight`).
     private var holdsHeight = false
     private var heldHeightRequest: CGFloat?
@@ -221,9 +233,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             heldHeightRequest = newSize.height
             newSize.height = max(newSize.height, frame.height)
         }
+        // A new width rewraps the text, moving the bullet a halo is around.
+        let widthChanged = newSize.width != frame.width
+        if widthChanged { dropBulletHover() }
         super.setFrameSize(newSize)
         caretOverlay.frame = bounds
         updateLayoutInsets()
+        if widthChanged, outlining.hoverAnchor != nil { columnMovedUnderFoldHover() }
         scheduleImageLayout(textChanged: false)
         scheduleCaretUpdate(animated: false)
     }
@@ -236,10 +252,39 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         installCaretOverlay()
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.scheduleCaretUpdate(animated: false) }
+                MainActor.assumeIsolated {
+                    self?.scheduleCaretUpdate(animated: false)
+                    // Pointer moves stop reaching the text while the window isn't key.
+                    if name == NSWindow.didResignKeyNotification { self?.setBulletHover(nil) }
+                }
+            })
+        }
+        for name in [NSNotification.Name.NSUndoManagerWillUndoChange, .NSUndoManagerWillRedoChange] {
+            windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, let undo = note.object as? UndoManager, undo === self.undoManager else { return }
+                    self.boardEditUndone = nil
+                    self.selectionBeforeUndo = (self.selectedRange(), (self.string as NSString).length)
+                }
+            })
+        }
+        for name in [NSNotification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+            // Undo and Redo put the caret where the text changed, which in a table can be after a row's
+            // last border: bring it into a cell so what's typed next lands in the table.
+            windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, let undo = note.object as? UndoManager, undo === self.undoManager else { return }
+                    self.snapCaretIntoTableCell()
+                    self.settleSelectionAfterBoardUndo()
+                }
             })
         }
         if let clip = enclosingScrollView?.contentView {
+            // Scrolling carries a bullet's halo away from the pointer.
+            clip.postsBoundsChangedNotifications = true
+            windowObservers.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.dropBulletHover() }
+            })
             // Typewriter padding depends on the visible height, which the text view's own size doesn't reflect.
             lastClipHeight = clip.bounds.height
             windowObservers.append(NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
@@ -296,23 +341,84 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area)
         trackingArea = area
     }
 
     override func mouseMoved(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        // Over a board its own views set the pointer (never the text I-beam).
-        if !isOverBoard(point) { super.mouseMoved(with: event) }
         // The chrome decides on screen coordinates, so forward every move.
         events?.textViewMouseMoved(self)
-        if isOverBoard(point) { pageLinks?.hoverPageLink(nil); return }
-        pageLinkMouseMoved(event)
-        if (event.modifierFlags.contains(.command) && link(at: point) != nil)
-            || taskBox(at: point) != nil || bulletAnchor(at: point) != nil {
-            NSCursor.pointingHand.set()
+        let point = convert(event.locationInWindow, from: nil)
+        // Under something drawn over the text (the format bar, a popover, the heading rail, a
+        // board or a block's own view), that sets the pointer: the text's I-beam would fight it.
+        guard ownsPointer(atWindowPoint: event.locationInWindow) else {
+            pageLinks?.hoverPageLink(nil)
+            setBulletHover(nil)
+            return
         }
+        pageLinkMouseMoved(event)
+        setBulletHover(bulletAnchor(at: point))
+        // The hand over what a click acts on; setting the I-beam first, then the hand, made it flicker.
+        if wantsPointingHand(at: point, modifiers: event.modifierFlags) {
+            NSCursor.pointingHand.set()
+        } else {
+            super.mouseMoved(with: event)
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        guard ownsPointer(atWindowPoint: event.locationInWindow) else { return }
+        if wantsPointingHand(at: convert(event.locationInWindow, from: nil), modifiers: event.modifierFlags) {
+            NSCursor.pointingHand.set()
+        } else {
+            super.cursorUpdate(with: event)
+        }
+    }
+
+    /// Pressing or letting go of ⌘ over a link changes the pointer at once, not on the next move.
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        guard let window, window.isKeyWindow else { return }
+        let inWindow = window.mouseLocationOutsideOfEventStream
+        let point = convert(inWindow, from: nil)
+        guard visibleRect.contains(point), ownsPointer(atWindowPoint: inWindow) else { return }
+        (wantsPointingHand(at: point, modifiers: event.modifierFlags) ? NSCursor.pointingHand : .iBeam).set()
+    }
+
+    /// The text's own tracking area's entering and leaving stay here: passed up the responder
+    /// chain they'd reach the SwiftUI view hosting the editor, which tracks its own hover.
+    override func mouseEntered(with event: NSEvent) {
+        guard event.trackingArea !== trackingArea else { return }
+        super.mouseEntered(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard event.trackingArea === trackingArea else { return super.mouseExited(with: event) }
+        setBulletHover(nil)
+        pageLinks?.hoverPageLink(nil)
+    }
+
+    /// Whether the text sets the pointer at `point` (window coordinates): false where a view drawn
+    /// over it is under the pointer instead (SwiftUI chrome above the editor, the fold chevron, an
+    /// image, diagram or board, the window's toolbar), since each of those shows its own.
+    func ownsPointer(atWindowPoint point: NSPoint) -> Bool {
+        guard let window, let content = window.contentView else { return true }
+        let local = convert(point, from: nil)
+        if isOverBoard(local) { return false }
+        // From the window's frame view, so the toolbar and title bar (above the content, which the
+        // page scrolls under) count as covering it.
+        let root = content.superview ?? content
+        guard let hit = root.hitTest(root.superview?.convert(point, from: nil) ?? point) else { return false }
+        return hit === self
+    }
+
+    /// The hand over what a click acts on rather than places the caret: a checkbox, a bullet, a
+    /// folded line's capsule, and a link or page link with ⌘ held.
+    func wantsPointingHand(at point: NSPoint, modifiers: NSEvent.ModifierFlags) -> Bool {
+        if taskBox(at: point) != nil || bulletAnchor(at: point) != nil || isOverFoldCapsule(point) { return true }
+        guard modifiers.contains(.command) else { return false }
+        return link(at: point) != nil || pageLink(atPoint: point) != nil
     }
 
     override func resetCursorRects() {
@@ -349,6 +455,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if events?.textView(self, handleSlashCommand: selector) == true { return }
         if pageLinks?.handlePageLinkKey(selector) == true { return }
         if selector == #selector(cancelOperation(_:)), stepOutOfZoom() { return }
+        if selector == #selector(insertNewline(_:)), newlineAfterFold() { return }
         if selector == #selector(insertNewline(_:)), newlineAfterSelectedDiagram() { return }
         if selector == #selector(insertNewline(_:)), newlineAfterSelectedAtomicLine() { return }
         if selector == #selector(insertNewline(_:)), newlineBeforeAtomicLine() { return }
@@ -356,13 +463,21 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if selector == #selector(insertNewline(_:)), newlineBeforeHeading() { return }
         if selector == #selector(insertNewline(_:)), newlineInLinkLabel() { return }
         if selector == #selector(insertNewline(_:)), newlineInComment() { return }
+        if selector == #selector(insertNewline(_:)), newlineInNestedCode() { return }
         if selector == #selector(insertTab(_:)), moveToTableCell(forward: true) { return }
         if selector == #selector(insertBacktab(_:)), moveToTableCell(forward: false) { return }
+        if selector == #selector(insertTab(_:)), indentInZoomedItem(outdent: false) { return }
+        if selector == #selector(insertBacktab(_:)), indentInZoomedItem(outdent: true) { return }
         if selector == #selector(insertNewline(_:)), breakLineOutsideSpans(continuingList: { [self] closers, openers in
-            config?.continueLists == true && continueListOnNewline(closers: closers, openers: openers)
+            newlineInZoomedItem(openers: openers)
+                || config?.continueLists == true && continueListOnNewline(closers: closers, openers: openers) || continueNoteOnNewline(openers: openers)
         }) { return }
+        if selector == #selector(insertNewline(_:)), newlineInZoomedItem() { return }
         if selector == #selector(insertNewline(_:)), config?.continueLists == true, continueListOnNewline() { return }
-        if selector == #selector(insertTab(_:)), indentListItem(outdent: false) { return }
+        if selector == #selector(insertNewline(_:)), continueNoteOnNewline() { return }
+        if selector == #selector(insertTab(_:)) || selector == #selector(insertBacktab(_:)),
+           indentFoldedItems(outdent: selector == #selector(insertBacktab(_:))) { return }
+        if selector == #selector(insertTab(_:)), indentListItem(outdent: false) { openFoldsTakingInSelectedLines(); return }
         if selector == #selector(insertBacktab(_:)), indentListItem(outdent: true) { return }
         super.doCommand(by: selector)
     }
@@ -372,6 +487,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         defer { userEditDepth -= 1 }
         let typed = (string as? String) ?? (string as? NSAttributedString)?.string ?? ""
         if interceptsFormatMenuInput(typed, replacementRange: replacementRange) { return }
+        if config != nil, replacementRange.location == NSNotFound, !hasMarkedText() { snapCaretIntoTableCell() }
         if config != nil, !typed.isEmpty, hasMarkedText() {
             // A dead key or input method commits here: its punctuation is literal like any typed character.
             let marked = markedRange()
@@ -483,7 +599,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
         commit(literal, replacing: replacementRange.location != NSNotFound ? replacementRange : selectedRange())
 
-        if typed == "/" && linePrefix.trimmingCharacters(in: .whitespaces).isEmpty && !inCode {
+        // The slash menu opens at a line's start, or at the start of a list item's text (its blocks then go under the item).
+        let prefixLength = (linePrefix as NSString).length
+        let atItemText = MDPattern.list.firstMatch(in: linePrefix, range: NSRange(location: 0, length: prefixLength))?.range.length == prefixLength
+        if typed == "/" && (linePrefix.trimmingCharacters(in: .whitespaces).isEmpty || atItemText) && !inCode {
             events?.textView(self, didBeginSlashAt: loc)
         }
     }
@@ -544,35 +663,191 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         return true
     }
 
+    /// A line Tab or Shift-Tab moves: its leading blanks, and the blanks that take their place.
+    struct LineIndent {
+        var blanks: NSRange
+        var new: String
+    }
+
+    /// What Tab / Shift-Tab does to the selected lines (see `indentListItem`), and the stretch it
+    /// reaches over: the selected lines through all the items in them carry (`carried` says where an
+    /// item's carried lines end, given where its line starts).
+    ///
+    /// A list item moves a level out to its parent's column, never further out than the lines under
+    /// the item zoomed into; or a level in, under the item before it at the same level, at the column
+    /// that item's children have, or with none, one level deeper than it, nested as the list already
+    /// nests (four spaces when it doesn't yet). With nothing before it, it goes a level deeper where
+    /// it is. A selected item whose previous sibling moves too stays that item's sibling. What an
+    /// item carries moves with it by as much, so its children keep their depth under it. A line
+    /// written under an item moves from the start of its text or in a selection: in by four spaces,
+    /// or out by four (a tab, two), no further out than the item it is under.
+    ///
+    /// Nil when a selected line is neither an item nor a line written under one.
+    func listIndentPlan(outdent: Bool, carried: (Int) -> Int?) -> (span: NSRange, lines: [LineIndent])? {
+        let ns = string as NSString
+        let sel = selectedRange()
+        let selected = ns.lineRange(for: sel)
+        guard selected.length > 0 else { return nil }
+        let map = blockMap
+        let zoom = listZoomStyle()
+        func blanks(of line: NSRange) -> String {
+            ns.substring(with: NSRange(location: line.location, length: MarkdownStyler.leadingBlanks(ns, line).chars))
+        }
+        /// The blanks of the least indented line under item `j`, if it has any.
+        func childBlanks(of j: Int) -> String? {
+            let children = map.items[j].children
+            var least: (columns: Int, blanks: String)?
+            var at = children.location
+            while at < NSMaxRange(children) {
+                let line = ns.lineRange(for: NSRange(location: at, length: 0))
+                at = NSMaxRange(line)
+                let lead = MarkdownStyler.leadingBlanks(ns, line)
+                guard !lead.blank, lead.columns < (least?.columns ?? .max) else { continue }
+                least = (lead.columns, ns.substring(with: NSRange(location: line.location, length: lead.chars)))
+            }
+            return least?.blanks
+        }
+        /// What nests `inner` (blanks) a level deeper than `outer`.
+        func step(from outer: String, to inner: String) -> String {
+            inner.hasPrefix(outer) && inner.count > outer.count ? String(inner.dropFirst(outer.count))
+                : String(repeating: " ", count: max(1, Self.columns(of: inner) - Self.columns(of: outer)))
+        }
+        /// How the list of item `j` nests a level: as `j` is nested in its parent, or its children in it,
+        /// or the nearest item of its list nested in another; four spaces when nothing there is nested.
+        func nesting(_ j: Int) -> String {
+            let own = blanks(of: map.items[j].line)
+            if let p = map.items[j].parent { return step(from: blanks(of: map.items[p].line), to: own) }
+            if let child = childBlanks(of: j) { return step(from: own, to: child) }
+            let list = map.items[j].list
+            if let k = map.items.indices.filter({ map.items[$0].list == list && map.items[$0].parent != nil }).min(by: { abs($0 - j) < abs($1 - j) }),
+               let p = map.items[k].parent {
+                return step(from: blanks(of: map.items[p].line), to: blanks(of: map.items[k].line))
+            }
+            return "    "
+        }
+        var plan: [LineIndent] = []
+        var indented: [Int: String] = [:]   // the blanks each item Tab moves takes, by its index
+        var end = NSMaxRange(selected)
+        var carrying: (end: Int, old: String, new: String)?
+        var location = selected.location
+        while location < end {
+            let line = ns.lineRange(for: NSRange(location: location, length: 0))
+            location = NSMaxRange(line)
+            let lead = MarkdownStyler.leadingBlanks(ns, line)
+            let old = ns.substring(with: NSRange(location: line.location, length: lead.chars))
+            if let c = carrying, line.location < c.end {
+                // Under an item that moves: by as much, a blank line left as it is.
+                guard !lead.blank else { continue }
+                let new = Self.blanks(old, carriedFrom: c.old, to: c.new)
+                if new != old { plan.append(LineIndent(blanks: NSRange(location: line.location, length: lead.chars), new: new)) }
+                continue
+            }
+            carrying = nil
+            // An empty line in a selection stays as it is.
+            if line.length == 0 || ns.character(at: line.location) == 10 { continue }
+            let raw = ns.substring(with: line)
+            let isItem = MDPattern.list.firstMatch(in: raw, range: NSRange(location: 0, length: line.length)) != nil
+            // A line under an item: from the start of its text (further in, Tab is a tab), or selected.
+            guard isItem || isNoteLine(line) && (sel.length > 0 || sel.location <= line.location + lead.chars) else { return nil }
+            var new: String
+            if isItem, let i = map.itemIndex(at: line.location) {
+                if outdent {
+                    new = map.items[i].parent.map { blanks(of: map.items[$0].line) } ?? ""
+                } else {
+                    let siblings = map.siblings(of: i)
+                    if let k = siblings.firstIndex(of: i), k > 0 {
+                        let before = siblings[k - 1]
+                        new = indented[before] ?? childBlanks(of: before) ?? blanks(of: map.items[before].line) + nesting(before)
+                    } else {
+                        new = old + nesting(i)
+                    }
+                    indented[i] = new
+                }
+            } else if outdent {
+                // A line under an item (or a list line in code): out a level, no further than the item it is under.
+                let cut = old.hasPrefix("    ") || old.hasPrefix("\t") ? 4 : old.hasPrefix("  ") ? 2 : 0
+                new = Self.dropping(cut, columnsFrom: old)
+                if let i = map.itemIndex(containing: line.location), map.items[i].line.location != line.location,
+                   Self.columns(of: new) <= map.items[i].indent {
+                    new = blanks(of: map.items[i].line)
+                }
+            } else {
+                new = old + "    "
+            }
+            // Never out of the item zoomed into.
+            if outdent, let z = zoom, z.holds(line.location), Self.columns(of: new) < z.columns {
+                new = lead.columns <= z.columns ? old : zoomIndent(z, in: ns)
+            }
+            if new != old { plan.append(LineIndent(blanks: NSRange(location: line.location, length: lead.chars), new: new)) }
+            if isItem, let stop = carried(line.location) {
+                carrying = (stop, old, new)
+                end = max(end, stop)
+            }
+        }
+        return (NSRange(location: selected.location, length: end - selected.location), plan)
+    }
+
+    /// The blanks `blanks` of a line an item carries become, when the item's own go from `old` to `new`:
+    /// the same change, so the line keeps its depth under the item.
+    static func blanks(_ blanks: String, carriedFrom old: String, to new: String) -> String {
+        if blanks.hasPrefix(old) { return new + blanks.dropFirst(old.count) }
+        let delta = columns(of: new) - columns(of: old)
+        return delta >= 0 ? String(repeating: " ", count: delta) + blanks : dropping(-delta, columnsFrom: blanks)
+    }
+
+    /// `blanks` without its first `columns` columns (a tab counts four; one cut through keeps the rest as spaces).
+    static func dropping(_ columns: Int, columnsFrom blanks: String) -> String {
+        var left = columns
+        var rest = Substring(blanks)
+        while left > 0, let c = rest.first {
+            left -= c == "\t" ? 4 : 1
+            rest = rest.dropFirst()
+        }
+        return String(repeating: " ", count: max(0, -left)) + rest
+    }
+
+    /// Tab / Shift-Tab on list items: each moves a level in or out and takes the lines nested under
+    /// it along (its children and the lines written under it), so the outline keeps its shape; with
+    /// several items selected each line still moves once. A line written under an item (its
+    /// indentation hidden) moves a level too, from the start of its text or in a selection. False
+    /// when a selected line is neither. (See `listIndentPlan` for where each goes.)
     private func indentListItem(outdent: Bool) -> Bool {
         let ns = string as NSString
         let sel = selectedRange()
         let lineRange = ns.lineRange(for: sel)
-        let lines = ns.substring(with: lineRange)
-        guard lines.split(separator: "\n").allSatisfy({ MDPattern.list.firstMatch(in: String($0), range: NSRange(location: 0, length: ($0 as Substring).utf16.count)) != nil }), !lines.isEmpty else { return false }
-        var changed: [String] = []
-        for raw in lines.components(separatedBy: "\n") {
-            if raw.isEmpty { changed.append(raw); continue }
-            if outdent {
-                if raw.hasPrefix("    ") { changed.append(String(raw.dropFirst(4))) }
-                else if raw.hasPrefix("\t") { changed.append(String(raw.dropFirst())) }
-                else if raw.hasPrefix("  ") { changed.append(String(raw.dropFirst(2))) }
-                else { changed.append(raw) }
-            } else {
-                changed.append("    " + raw)
-            }
+        guard lineRange.length > 0 else { return false }
+        let map = blockMap
+        guard let plan = listIndentPlan(outdent: outdent, carried: { start in
+            map.itemIndex(at: start).flatMap { map.items[$0].children.length > 0 ? NSMaxRange(map.items[$0].range) : nil }
+        }) else { return false }
+        // Each changed line's leading blanks: where they are and what replaces them.
+        let edits = plan.lines.map { (range: $0.blanks, text: $0.new) }
+        guard !edits.isEmpty else { return true }
+        let span = plan.span
+        let result = NSMutableString(string: ns.substring(with: span))
+        for edit in edits.reversed() {
+            result.replaceCharacters(in: NSRange(location: edit.range.location - span.location, length: edit.range.length), with: edit.text)
         }
-        let result = changed.joined(separator: "\n")
-        let delta = (result as NSString).length - lineRange.length
-        replace(lineRange, with: result, caret: nil)
-        setSelectedRange(sel.length == 0 ? NSRange(location: max(lineRange.location, sel.location + (outdent ? delta : 4)), length: 0) : NSRange(location: lineRange.location, length: (result as NSString).length))
-        renumberListLevels(around: lineRange.location, moved: NSRange(location: lineRange.location, length: (result as NSString).length))
+        /// Where `p` goes: with its line's text (in its blanks, to the start of what's left of them).
+        /// The end of the selected lines is the start of the next: it moves only with the lines before it.
+        func moved(_ p: Int, end: Bool = false) -> Int {
+            var shift = 0
+            for edit in edits where edit.range.location < p || !end && edit.range.location == p {
+                if p < NSMaxRange(edit.range) { return edit.range.location + shift }
+                shift += (edit.text as NSString).length - edit.range.length
+            }
+            return p + shift
+        }
+        replace(span, with: result as String, caret: nil)
+        let selected = NSRange(location: lineRange.location, length: moved(NSMaxRange(lineRange), end: true) - lineRange.location)
+        setSelectedRange(sel.length == 0 ? NSRange(location: max(lineRange.location, moved(sel.location)), length: 0) : selected)
+        renumberListLevels(around: lineRange.location, moved: selected)
         return true
     }
 
     /// Renumbers every ordered level of the list around `location` so each counts on from its first
     /// item. An item in `moved` (just indented or outdented) that starts a level counts from 1.
-    private func renumberListLevels(around location: Int, moved: NSRange) {
+    func renumberListLevels(around location: Int, moved: NSRange) {
         let ns = string as NSString
         func item(_ r: NSRange) -> NSTextCheckingResult? {
             let text = ns.substring(with: r)
@@ -825,6 +1100,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// (used to break a line between two touching spans).
     func placeCaretExactly(_ location: Int) {
         super.setSelectedRanges([NSValue(range: NSRange(location: location, length: 0))], affinity: .downstream, stillSelecting: false)
+        selectionAnchor = location
     }
 
     /// Where to type so new text falls outside `format`'s span around the caret.
@@ -860,27 +1136,126 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         var lines = block.components(separatedBy: "\n")
         let trailingNewline = block.hasSuffix("\n")
         if trailingNewline { lines.removeLast() }
+        // A table's rows keep no heading, list or quote prefix (one would break the table up): they stay as they are.
+        var tableRows = Set<Int>()
+        var at = lineRange.location
+        for (i, line) in lines.enumerated() {
+            if let s = textStorage, at < s.length, s.attribute(.typeTable, at: at, effectiveRange: nil) != nil { tableRows.insert(i) }
+            at += (line as NSString).length + 1
+        }
+        guard tableRows.count < lines.count else { NSSound.beep(); return }
 
+        func blank(_ s: String) -> Bool { s.trimmingCharacters(in: .whitespaces).isEmpty }
+        func leading(_ s: String) -> String { String(s.prefix { $0 == " " || $0 == "\t" }) }
+        func width(_ s: String) -> Int { s.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) } }
+        func isItem(_ s: String) -> Bool { MDPattern.list.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil }
         let pattern: NSRegularExpression = switch kind {
         case .heading: MDPattern.heading
         case .quote: MDPattern.quote
         case .list, .task, .numbered: MDPattern.list
         }
-        let allHave = lines.allSatisfy { line in
+        // Every line has the style (blank lines among others aside): it comes off. A quote is a quote at any depth.
+        let allHave = lines.enumerated().allSatisfy { i, line in
+            guard !tableRows.contains(i), !(lines.count > 1 && blank(line)) else { return true }
             guard let m = pattern.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) else { return false }
-            return (line as NSString).substring(with: m.range).trimmingCharacters(in: .whitespaces) == newPrefix.trimmingCharacters(in: .whitespaces) || kind == .numbered && (line as NSString).substring(with: m.range(at: 2)).last == "."
+            return kind == .quote || (line as NSString).substring(with: m.range).trimmingCharacters(in: .whitespaces) == newPrefix.trimmingCharacters(in: .whitespaces) || kind == .numbered && (line as NSString).substring(with: m.range(at: 2)).last == "."
         }
-        var n = 1
-        let updated = lines.map { line -> String in
-            var body = line
-            for r in [MDPattern.heading, MDPattern.quote, MDPattern.list] {
-                body = r.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: "")
+        // The selected lines so far that a later one could sit under (each less deep than the next, as
+        // they were), with what each is now: its indent and whether it's a list item.
+        var above: [(width: Int, indent: String, item: Bool)] = []
+        // Numbers count per level: a nested numbered item starts its own list.
+        var levels: [(width: Int, next: Int)] = []
+        // Fenced code (a diagram's too) keeps its own indentation: its opening fence takes part as any
+        // line, and the lines in it move with it (the style's mark at the fence's depth, the code's own
+        // indentation after the mark), nothing in them read as a mark to take off. Code the style is on
+        // (its fence no longer reads as one) is found with the style's own mark off each line, once.
+        var starts: [Int] = []
+        var p = lineRange.location
+        for l in lines { starts.append(p); p += (l as NSString).length + 1 }
+        let code = MarkdownStyler.scanBlocks(ns).code.filter { NSIntersectionRange($0, lineRange).length > 0 }
+        var unmarked = lines
+        var styledCode = [Int?](repeating: nil, count: lines.count)
+        if allHave {
+            let (own, template): (String, String) = switch kind {
+            case .heading: (#"^#{1,6}[ \t]?"#, "")
+            case .quote: (#"^([ \t]*)>[ \t]?"#, "$1")
+            case .task: (#"^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]?"#, "$1")
+            case .list, .numbered: (#"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]?"#, "$1")
             }
-            if allHave || (line.trimmingCharacters(in: .whitespaces).isEmpty && lines.count > 1) { return body }
-            defer { n += 1 }
-            return (kind == .numbered ? "\(n). " : newPrefix) + body
+            let mark = try! NSRegularExpression(pattern: own)
+            unmarked = lines.map { mark.stringByReplacingMatches(in: $0, range: NSRange(location: 0, length: ($0 as NSString).length), withTemplate: template) }
+            var open: (index: Int, run: String)?
+            for (i, u) in unmarked.enumerated() where !tableRows.contains(i) {
+                let t = u.trimmingCharacters(in: .whitespaces)
+                if let o = open {
+                    styledCode[i] = o.index
+                    if t == o.run { open = nil }
+                } else if let r = t.range(of: #"^(`{3,}|~{3,})"#, options: .regularExpression) {
+                    open = (i, String(t[r]))
+                }
+            }
+        }
+        var fences: [Int: (old: String, new: String)] = [:]
+        func fence(_ at: Int) -> (old: String, new: String) {
+            if let f = fences[at] { return f }
+            let f = leading(ns.substring(with: ns.lineRange(for: NSRange(location: at, length: 0))))
+            return (f, f)
+        }
+        var touchesCode = false
+        var updated: [String] = []
+        for (i, line) in lines.enumerated() {
+            if blank(line) && lines.count > 1 { updated.append(line); continue }
+            let indent = leading(line)
+            var keep = indent
+            var body: String
+            var depth: Int?
+            let pageCode = code.first { NSLocationInRange(starts[i], $0) && $0.location != starts[i] }
+            if styledCode[i] != nil || pageCode != nil {
+                let base = styledCode[i].map { fence(starts[$0]) } ?? fence(pageCode!.location)
+                keep = base.new
+                // Taking a style off takes off its own mark, once, and nothing else of the code's.
+                body = Self.dropColumns(width(base.old), from: allHave ? unmarked[i] : line)
+                touchesCode = true
+            } else {
+                let w = width(indent)
+                while let last = above.last, last.width >= w { above.removeLast() }
+                let owner = above.last
+                if tableRows.contains(i) {
+                    updated.append(line)
+                    above.append((w, indent, false))
+                    continue
+                }
+                // A nested line keeps its place (a list item or quote under its parent, or the text under
+                // it the style is taken off), unless what it sits under, styled along with it, is no longer
+                // a list item: then it goes to that line's depth. A heading, which can't be nested, goes
+                // to the margin.
+                body = String(line.dropFirst(indent.count))
+                for r in [MDPattern.heading, MDPattern.quote, MDPattern.list] {
+                    body = r.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: "")
+                }
+                if kind == .heading && !newPrefix.isEmpty && !allHave {
+                    keep = ""
+                } else if let owner, !owner.item {
+                    keep = owner.indent
+                }
+                fences[starts[i]] = (indent, keep)
+                depth = w
+            }
+            var prefix = allHave ? "" : newPrefix
+            if kind == .numbered && !allHave {
+                let k = width(keep)
+                while let last = levels.last, last.width > k { levels.removeLast() }
+                if levels.last?.width != k { levels.append((k, 1)) }
+                prefix = "\(levels[levels.count - 1].next). "
+                levels[levels.count - 1].next += 1
+            }
+            let new = keep + prefix + body
+            updated.append(new)
+            if let depth { above.append((depth, keep, isItem(new))) }
         }
         let result = updated.joined(separator: "\n") + (trailingNewline ? "\n" : "")
+        // Nothing to do (code, whose marks aren't styles, asked to lose one): say so.
+        if touchesCode && result == block { NSSound.beep(); return }
         let caretDelta = (result as NSString).length - lineRange.length
         replace(lineRange, with: result, caret: nil)
         if sel.length == 0 {
@@ -894,12 +1269,20 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     func insertSnippet(_ snippet: String, caretOffset: Int? = nil, at range: NSRange? = nil) {
         let r = range ?? selectedRange()
+        if snippet.contains("\n") {
+            // A block can't go in a table (it would split the row, so the table): it goes after it.
+            if insertBlockAfterTable(snippet, caret: caretOffset, for: r) { return }
+            // Nor in a list item's line (it would end the item there): it goes under the item, nested.
+            if insertBlockUnderItem(snippet, caret: caretOffset, replacing: r) { return }
+        }
         let ns = string as NSString
         var text = snippet
-        // Block snippets start on their own line.
+        var offset = caretOffset ?? (snippet as NSString).length
+        // Block snippets start on their own line (as drawn: after indentation that is hidden is the start).
         if snippet.hasPrefix("\n") == false, snippet.contains("\n"), r.location > 0,
-           ns.character(at: r.location - 1) != 10 { text = "\n" + text }
-        let offset = (caretOffset ?? (snippet as NSString).length) + ((text as NSString).length - (snippet as NSString).length)
+           ns.character(at: r.location - 1) != 10, !startsDrawnLine(r.location) { text = "\n" + text; offset += 1 }
+        // Where the line's indentation is hidden (in a zoomed item, under an item), the block stays there whole.
+        (text, offset) = indentedTemplate(text, at: r.location, caret: offset)
         replace(r, with: text, caret: r.location + offset)
     }
 
@@ -934,7 +1317,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         // A click on a bullet zooms into its item, the way a section is zoomed into; a drag from it
         // selects as usual.
         if let anchor = bulletZoomAnchor(for: event) {
-            guard mouseStaysPut(after: event) else { return super.mouseDown(with: event) }
+            if outlining.bulletHoverAnchor != anchor { setBulletHover(anchor) }
+            pressBullet(true)
+            guard mouseStaysPut(after: event) else {
+                setBulletHover(nil)
+                return super.mouseDown(with: event)
+            }
+            pressBullet(false)
             window?.makeFirstResponder(self)
             if !zoom(into: anchor) { setSelectedRange(NSRange(location: characterIndexForInsertion(at: point), length: 0)) }
             return
@@ -945,7 +1334,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
     /// Location of the checklist box character under `point`, if any.
     private func taskBox(at point: NSPoint) -> Int? {
         guard let storage = textStorage else { return nil }
-        for (range, _) in attributeRuns(.typeTaskBox, in: visibleCharacterRange()) {
+        // Not a box folded away: its rect sits over the folded line.
+        for (range, _) in attributeRuns(.typeTaskBox, in: visibleCharacterRange()) where !isCollapsed(range.location) {
             let rect = checkboxRect(forCharacterAt: range.location).insetBy(dx: -4, dy: -4)
             if rect.contains(point), range.location < storage.length { return range.location }
         }
@@ -957,8 +1347,10 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         guard boxMid > 0, boxMid + 1 < ns.length else { return }
         let current = ns.substring(with: NSRange(location: boxMid, length: 1))
         let caret = selectedRange()
-        replace(NSRange(location: boxMid, length: 1), with: current.lowercased() == "x" ? " " : "x", caret: nil)
+        let ticking = current.lowercased() != "x"
+        replace(NSRange(location: boxMid, length: 1), with: ticking ? "x" : " ", caret: nil)
         setSelectedRange(caret)
+        revealStrike(forTaskAt: boxMid, striking: ticking)
     }
 
     // MARK: Hidden syntax (glyph generation)
@@ -1007,12 +1399,23 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         return action
     }
 
-    /// A collapsed line (see TypeTextView+Collapse) takes no room.
+    /// A collapsed line (see TypeTextView+Collapse) takes no room; the first line a zoom shows has none above it.
     func layoutManager(_ layoutManager: NSLayoutManager, shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
                        lineFragmentUsedRect: UnsafeMutablePointer<NSRect>, baselineOffset: UnsafeMutablePointer<CGFloat>,
                        in textContainer: NSTextContainer, forGlyphRange glyphRange: NSRange) -> Bool {
         guard glyphRange.length > 0 else { return false }
         let chars = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        if chars.location == outlining.zoom?.location, chars.location > 0 {
+            // The first line a zoom shows tops the page: no paragraph spacing above it. (TextKit leaves
+            // it out after the collapsed lines at first, but adds it when it lays the page out again, as
+            // when the window is resized, and the title would drop.)
+            let above = lineFragmentUsedRect.pointee.minY - lineFragmentRect.pointee.minY
+            guard above > 0 else { return false }
+            lineFragmentRect.pointee.size.height -= above
+            lineFragmentUsedRect.pointee.origin.y -= above
+            baselineOffset.pointee -= above
+            return true
+        }
         guard chars.length > 0, isCollapsed(chars.location), isCollapsed(NSMaxRange(chars) - 1) else { return false }
         lineFragmentRect.pointee.size.height = 0
         lineFragmentUsedRect.pointee.size.height = 0
@@ -1047,6 +1450,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let whole = expandedOverAtomicLines(r)
             if whole != r { ranges = [NSValue(range: whole)] }
         }
+        if isNavigating, isKeyboardEvent, !outlining.hidden.isEmpty, let whole = selectionOverFolds(ranges.map(\.rangeValue), from: selectedRange()) {
+            ranges = [NSValue(range: whole)]
+        }
         if ranges.count == 1, let r = ranges.first?.rangeValue, r.length == 0, r.location <= (string as NSString).length {
             let old = selectedRange().location
             // Staying put at the very start keeps the caret above a top image (Left or Up there).
@@ -1071,7 +1477,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             var loc = r.location
             let ns = string as NSString
             let lineStart = ns.lineRange(for: NSRange(location: min(loc, ns.length), length: 0)).location
-            if isHiddenPrefix(loc) && (loc == lineStart || !isHiddenPrefix(loc - 1)) {
+            // (Left onto a one-character prefix, as a tab nesting a line under a list item, goes on
+            // to the line above, below.)
+            if isHiddenPrefix(loc) && (loc == lineStart || !isHiddenPrefix(loc - 1)) && !(steppingByCharacter && loc < old) {
                 // Never type in front of a hidden heading / quote / checklist prefix.
                 while isHiddenPrefix(loc) { loc += 1 }
             } else if isHidden(loc) && isHidden(loc - 1) {
@@ -1079,11 +1487,15 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             }
             if isNavigating, loc <= ns.length {
                 // Never in front of a bullet, number, checkbox or heading mark: the caret starts at the text.
-                // Moving left from there goes on to the end of the line above.
+                // Stepping back from there (a character or a word) goes on to the end of the line above;
+                // anything else (Home, ⌘←, a click) stays at the text.
                 let line = contentLineRange(at: loc)
                 let textStart = blockPrefixEnd(of: line)
                 if loc >= line.location, loc < textStart {
-                    loc = old == textStart && loc < old && line.location > 0 ? line.location - 1 : textStart
+                    let steppingBack = steppingByCharacter || wordStepDepth > 0
+                    loc = old == textStart && loc < old && line.location > 0 && steppingBack ? line.location - 1 : textStart
+                    // The line above may be folded away: the end of the line shown above it.
+                    for _ in 0..<8 where loc < line.location && isCollapsed(loc) { loc = snapOutOfCollapsedLines(loc, forward: false) }
                 }
             }
             if loc != r.location { ranges = [NSValue(range: NSRange(location: loc, length: 0))] }
@@ -1100,7 +1512,20 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if ranges.count == 1, let r = ranges.first?.rangeValue, let fixed = keepingEscapesWhole(r, movingForward: r.location >= selectedRange().location), fixed != r {
             ranges = [NSValue(range: fixed)]
         }
+        let before = selectedRange()
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        let now = selectedRange()
+        if now.length == 0 {
+            selectionAnchor = now.location
+        } else if let a = selectionAnchor, a == now.location || a == NSMaxRange(now) {
+            // Still one of its ends: grown or shrunk from the other.
+        } else {
+            // Otherwise the end it shares with what it was (a word or line selection dragged, a
+            // Shift-click before it): from a caret, the caret's place; neither, its start.
+            let end = NSMaxRange(now)
+            let endStayed = before.length == 0 ? end == before.location : end == NSMaxRange(before) && now.location != before.location
+            selectionAnchor = endStayed ? end : now.location
+        }
         // Type in the styling of the drawn text before the caret (AppKit may use the hidden marker's, or the body's).
         if !stillSelecting, ranges.count == 1, ranges[0].rangeValue.length == 0 { refreshTypingAttributes() }
         if let r = ranges.first?.rangeValue, r.length > 0 || r.location != pendingFormatLocation { pendingFormats = [:] }
@@ -1270,6 +1695,41 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         return true
     }
 
+    /// The end of the hidden indentation that nests a code line under a list item (or in a zoomed
+    /// item), or nil for a code line without one (or a line that isn't code).
+    private func nestedCodeTextStart(_ line: NSRange) -> Int? {
+        guard let s = textStorage, line.length > 0, line.location < s.length,
+              s.attribute(.typeCodeBlock, at: line.location, effectiveRange: nil) != nil,
+              s.attribute(.typeAtomic, at: line.location, effectiveRange: nil) == nil else { return nil }
+        let ns = string as NSString
+        var end = line.location
+        while end < NSMaxRange(line), isHiddenPrefix(end), ns.character(at: end) == 32 || ns.character(at: end) == 9 { end += 1 }
+        return end > line.location ? end : nil
+    }
+
+    /// Backspace just after the hidden indentation of a nested code line: as at the start of a code
+    /// line on the page. The line joins the one above (the indentation goes with the line break),
+    /// or, after the opening fence, the block's own rules apply.
+    private func backspaceInNestedCode(at location: Int) -> Bool {
+        let line = contentLineRange(at: location)
+        guard line.location > 0, nestedCodeTextStart(line) == location else { return false }
+        if backspaceAfterAtomicLine(at: line.location) { return true }
+        replace(NSRange(location: line.location - 1, length: location - line.location + 1), with: "", caret: line.location - 1)
+        return true
+    }
+
+    /// Return on a nested code line: the new line takes the hidden indentation that nests it, so it
+    /// stays in the block, under the item.
+    func newlineInNestedCode() -> Bool {
+        guard !hasMarkedText() else { return false }
+        let sel = selectedRange()
+        let line = contentLineRange(at: sel.location)
+        guard NSMaxRange(sel) <= NSMaxRange(line), let textStart = nestedCodeTextStart(line), sel.location >= textStart else { return false }
+        let indent = (string as NSString).substring(with: NSRange(location: line.location, length: textStart - line.location))
+        replace(sel, with: "\n" + indent, caret: sel.location + 1 + (indent as NSString).length)
+        return true
+    }
+
     /// Backspace at the start of a code block's first line: an empty block goes, leaving an empty
     /// line in its place; otherwise the whole block is selected, so a second Backspace deletes it.
     /// (An empty first line with more code below just goes, as usual.)
@@ -1354,6 +1814,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if deleteSelectedAtomicLine(sel) { return }
         if deleteKeepingTables(sel) { return }
         if sel.length > 0, needsVisibleDeletion(sel) { deleteVisible(sel); return }
+        if sel.length == 0, backspaceInNestedCode(at: sel.location) { return }
+        if sel.length == 0, backspaceInZoom(at: sel.location) { return }
         if sel.length == 0, removeLinePrefix(at: sel.location) { return }
         if sel.length == 0, backspaceInComment(at: sel.location) { return }
         if sel.length == 0, backspaceAfterBoard(at: sel.location) { return }
@@ -1361,7 +1823,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         if sel.length == 0, backspaceOnBlankLineBelowHiddenLines(at: sel.location) { return }
         if sel.length == 0, backspaceAfterAtomicLine(at: sel.location) { return }
         if sel.length == 0, backspaceAtTableStart(sel.location) { return }
-        if sel.length == 0, isAtTableCellEdge(sel.location, backward: true) { return }
+        if sel.length == 0, backspaceAtTableCellStart(sel.location) { return }
         if sel.length == 0, backspaceAfterTable(at: sel.location) { return }
         if sel.length == 0, stepOverTablePipe(backward: true, at: sel.location) { return }
         if sel.length == 0, sel.location >= 2, isEscapeBackslash(sel.location - 2) {
@@ -1466,16 +1928,24 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     /// The checkbox square drawn over a task's hidden "[ ]", centered on the
     /// line's text (midway between baseline and cap height).
-    private func checkboxRect(forCharacterAt index: Int) -> NSRect {
+    func checkboxRect(forCharacterAt index: Int) -> NSRect {
         guard let lm = layoutManager, let config else { return .zero }
         let g = lm.glyphIndexForCharacter(at: index)
         let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
         let loc = lm.location(forGlyphAt: g)
         let font = (textStorage?.attribute(.font, at: index, effectiveRange: nil) as? NSFont) ?? .systemFont(ofSize: config.fontSize)
-        let size = (config.fontSize * 0.95).rounded()
+        let size = MarkdownStyler.taskBoxSide(bodySize: config.fontSize, font: font)
         let baseline = frag.minY + loc.y
         let midY = baseline - font.capHeight / 2
-        let rect = NSRect(x: frag.minX + loc.x + textContainerOrigin.x, y: midY - size / 2 + textContainerOrigin.y, width: size, height: size)
+        var x = frag.minX + loc.x + textContainerOrigin.x
+        if lineRunsRightToLeft(index), let s = textStorage {
+            // Right to left the box's room (the character it is drawn over, kerned) runs from the box
+            // on the bullet's side to the text: the box takes its right end, the gap faces the text.
+            let ns = s.string as NSString
+            let kern = (s.attribute(.kern, at: index, effectiveRange: nil) as? CGFloat) ?? 0
+            x += (ns.substring(with: NSRange(location: index, length: 1)) as NSString).size(withAttributes: [.font: font]).width + kern - size
+        }
+        let rect = NSRect(x: x, y: midY - size / 2 + textContainerOrigin.y, width: size, height: size)
         return backingAlignedRect(rect, options: .alignAllEdgesNearest)
     }
 
@@ -1516,12 +1986,13 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         // Quote bars
         palette.accent.dynamicAlpha(0.55).setFill()
         for (range, _) in attributeRuns(.typeQuoteBar, in: visible, whole: true) where !isCollapsed(range.location) {
-            let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            var union = NSRect.null
-            lm.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in union = union.union(used) }
-            guard !union.isNull else { continue }
-            let bar = NSRect(x: textContainerOrigin.x + 1, y: union.minY + textContainerOrigin.y + 2, width: 3, height: union.height - 4)
-            NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
+            for (part, rightToLeft) in quoteBarParts(range) {
+                let glyphs = lm.glyphRange(forCharacterRange: part, actualCharacterRange: nil)
+                var union = NSRect.null
+                lm.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in union = union.union(used) }
+                guard !union.isNull else { continue }
+                NSBezierPath(roundedRect: quoteBarRect(union, rightToLeft: rightToLeft), xRadius: 1.5, yRadius: 1.5).fill()
+            }
         }
 
         // Horizontal rules (accent-colored while selected, before Backspace deletes them)
@@ -1532,15 +2003,21 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let y = frag.midY + textContainerOrigin.y
             let selected = selection.length > 0 && NSIntersectionRange(selection, range).length > 0
             (selected ? palette.accent : palette.rule).setFill()
-            NSRect(x: textContainerOrigin.x, y: y.rounded() - (selected ? 0.5 : 0), width: columnWidth, height: selected ? 2 : 1).fill()
+            // Nested under a list item: from the item's text to the column's other edge.
+            let indent = (textStorage?.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle)?.headIndent ?? 0
+            let x = textContainerOrigin.x + (indent > 0 && !lineRunsRightToLeft(range.location) ? indent : 0)
+            NSRect(x: x, y: y.rounded() - (selected ? 0.5 : 0), width: columnWidth - indent, height: selected ? 2 : 1).fill()
         }
 
         // Tables
         var drawnTables = Set<Int>()
-        for (_, value) in attributeRuns(.typeTable, in: visible) {
-            guard let table = (value as? NSValue)?.rangeValue, !isCollapsed(table.location), drawnTables.insert(table.location).inserted else { continue }
+        for (run, _) in attributeRuns(.typeTable, in: visible) {
+            guard let table = tableBlock(at: run.location), !isCollapsed(table.location), drawnTables.insert(table.location).inserted else { continue }
             drawTableGrid(table)
         }
+
+        // The threads from list items down to what is nested under them
+        drawListThreads(in: visible, rect: rect)
 
         // Checkboxes
         for (range, value) in attributeRuns(.typeTaskBox, in: visible) where !isCollapsed(range.location) {
@@ -1552,6 +2029,35 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
         // Folded lines' capsules and rings
         drawFoldDecorations(in: visible)
+    }
+
+    /// A quote's lines in runs that keep one direction, each with whether it runs right to left: its
+    /// bar is drawn on the side its lines start, so each run has its own.
+    func quoteBarParts(_ quote: NSRange) -> [(range: NSRange, rightToLeft: Bool)] {
+        let ns = string as NSString
+        var parts: [(range: NSRange, rightToLeft: Bool)] = []
+        var location = quote.location
+        while location < NSMaxRange(quote) {
+            let line = ns.lineRange(for: NSRange(location: location, length: 0))
+            let part = NSIntersectionRange(line, quote)
+            location = NSMaxRange(line)
+            let rightToLeft = lineRunsRightToLeft(line.location)
+            if let last = parts.last, last.rightToLeft == rightToLeft {
+                parts[parts.count - 1].range = NSUnionRange(last.range, part)
+            } else {
+                parts.append((part, rightToLeft))
+            }
+        }
+        return parts
+    }
+
+    /// A quote's bar beside lines whose used rectangles are `union` (container coordinates): a little in
+    /// from the column's left edge, or right to left, mirrored, as far in from its right.
+    func quoteBarRect(_ union: NSRect, rightToLeft: Bool) -> NSRect {
+        let width: CGFloat = 3, inset: CGFloat = 1
+        let column = textContainer?.size.width ?? columnWidth
+        let x = rightToLeft ? textContainerOrigin.x + column - inset - width : textContainerOrigin.x + inset
+        return NSRect(x: x, y: union.minY + textContainerOrigin.y + 2, width: width, height: union.height - 4)
     }
 
     // MARK: Images
@@ -1592,7 +2098,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         while imageViews.count < runs.count {
             let v = ImageBlockView(frame: .zero)
             v.textView = self
-            addSubview(v)
+            // Under the caret, like boards and diagrams: the outline's motion (above the caret) covers it
+            // while its picture slides, and the caret and the fold chevron show over it.
+            addSubview(v, positioned: .below, relativeTo: caretOverlay)
             imageViews.append(v)
         }
         while imageViews.count > runs.count { imageViews.removeLast().removeFromSuperview() }
@@ -1602,9 +2110,11 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let g = lm.glyphIndexForCharacter(at: range.location)
             let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
             let size = spec.displaySize
-            let x = baseWritingDirection == .rightToLeft
-                ? textContainerOrigin.x + columnWidth - size.width
-                : textContainerOrigin.x + frag.minX
+            // From the column's edge, or nested under a list item from the item's text; on the right
+            // when its page or list runs right to left (the view's own direction is the page's whole).
+            let x = spec.rightToLeft
+                ? textContainerOrigin.x + columnWidth - spec.inset - size.width
+                : textContainerOrigin.x + frag.minX + spec.inset
             let frame = NSRect(x: x.rounded(), y: (textContainerOrigin.y + frag.minY + 8).rounded(), width: size.width, height: size.height)
             if view.frame != frame { view.frame = frame }
             let collapsed = isCollapsed(range.location)
@@ -1645,13 +2155,30 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let ns = string as NSString
         var range = location.map { NSRange(location: $0, length: 0) } ?? selectedRange()
         range.location = min(range.location, ns.length)
+        // Where the line's indentation is hidden (a line written under a list item, a zoomed item's), the
+        // images are nested with it and get the room from there to the column's edge. In a table they
+        // go after it, in an item's line under the item (nested), as any block does.
+        let table = blockPlaceAfterTable(for: range)
+        let item = table == nil ? blockPlaceUnderItem(for: range) : nil
+        var room = columnWidth
+        func roomLess(indentOf line: Int) {
+            guard let s = textStorage, line < s.length,
+                  let style = s.attribute(.paragraphStyle, at: contentLineRange(at: line).location, effectiveRange: nil) as? NSParagraphStyle else { return }
+            room -= style.headIndent
+        }
+        if let table, !table.indent.isEmpty { roomLess(indentOf: table.location) }
+        else if let item { roomLess(indentOf: item.line.location) }   // the item's line: indented to its text
+        else if table == nil, hiddenIndent(forInsertionAt: range.location) != nil { roomLess(indentOf: range.location) }
         let lines = saved.map { s in
-            let width = ImageStore.defaultWidth(for: s.size, column: columnWidth)
+            let width = ImageStore.defaultWidth(for: s.size, column: max(80, room))
             let alt = s.fileURL.deletingPathExtension().lastPathComponent
             return ImageSpec.markdown(alt: alt, path: s.markdownPath, width: width)
         }
         var text = lines.joined(separator: "\n")
-        if range.location > 0, ns.character(at: range.location - 1) != 10 { text = "\n" + text }
+        if table != nil, insertBlockAfterTable(text, caret: nil, for: range) { return }
+        if item != nil, insertBlockUnderItem(text, caret: nil, replacing: range) { return }
+        if range.location > 0, ns.character(at: range.location - 1) != 10, !startsDrawnLine(range.location) { text = "\n" + text }
+        text = indentedTemplate(text, at: range.location, caret: 0).text
         let end = NSMaxRange(range)
         if end >= ns.length || ns.character(at: end) != 10 { text += "\n" }
         replace(range, with: text, caret: range.location + (text as NSString).length)
@@ -1740,8 +2267,9 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 if prefix > 0 { normalized = (normalized as NSString).substring(from: prefix) }
             }
         }
-        let inserted = raw != nil && !inCell && !intoCode ? normalized
+        var inserted = raw != nil && !inCell && !intoCode ? normalized
             : intoCode || inCell ? literalText(normalized, replacing: range) : literalKeepingDiagrams(normalized, replacing: range)
+        if !inCell { inserted = pastedIntoZoomedItem(inserted, at: range.location) }
         replace(range, with: inserted, caret: range.location + (inserted as NSString).length)
         return true
     }
@@ -1913,6 +2441,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                                        withinSelectedCharacterRange: NSRange(location: loc, length: 0), in: tc, rectCount: &count),
               count > 0 else { return nil }
         let native = rects[0]
+        var x = native.minX
         var baseline: CGFloat
         // TextKit puts an empty line's newline at the bottom of the line, not on its baseline; the caret
         // goes where the first character typed there will sit (the font's baseline in a full line).
@@ -1931,9 +2460,16 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
                 // Short lines: center the caret on the line.
                 baseline = used.midY + (ascent - descent) / 2
             }
+            // A line of nothing but hidden characters (an empty heading, a blank line under a list
+            // item): TextKit gives them a point of width and ends the line after it. The caret goes
+            // where typing starts.
+            if loc < len, ns.character(at: loc) == 10, used.width <= 1, native.minX > used.minX,
+               (contentLineRange(at: loc).location..<loc).allSatisfy({ isHidden($0) }) {
+                x = used.minX
+            }
         }
         let width: CGFloat = 2
-        return NSRect(x: native.minX - tableFill(before: loc) - width / 2 + textContainerOrigin.x, y: baseline - ascent + textContainerOrigin.y,
+        return NSRect(x: x - tableFill(before: loc) - width / 2 + textContainerOrigin.x, y: baseline - ascent + textContainerOrigin.y,
                       width: width, height: ascent + descent)
     }
 
@@ -1950,7 +2486,14 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         let lineHeight = lm.defaultLineHeight(for: font) * max(1, config.lineHeight)
         let top = (above ? frag.minY - lineHeight : frag.maxY) + (lineHeight - ascent - descent) / 2
         let width: CGFloat = 2
-        let x = baseWritingDirection == .rightToLeft ? frag.maxX - width / 2 : frag.minX - width / 2
+        // At the start of the line typing there makes: the side the block keeps to (an image's or a
+        // diagram's own, nested under a list item at the item's text), else the line's direction.
+        let s = textStorage
+        let image = s?.attribute(.typeImage, at: line.location, effectiveRange: nil) as? ImageSpec
+        let diagram = s?.attribute(.typeDiagram, at: line.location, effectiveRange: nil) as? DiagramSpec
+        let inset = image?.inset ?? diagram?.inset ?? 0
+        let rightToLeft = image?.rightToLeft ?? diagram?.rightToLeft ?? lineRunsRightToLeft(line.location)
+        let x = rightToLeft ? frag.maxX - inset - width / 2 : frag.minX + inset - width / 2
         return NSRect(x: x + textContainerOrigin.x, y: top + textContainerOrigin.y, width: width, height: ascent + descent)
     }
 
@@ -1986,6 +2529,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
 
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
         guard userEditKeepsCollapsedTextWhole(affectedCharRange, replacement: replacementString) else { return false }
+        foldsWillChange(in: [affectedCharRange], replacements: replacementString.map { [$0] })
         let ok = super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {
@@ -2002,6 +2546,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             let replacement = replacementStrings.flatMap { i < $0.count ? $0[i] : nil }
             return userEditKeepsCollapsedTextWhole(range.rangeValue, replacement: replacement)
         }) else { return false }
+        foldsWillChange(in: affectedRanges.map(\.rangeValue), replacements: replacementStrings)
         let ok = super.shouldChangeText(inRanges: affectedRanges, replacementStrings: replacementStrings)
         if ok { noteFindClientWillChange(); holdHeight() }
         if ok, affectedRanges.count == 1, undoManager?.isUndoing != true, undoManager?.isRedoing != true, !hasMarkedText() {
@@ -2019,6 +2564,8 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
             if changeDepth == 0 { releaseHeight() }
         }
         super.didChangeText()
+        dropBulletHover()
+        finishStrikeReveals()
         let baseline = strayBaseline
         strayBaseline = nil
         let blockBefore = blockBaseline
@@ -2029,6 +2576,7 @@ final class TypeTextView: NSTextView, NSLayoutManagerDelegate {
         }
         if let baseline, !healingSuspended { healLine(afterEditWithStrays: baseline) }
         if let blockBefore, programmaticDepth == 0 || userEditDepth > 0 { keepNewBlockSyntaxLiteral(wasBlock: blockBefore) }
+        keepWritingInZoomedItem()
 
     }
 

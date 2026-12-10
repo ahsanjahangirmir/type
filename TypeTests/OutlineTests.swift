@@ -134,14 +134,17 @@ final class BlockMoverTests: XCTestCase {
     func testAFoldedSectionMovesWhole() {
         let md = "# A\n\nalpha\n\n# B\n\nbeta\n"
         let b = (md as NSString).range(of: "# B").location
-        // Folded, it passes the block above it like any other block.
-        XCTAssertEqual(moved(md, "# B", .up, folded: [b])?.0, "# A\n\n# B\n\nbeta\n\nalpha\n")
+        let swapped = "# B\n\nbeta\n\n# A\n\nalpha\n"
+        // A heading moves its section, past the whole section of its level above (it passed the paragraph
+        // "alpha" before, landing inside A, until the user chose sections: a heading means its section, folded or not).
+        XCTAssertEqual(moved(md, "# B", .up, folded: [b])?.0, swapped)
         // Two folded sections trade places whole.
         let (out, move) = moved(md, "# B", .up, folded: [0, b])!
-        XCTAssertEqual(out, "# B\n\nbeta\n\n# A\n\nalpha\n")
+        XCTAssertEqual(out, swapped)
         XCTAssertEqual(move.map(b), 0, "the fold's anchor follows the section")
-        // Unfolded, the heading is a line of its own.
-        XCTAssertEqual(moved(md, "# B", .up)?.0, "# A\n\n# B\n\nalpha\n\nbeta\n")
+        // Unfolded, it moves its section too (it moved as a line of its own before; the user's decision changed that).
+        XCTAssertEqual(moved(md, "# B", .up)?.0, swapped)
+        XCTAssertEqual(moved(md, "# A", .down)?.0, swapped)
     }
 
     func testListItemsMoveWithTheirChildrenWithinTheirLevel() {
@@ -561,5 +564,26 @@ final class OutlineEditorTests: XCTestCase {
         XCTAssertNil(e.tv.zoomedRange)
         XCTAssertFalse(e.tv.stepOutOfZoom(), "Esc does its usual thing once out")
         XCTAssertTrue(e.tv.isFolded(at("## Alpha", in: e)), "the fold outlives the zoom")
+    }
+}
+
+extension BlockMoverTests {
+    /// The sections a press moves: the fewest side by side under one heading (or at the page's top) that hold
+    /// the blocks it touches, a block in a section's own text counting as that section.
+    func testSectionRunLiftsToSiblingsUnderOneHeading() {
+        let md = "intro\n\n# A\n\nalpha\n\n## A1\n\ndeep\n\n## A2\n\nmore\n\n# B\n\nbeta\n"
+        let map = BlockMap(md)
+        let ns = md as NSString
+        func at(_ s: String) -> Int { ns.range(of: s).location }
+        func run(_ a: String, _ b: String) -> [Int]? {
+            BlockMover.sectionRun(map, first: at(a), last: at(b)).map { [$0.first.range.location, $0.last.range.location] }
+        }
+        XCTAssertEqual(run("## A1", "## A1"), [at("## A1"), at("## A1")], "a heading: its section")
+        XCTAssertEqual(run("deep", "deep"), [at("## A1"), at("## A1")], "its text: its section")
+        XCTAssertEqual(run("## A1", "## A2"), [at("## A1"), at("## A2")], "siblings: both")
+        XCTAssertEqual(run("alpha", "## A1"), [at("# A"), at("# A")], "a section's own text and its subsection: the section")
+        XCTAssertEqual(run("deep", "beta"), [at("# A"), at("# B")], "a subsection's text and the next section: their sections side by side")
+        XCTAssertNil(run("intro", "# A"), "the page's own text and a section: only the page holds them")
+        XCTAssertNil(run("intro", "intro"))
     }
 }

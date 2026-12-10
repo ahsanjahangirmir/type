@@ -20,6 +20,9 @@ struct TypeApp: App {
         WindowGroup("Library", id: "library") {
             LibraryWindow()
                 .environmentObject(settings)
+                // In full screen the page fills the screen; the toolbar slides down with the menu bar
+                // when the pointer reaches the top (shown all the time, it sat on a band of its own).
+                .windowToolbarFullScreenVisibility(.onHover)
         }
         .defaultSize(width: 1240, height: 780)
         .commands {
@@ -34,6 +37,7 @@ struct TypeApp: App {
         DocumentGroup(newDocument: TypeDocument()) { file in
             DocumentWindow(document: file.$document, fileURL: file.fileURL)
                 .environmentObject(settings)
+                .windowToolbarFullScreenVisibility(.onHover)
         }
         .defaultSize(width: 980, height: 720)
 

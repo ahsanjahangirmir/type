@@ -9,22 +9,38 @@ extension TypeTextView {
     /// Folding closes like a drawer: the text below slides up over the hidden lines as they fade.
     /// Unfolding runs it the other way.
     func animateFold(at anchor: Int, closing: Bool, change: () -> Void) {
+        // A fold still sliding (⌥⌘← held down): this one starts from what shows, not from where that one ends.
+        let running = closing ? runningFoldMotion(visibleRect) : nil
         finishOutlineMotion()
         let ns = string as NSString
+        let keepChevron = outlining.hoverAnchor == anchor
         guard anchor < ns.length, !isCollapsed(anchor), !Motion.reduced,
-              let hidden = closing ? blockMap.foldRange(at: anchor) : outlining.hidden[anchor] else { return crossfade(change) }
+              let hidden = closing ? blockMap.foldRange(at: anchor) : outlining.hidden[anchor] else { return crossfade(change, keepingChevron: keepChevron) }
         let vis = visibleRect
         let line = lineBand(ns.lineRange(for: NSRange(location: anchor, length: 0)))
-        guard line.minY >= vis.minY, line.maxY < vis.maxY - 4, let before = motionSnapshot(vis) else { return crossfade(change) }
+        guard line.minY >= vis.minY, line.maxY < vis.maxY - 4 else { return crossfade(change, keepingChevron: keepChevron) }
         let scrollY = vis.minY
         let follower = NSMaxRange(hidden)
         let beforeY = lineTop(at: follower)
+        // Bands on device pixels: a slice that starts between pixels is resampled, and its text would
+        // shift by a fraction of a pixel as the motion starts and jump back as it ends.
+        let scale = window?.backingScaleFactor ?? 2
+        func pixel(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
+        // When the text after this fold is still sliding into place, it slides on from where it shows.
+        var carry: CGFloat = 0
+        var shown: CGImage?
+        if let running, running.rect == vis, beforeY - vis.minY >= running.slideTop - 0.5 {
+            shown = running.image
+            carry = running.remaining   // as it shows: between pixels, like the band it takes over from
+        }
+        guard let before = shown ?? motionSnapshot(vis) else { return crossfade(change, keepingChevron: keepChevron) }
         change()
         guard visibleRect.minY == scrollY, let after = motionSnapshot(vis) else { return showCrossfade(before, from: vis) }
-        let travel = abs(beforeY - lineTop(at: follower))
-        let overlay = beginMotion(vis)
+        let travel = pixel(abs(beforeY - lineTop(at: follower)))
+        // The chevron of the line folding stays (and turns) over the motion; any other would be left behind.
+        let overlay = beginMotion(vis, keepingChevron: keepChevron)
         let h = vis.height
-        let top = line.minY - vis.minY, y0 = line.maxY - vis.minY
+        let top = pixel(line.minY - vis.minY), y0 = pixel(line.maxY - vis.minY)
         overlay.cover(top: top, height: h - top, color: pageColor)
         // The folded line itself: its capsule fades in (or out).
         let oldLine = overlay.slice(before, top: top, height: y0 - top)
@@ -33,15 +49,17 @@ extension TypeTextView {
         overlay.fade(newLine, from: 0, to: 1, duration: 0.2)
         let spring = OutlineMotionView.spring(0.3)
         if closing {
-            let going = overlay.slice(before, top: y0, height: min(travel, h - y0))
+            let going = overlay.slice(before, top: y0, height: max(0, min(pixel(travel + carry), h - y0)))
             overlay.fade(going, from: 1, to: 0, duration: 0.18)
             let below = overlay.slice(after, top: y0, height: h - y0, background: pageColor)
-            overlay.slide(below, fromTop: y0 + travel, toTop: y0, spring: spring)
+            overlay.slide(below, fromTop: y0 + travel, toTop: y0, spring: spring, carry: carry)
+            overlay.sliding = (below, y0)
         } else {
             let coming = overlay.slice(after, top: y0, height: min(travel, h - y0))
             overlay.fade(coming, from: 0, to: 1, duration: 0.26, delay: 0.04)
             let below = overlay.slice(before, top: y0, height: h - y0, background: pageColor)
             overlay.slide(below, fromTop: y0, toTop: y0 + travel, spring: spring)
+            overlay.sliding = (below, y0 + travel)
         }
         overlay.finish(after: spring.settlingDuration + 0.02)
     }
@@ -53,10 +71,10 @@ extension TypeTextView {
     func animateZoom(carrying anchor: Int, change: () -> Void) {
         finishOutlineMotion()
         let map = blockMap
-        guard !Motion.reduced, let section = map.section(at: anchor), !isCollapsed(anchor) || outlining.zoom != nil else { return crossfade(change) }
+        guard !Motion.reduced, let target = zoomTarget(at: anchor, map: map), !isCollapsed(anchor) || outlining.zoom != nil else { return crossfade(change) }
         let vis = visibleRect
         guard let before = motionSnapshot(vis) else { return change() }
-        let end = NSMaxRange(section.range)
+        let end = NSMaxRange(target.range)
         let oldTop = lineTop(at: anchor), oldBottom = min(lineTop(at: end), vis.maxY)
         change()
         let vis2 = visibleRect
@@ -87,84 +105,20 @@ extension TypeTextView {
         overlay.finish(after: spring.settlingDuration * 0.55 + 0.16)
     }
 
-    // MARK: Move
-
-    /// The moved blocks slide to their place while their neighbour slides the other way; then a soft
-    /// accent wash over the moved blocks fades. Under Reduce Motion, only the wash.
-    func animateMove(_ move: BlockMover.Move, change: () -> Void) {
-        finishOutlineMotion()
-        let vis = visibleRect
-        let oldMoved = band(move.oldMoved), oldOther = band(move.oldNeighbour)
-        let before = Motion.reduced || window == nil ? nil : motionSnapshot(vis)
-        change()
-        var moved = band(move.moved)
-        // Keep the moved blocks on screen.
-        if let scroll = enclosingScrollView, !visibleRect.insetBy(dx: 0, dy: 8).contains(NSRect(x: moved.minX, y: moved.minY, width: 1, height: min(moved.height, visibleRect.height - 80))) {
-            let clip = scroll.contentView
-            var y = clip.bounds.origin.y
-            if moved.minY < visibleRect.minY + scroll.contentInsets.top + 12 { y = moved.minY - scroll.contentInsets.top - 40 }
-            else { y = moved.maxY - clip.bounds.height + 60 }
-            clip.setBoundsOrigin(NSPoint(x: 0, y: max(-scroll.contentInsets.top, min(y, frame.height - clip.bounds.height))))
-            scroll.reflectScrolledClipView(clip)
-            moved = band(move.moved)
-        }
-        let other = band(move.neighbour)
-        if let before, window != nil {
-            let vis2 = visibleRect
-            let overlay = beginMotion(vis2)
-            let region = oldMoved.union(oldOther).union(moved).union(other)
-            let pad = ((config?.fontSize ?? 16) * 0.35).rounded()
-            overlay.cover(top: region.minY - vis2.minY, height: region.height + pad, color: pageColor)
-            let spring = OutlineMotionView.spring(0.34)
-            // Glyphs reach a little below their line (descenders): each slice takes that with it.
-            let descent = ((config?.fontSize ?? 16) * 0.35).rounded()
-            for (from, to) in [(oldOther, other), (oldMoved, moved)] {
-                let shown = NSRect(x: from.minX, y: from.minY, width: from.width, height: from.height + descent).intersection(vis)
-                guard !shown.isNull, shown.height > 0 else { continue }
-                let slice = overlay.slice(before, top: shown.minY - vis.minY, height: shown.height)
-                overlay.slide(slice, fromTop: shown.minY - vis2.minY, toTop: shown.minY - vis2.minY + (to.minY - from.minY), spring: spring)
-            }
-            overlay.finish(after: spring.settlingDuration)
-            wash(moved, delay: 0.12)
-        } else {
-            wash(moved, delay: 0)
-        }
-    }
-
-    /// At the top or bottom nothing moves: the block nudges toward the edge and settles back.
-    func bumpBlock(at selection: NSRange, direction: BlockMover.Direction) {
-        finishOutlineMotion()
-        guard !Motion.reduced, window != nil else { return }
-        let map = blockMap
-        let loc = min(selection.location, max(0, (string as NSString).length - 1))
-        let range = map.itemIndex(containing: loc).map { map.items[$0].range }
-            ?? map.blocks(folded: outlining.folds).first { NSLocationInRange(loc, $0.range) }?.range
-        guard let range else { return }
-        let vis = visibleRect
-        let rect = band(range).intersection(vis)
-        guard !rect.isNull, rect.height > 0, let before = motionSnapshot(vis) else { return }
-        let overlay = beginMotion(vis)
-        let top = rect.minY - vis.minY
-        overlay.cover(top: top - 6, height: rect.height + 12, color: pageColor)
-        let slice = overlay.slice(before, top: top, height: rect.height)
-        overlay.nudge(slice, by: direction == .up ? -5 : 5)
-        overlay.finish(after: 0.3)
-    }
-
     // MARK: Crossfade
 
     /// Reduce Motion (or a change too large to slide): the page as it was fades into the page as it is.
-    func crossfade(_ change: () -> Void) {
+    func crossfade(_ change: () -> Void, keepingChevron: Bool = false) {
         finishOutlineMotion()
         guard window != nil else { return change() }
         let vis = visibleRect
         let before = motionSnapshot(vis)
         change()
-        if let before { showCrossfade(before, from: vis) }
+        if let before { showCrossfade(before, from: vis, keepingChevron: keepingChevron) }
     }
 
-    private func showCrossfade(_ before: CGImage, from vis: NSRect) {
-        let overlay = beginMotion(visibleRect)
+    private func showCrossfade(_ before: CGImage, from vis: NSRect, keepingChevron: Bool = false) {
+        let overlay = beginMotion(visibleRect, keepingChevron: keepingChevron)
         let cover = overlay.cover(top: 0, height: overlay.bounds.height, color: pageColor)
         let old = overlay.slice(before, top: 0, height: min(vis.height, overlay.bounds.height))
         let duration = Motion.reduced ? 0.15 : 0.2
@@ -177,26 +131,38 @@ extension TypeTextView {
 
     /// Takes away a running animation at once (the text under it is already final).
     func finishOutlineMotion() {
-        outlining.motion?.removeFromSuperview()
+        guard let motion = outlining.motion else { return caretOverlay.isHidden = false }
+        motion.removeFromSuperview()
         outlining.motion = nil
         caretOverlay.isHidden = false
+        // The pointer may rest over another line now: its chevron shows without waiting for a move.
+        if let window, window.isKeyWindow {
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            updateFoldHover(at: visibleRect.contains(point) ? point : nil)
+        }
     }
 
-    private func beginMotion(_ rect: NSRect) -> OutlineMotionView {
+    func beginMotion(_ rect: NSRect, keepingChevron: Bool = false) -> OutlineMotionView {
         let view = OutlineMotionView(frame: rect)
         view.onFinish = { [weak self, weak view] in
             guard let self, let view, self.outlining.motion === view else { return }
             self.finishOutlineMotion()
         }
-        addSubview(view, positioned: .above, relativeTo: nil)
+        if !keepingChevron { setFoldHover(nil) }
+        if outlining.chevron.superview === self {
+            addSubview(view, positioned: .below, relativeTo: outlining.chevron)
+        } else {
+            addSubview(view, positioned: .above, relativeTo: nil)
+        }
         outlining.motion = view
         caretOverlay.isHidden = true
         return view
     }
 
-    /// The page drawn in `rect`, without the caret, the chevron or a running animation.
-    private func motionSnapshot(_ rect: NSRect) -> CGImage? {
+    /// The page drawn in `rect`, without the caret, the chevron, a bullet's halo or a running animation.
+    func motionSnapshot(_ rect: NSRect) -> CGImage? {
         guard rect.width > 0, rect.height > 0, window != nil else { return nil }
+        dropBulletHover()
         layoutManager?.ensureLayout(forBoundingRect: rect, in: textContainer!)
         let caretHidden = caretOverlay.isHidden, chevronHidden = outlining.chevron.isHidden
         caretOverlay.isHidden = true
@@ -207,7 +173,25 @@ extension TypeTextView {
         return rep.cgImage
     }
 
-    private var pageColor: CGColor {
+    /// A fold's motion still running over `rect`: what shows now (the text with the motion's layers as
+    /// they are this moment), how far its sliding band still has to go (down is positive), and the top
+    /// that band ends at (from the top of `rect`).
+    private func runningFoldMotion(_ rect: NSRect) -> (rect: NSRect, image: CGImage, remaining: CGFloat, slideTop: CGFloat)? {
+        guard let motion = outlining.motion, motion.frame == rect, let sliding = motion.sliding, let root = motion.layer,
+              let presented = root.presentation(), let slid = sliding.layer.presentation() else { return nil }
+        motion.isHidden = true
+        let text = motionSnapshot(rect)
+        motion.isHidden = false
+        guard let text, let ctx = CGContext(data: nil, width: text.width, height: text.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.draw(text, in: CGRect(x: 0, y: 0, width: text.width, height: text.height))
+        ctx.scaleBy(x: CGFloat(text.width) / rect.width, y: CGFloat(text.height) / rect.height)
+        presented.render(in: ctx)
+        guard let image = ctx.makeImage() else { return nil }
+        return (rect, image, sliding.layer.position.y - slid.position.y, sliding.toTop)
+    }
+
+    var pageColor: CGColor {
         var color = palette.page.cgColor
         effectiveAppearance.performAsCurrentDrawingAppearance { color = palette.page.cgColor }
         return color
@@ -225,7 +209,7 @@ extension TypeTextView {
     }
 
     /// The full-width band the lines of `range` take, in view coordinates.
-    private func band(_ range: NSRange) -> NSRect {
+    func band(_ range: NSRange) -> NSRect {
         guard let lm = layoutManager, range.length > 0 else { return .null }
         let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
         var union = NSRect.null
@@ -241,21 +225,13 @@ extension TypeTextView {
         if r.length > 1, (string as NSString).character(at: NSMaxRange(r) - 1) == 10 { r.length -= 1 }
         return band(r)
     }
-
-    /// A soft accent wash over `rect` that fades out.
-    private func wash(_ rect: NSRect, delay: CFTimeInterval) {
-        guard !rect.isNull, window != nil else { return }
-        let view = OutlineWashView(frame: NSRect(x: textContainerOrigin.x - 8, y: rect.minY - 2, width: columnWidth + 16, height: rect.height + 4))
-        var color = palette.accent.withAlphaComponent(0.13).cgColor
-        effectiveAppearance.performAsCurrentDrawingAppearance { color = palette.accent.withAlphaComponent(0.13).cgColor }
-        addSubview(view, positioned: .above, relativeTo: nil)
-        view.run(color: color, delay: delay)
-    }
 }
 
 /// The layer the motion is drawn in, over the text. Positions are given from its top.
 final class OutlineMotionView: NSView {
     var onFinish: (() -> Void)?
+    /// A fold's band of text sliding to its place, and the top it ends at.
+    var sliding: (layer: CALayer, toTop: CGFloat)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -275,9 +251,14 @@ final class OutlineMotionView: NSView {
 
     private var scale: CGFloat { window?.backingScaleFactor ?? 2 }
 
-    /// A layer frame for a band `top` points down, `height` tall (the root layer's origin is at the bottom).
+    /// A layer frame for a band `top` points down, `height` tall (the root layer's origin is at the bottom),
+    /// its edges on the pixel grid: a slice there shows its pixels as they were drawn, so the last frame
+    /// is the page itself and nothing shifts or sharpens when the real text takes over.
     private func frame(top: CGFloat, height: CGFloat) -> CGRect {
-        CGRect(x: 0, y: bounds.height - top - height, width: bounds.width, height: height)
+        // (A band with no lines laid out comes as infinite: nothing to show.)
+        guard top.isFinite, height.isFinite else { return .zero }
+        let t = (top * scale).rounded() / scale, b = ((top + height) * scale).rounded() / scale
+        return CGRect(x: 0, y: bounds.height - b, width: bounds.width, height: b - t)
     }
 
     @discardableResult
@@ -295,7 +276,7 @@ final class OutlineMotionView: NSView {
         l.frame = frame(top: top, height: height)
         l.contentsScale = scale
         let px = CGFloat(image.width) / max(bounds.width, 1)
-        let crop = CGRect(x: 0, y: (top * px).rounded(), width: CGFloat(image.width), height: (height * px).rounded())
+        let crop = CGRect(x: 0, y: (top * px).rounded(), width: CGFloat(image.width), height: ((top + height) * px).rounded() - (top * px).rounded())
         l.contents = image.cropping(to: crop)
         l.contentsGravity = .resize
         l.backgroundColor = background
@@ -303,12 +284,16 @@ final class OutlineMotionView: NSView {
         return l
     }
 
-    func slide(_ l: CALayer, fromTop: CGFloat, toTop: CGFloat, spring: CASpringAnimation) {
+    /// Slides `l` from `fromTop` to `toTop`, both on the pixel grid. `carry` starts it that much further
+    /// down, as it is: a band taking over from one still sliding starts where that one shows, between
+    /// pixels, so it goes on without a snap.
+    func slide(_ l: CALayer, fromTop: CGFloat, toTop: CGFloat, spring: CASpringAnimation, carry: CGFloat = 0) {
+        guard fromTop.isFinite, toTop.isFinite, carry.isFinite else { l.isHidden = true; return }
         let h = l.bounds.height
         let from = frame(top: fromTop, height: h), to = frame(top: toTop, height: h)
         let a = spring.copy() as! CASpringAnimation
         a.keyPath = "position.y"
-        a.fromValue = from.midY
+        a.fromValue = from.midY - carry
         a.toValue = to.midY
         a.duration = a.settlingDuration
         l.position.y = to.midY
@@ -339,34 +324,5 @@ final class OutlineMotionView: NSView {
 
     func finish(after delay: CFTimeInterval) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.onFinish?() }
-    }
-}
-
-/// A soft accent wash that fades away by itself.
-final class OutlineWashView: NSView {
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    func run(color: CGColor, delay: CFTimeInterval) {
-        guard let layer else { return removeFromSuperview() }
-        layer.backgroundColor = color
-        layer.cornerRadius = 7
-        layer.cornerCurve = .continuous
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 1
-        fade.toValue = 0
-        fade.duration = 0.6
-        fade.beginTime = CACurrentMediaTime() + delay
-        fade.fillMode = .backwards
-        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
-        layer.opacity = 0
-        layer.add(fade, forKey: "wash")
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.62) { [weak self] in self?.removeFromSuperview() }
     }
 }

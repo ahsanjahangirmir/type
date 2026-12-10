@@ -53,6 +53,7 @@ struct GeneralSettings: View {
             }
         }
         .formStyle(.grouped)
+        .scrollIndicators(.never)
     }
 }
 
@@ -178,6 +179,7 @@ struct TypographySettings: View {
             }
         }
         .formStyle(.grouped)
+        .scrollIndicators(.never)
     }
 }
 
@@ -225,6 +227,7 @@ private struct WritingSettings: View {
             }
         }
         .formStyle(.grouped)
+        .scrollIndicators(.never)
     }
 }
 
@@ -254,6 +257,7 @@ private struct SoundSettings: View {
                         .help("Preview \(profile.label)")
                     }
                     .contentShape(.rect)
+                    .pointerStyle(.link)
                     .onTapGesture {
                         settings.soundProfile = profile
                         if !settings.typingSounds { settings.typingSounds = true }
@@ -272,6 +276,7 @@ private struct SoundSettings: View {
             .disabled(!settings.typingSounds)
         }
         .formStyle(.grouped)
+        .scrollIndicators(.never)
     }
 }
 
@@ -289,6 +294,7 @@ private struct StatisticsSettings: View {
             }
         }
         .formStyle(.grouped)
+        .scrollIndicators(.never)
     }
 }
 
@@ -364,6 +370,7 @@ private struct ThemeTile: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hovering = h } }
         .accessibilityLabel(theme.label)
         .accessibilityAddTraits(selected ? .isSelected : [])

@@ -253,7 +253,9 @@ final class TableCaretTests: XCTestCase {
         XCTAssertEqual(e.tv.selectedRange().location, loc(e, "after") - 1, "past the last cell: the line after the table")
     }
 
-    func testBackspaceAndDeleteAtCellEdgesDoNothing() {
+    /// Backspace at a cell's start deletes no border: it steps back to the end of the cell before
+    /// (from a row's first cell, the row above's last). In a row left empty it takes the row away.
+    func testBackspaceAndDeleteAtCellEdges() {
         let e = LiveEditor(table)
         defer { e.close() }
         let original = e.text
@@ -261,14 +263,15 @@ final class TableCaretTests: XCTestCase {
         e.caret(at: k)
         e.tv.deleteBackward(nil)
         XCTAssertEqual(e.text, original)
-        XCTAssertEqual(e.tv.selectedRange().location, k)
+        XCTAssertEqual(e.tv.selectedRange().location, loc(e, "Notes", plus: 5), "steps back to the end of the row above")
         e.caret(at: k + 3)
         e.tv.deleteForward(nil)
-        XCTAssertEqual(e.text, original)
+        XCTAssertEqual(e.text, original, "Delete at a cell's end deletes nothing")
         e.tv.deleteBackward(nil); e.tv.deleteBackward(nil); e.tv.deleteBackward(nil)
         XCTAssertEqual(e.text.components(separatedBy: "\n")[2], "|  |   |", "deleting a cell's text leaves an empty cell")
         e.tv.deleteBackward(nil)
-        XCTAssertEqual(e.text.components(separatedBy: "\n")[2], "|  |   |", "and Backspace stops there")
+        XCTAssertEqual(e.text, "| Name | Notes |\n| --- | --- |\n|ab|x|\n\nafter", "Backspace in the emptied row takes the row away")
+        XCTAssertEqual(e.tv.selectedRange().location, loc(e, "Notes", plus: 5))
     }
 
     func testDeletingAcrossCellsKeepsTheTable() {

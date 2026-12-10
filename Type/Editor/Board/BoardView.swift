@@ -3,6 +3,11 @@ import SwiftUI
 
 /// A board: flush columns with hairline dividers, calm cards, controls that fade in on hover, and
 /// a custom drag that parts the cards around where the lifted one will land.
+///
+/// Every column, card and detail is keyed by its item's uid. An item that's dragged or flying (see
+/// BoardController+Flight) is drawn above the board by `BoardFloaterLayer` while it waits, hidden,
+/// in its place in the board, so its place keeps its size and the cards around it part and close
+/// as they would for the card itself.
 struct BoardView: View {
     @ObservedObject var controller: BoardController
 
@@ -16,16 +21,10 @@ struct BoardView: View {
             ZStack(alignment: .topLeading) {
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: 0) {
-                        ForEach(columnEntries(board)) { entry in
-                            switch entry {
-                            case .column(let index, let column, _):
-                                BoardColumnView(controller: controller, column: column, index: index, count: board.columns.count)
-                                    .transition(columnTransition(column))
-                            case .gap(let width):
-                                Color.clear
-                                    .frame(width: width)
-                                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(BoardView.content)) } action: { controller.gapFrame = $0 }
-                            }
+                        ForEach(controller.shownColumns(board), id: \.column.title.uid) { shown in
+                            BoardColumnView(controller: controller, column: shown.column, cards: shown.cards, index: shown.index,
+                                            count: board.columns.count)
+                                .transition(columnTransition(shown.column.title.uid))
                         }
                         BoardAddColumnTile(style: style, emphasised: hovering) { controller.addColumn() }
                             .padding(.leading, 14)
@@ -34,6 +33,9 @@ struct BoardView: View {
                     }
                     .coordinateSpace(.named(BoardView.content))
                     .frame(maxHeight: .infinity, alignment: .top)
+                    // A click on the board, away from its cards, ends editing (as Esc does).
+                    .contentShape(.rect)
+                    .onTapGesture { controller.backgroundClicked() }
                 }
                 .scrollIndicators(.never)
                 .scrollPosition($controller.scrollPosition)
@@ -47,7 +49,7 @@ struct BoardView: View {
                     controller.contentWidth = new.content
                 }
 
-                lifted(board)
+                BoardFloaterLayer(controller: controller, floaters: controller.floaters)
             }
             // No scroll bar: a board scrolls sideways with the trackpad or Shift and the wheel, near
             // its edges while dragging, and its edges fade to show there's more.
@@ -88,88 +90,103 @@ struct BoardView: View {
     static let content = "boardContent"
     static let space = "board"
 
-    // MARK: Columns, with the gap a dragged column would land in
-
-    private enum ColumnEntry: Identifiable {
-        case column(Int, BoardColumn, id: Int)
-        case gap(CGFloat)
-        var id: Int {
-            switch self {
-            case .column(_, _, let id): id
-            case .gap: Int.min
-            }
-        }
-    }
-
-    private func columnEntries(_ board: Board) -> [ColumnEntry] {
-        var entries: [ColumnEntry] = []
-        let dragged = controller.drag?.kind == .column ? controller.drag : nil
-        for (i, c) in board.columns.enumerated() where controller.id(ofLine: c.title.line) != dragged?.id {
-            entries.append(.column(i, c, id: controller.id(ofLine: c.title.line)))
-        }
-        if let dragged {
-            entries.insert(.gap(dragged.origin.width), at: min(dragged.index, entries.count))
-        }
-        return entries
-    }
-
-    private func columnTransition(_ column: BoardColumn) -> AnyTransition {
-        if controller.justDropped == controller.id(ofLine: column.title.line) { return .identity }
+    /// A column added or removed fades; one flying elsewhere (hidden here) just goes.
+    private func columnTransition(_ id: Int) -> AnyTransition {
+        if controller.floating.contains(id) { return .identity }
         return Motion.transition(.asymmetric(insertion: .opacity.combined(with: .offset(x: 40)),
                                              removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .top))))
     }
+}
 
-    // MARK: The lifted copy
+// MARK: - Floating copies
+
+/// The cards and columns above the board: lifted under the pointer, or flying to their places.
+struct BoardFloaterLayer: View {
+    @ObservedObject var controller: BoardController
+    @ObservedObject var floaters: BoardFloaters
+
+    private var style: BoardStyle { controller.style }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(floaters.items) { f in
+                copy(of: f)
+                    .scaleEffect(f.vanishing ? 0.5 : 1 + 0.03 * f.lift)
+                    .opacity(f.vanishing ? 0 : 1)
+                    .shadow(color: .black.opacity(0.16 * f.lift), radius: 18 * f.lift, y: 10 * f.lift)
+                    .shadow(color: .black.opacity(0.06 * min(1, 3 * f.lift)), radius: 3, y: 1)
+                    .offset(x: f.frame.minX, y: f.frame.minY)
+                    .transition(.identity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
 
     @ViewBuilder
-    private func lifted(_ board: Board) -> some View {
-        if let d = controller.drag {
-            let origin = d.settleFrame?.origin ?? CGPoint(x: d.pointer.x - d.grab.width, y: d.pointer.y - d.grab.height)
-            let lift = !d.settling && !Motion.reduced
-            Group {
-                switch d.kind {
-                case .card:
-                    if let line = controller.line(ofID: d.id), let place = board.card(holding: line) {
-                        BoardCardView(controller: controller, card: place.card, lifted: true)
-                            .frame(width: d.origin.width)
-                    }
-                case .column:
-                    if let column = board.columns.first(where: { controller.id(ofLine: $0.title.line) == d.id }),
-                       let index = board.columns.firstIndex(of: column) {
-                        BoardColumnView(controller: controller, column: column, index: index, count: board.columns.count, lifted: true)
-                            .frame(width: d.origin.width, height: d.origin.height, alignment: .top)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(style.page))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
+    private func copy(of f: BoardFloater) -> some View {
+        if let board = controller.board {
+            switch f.kind {
+            case .card:
+                if let (ci, card) = board.columns.enumerated().lazy.compactMap({ i, c in c.cards.first { $0.item.uid == f.id }.map { (i, $0) } }).first {
+                    BoardCardView(controller: controller, card: card, column: board.columns[ci].title.uid, lifted: true, lift: f.lift)
+                        .frame(width: f.frame.width)
+                }
+            case .column:
+                if let index = board.columns.firstIndex(where: { $0.title.uid == f.id }) {
+                    BoardColumnCopy(controller: controller, column: board.columns[index], index: index, count: board.columns.count,
+                                    size: f.frame.size, lift: f.lift)
                 }
             }
-            .scaleEffect(lift ? 1.03 : 1)
-            .shadow(color: .black.opacity(lift ? 0.16 : 0), radius: lift ? 18 : 0, y: lift ? 10 : 0)
-            .shadow(color: .black.opacity(lift ? 0.06 : 0), radius: 3, y: 1)
-            .offset(x: origin.x, y: origin.y)
-            .allowsHitTesting(false)
-            .zIndex(10)
         }
     }
 }
 
 // MARK: - Column
 
-struct BoardColumnView: View {
+/// A column's copy, drawn above the board as it moves: on the page's colour, its corners rounding
+/// as it lifts. Landed (`lift` 0) it looks just like the column it hands over to.
+struct BoardColumnCopy: View {
     @ObservedObject var controller: BoardController
     let column: BoardColumn
     let index: Int
     let count: Int
+    let size: CGSize
+    let lift: CGFloat
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10 * lift, style: .continuous)
+        BoardColumnView(controller: controller, column: column, cards: column.cards, index: index, count: count, lifted: true, lift: lift)
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .background(shape.fill(controller.style.page))
+            .clipShape(shape)
+    }
+}
+
+struct BoardColumnView: View {
+    @ObservedObject var controller: BoardController
+    let column: BoardColumn
+    /// Its cards as shown (with a dragged card where it would land).
+    let cards: [BoardCard]
+    let index: Int
+    let count: Int
     var lifted = false
+    /// How far a lifted copy is off the board: 1 held up, 0 landed. A landed copy looks just like
+    /// the column, its rule and all.
+    var lift: CGFloat = 0
 
     @State private var hovering = false
-    @State private var titleHeight: CGFloat = 22
-    @State private var available: CGFloat = 0
-    @State private var content: CGFloat = 0
+    @State private var titleHeight: CGFloat = 0
 
     private var style: BoardStyle { controller.style }
-    private var id: Int { controller.id(ofLine: column.title.line) }
+    private var id: Int { column.title.uid }
     private var collapsed: Bool { controller.collapsedColumns.contains(id) }
+    /// Drawn above the board meanwhile (see `BoardFloaterLayer`).
+    private var hidden: Bool { !lifted && controller.floating.contains(id) }
+    /// A card dragged over the column while it's collapsed lands in it.
+    private var dropTarget: Bool {
+        !lifted && collapsed && controller.drag?.kind == .card && controller.drag?.column == index
+    }
 
     var body: some View {
         Group {
@@ -179,13 +196,23 @@ struct BoardColumnView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .contentShape(.rect)
         .overlay(alignment: .trailing) {
-            if !lifted {
-                Rectangle().fill(style.rule.opacity(0.9)).frame(width: 1).padding(.vertical, 6)
-            }
+            Rectangle().fill(style.rule.opacity(0.9)).frame(width: 1).padding(.vertical, 6)
+                .opacity(lifted ? 1 - lift : 1)
+        }
+        .opacity(hidden ? 0 : 1)
+        .animation(nil, value: hidden)
+        .background {
+            // Where a dragged column will land.
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(style.ink.opacity(0.035))
+                .padding(.horizontal, 4)
+                .opacity(!lifted && controller.drag?.id == id ? 1 : 0)
         }
         .onHover { h in withAnimation(Motion.animation(.easeOut(duration: 0.15))) { hovering = h } }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(BoardView.content)) } action: { f in
-            if !lifted { controller.columnFrames[id] = f }
+            guard !lifted else { return }
+            controller.columnFrames[id] = f
+            controller.itemFrameChanged(id)
         }
     }
 
@@ -194,57 +221,61 @@ struct BoardColumnView: View {
     private var expanded: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: BoardMetrics.cardSpacing) {
-                    ForEach(cardEntries) { entry in
-                        switch entry {
-                        case .card(let card, _):
-                            BoardCardView(controller: controller, card: card)
-                                .transition(cardTransition(card))
-                        case .gap(let height):
-                            RoundedRectangle(cornerRadius: BoardMetrics.cardRadius, style: .continuous)
-                                .fill(style.ink.opacity(0.035))
-                                .frame(height: height)
-                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(BoardView.content)) } action: { controller.gapFrame = $0 }
-                        }
+                    ForEach(cards, id: \.item.uid) { card in
+                        BoardCardView(controller: controller, card: card, column: id, lifted: lifted)
+                            .transition(cardTransition(card.item.uid))
                     }
-                    BoardAddRow(style: style, shown: hovering || column.cards.isEmpty, emptyColumn: column.cards.isEmpty) {
-                        controller.addCard(toColumn: index)
+                    BoardAddRow(style: style, shown: cards.isEmpty || (!lifted && hovering), emptyColumn: cards.isEmpty) {
+                        controller.addCard(toColumn: id)
                     }
                 }
                 .padding(.horizontal, BoardMetrics.columnInset)
-                .padding(.top, 2)
+                .padding(.top, BoardController.cardsTop)
                 .padding(.bottom, 12)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
-                    content = h
                     if !lifted { controller.columnContentHeight(h, column: id) }
                 }
             }
             .scrollIndicators(.never)
-            .hairlineScroll(ink: style.ink, hitWidth: 8)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { available = $0 }
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
+                if !lifted { controller.columnScroll[id] = y }
+            }
+            .onChange(of: controller.focusToken) {
+                // The card taking the caret scrolls into view (a column taller than the board).
+                guard !lifted, let editing = controller.editingID,
+                      let card = cards.first(where: { $0.item.uid == editing || $0.details.contains { $0.uid == editing } }) else { return }
+                withAnimation(Motion.animation(.snappy(duration: 0.25))) { proxy.scrollTo(card.item.uid) }
+            }
+            }
         }
     }
 
+    private var editingTitle: Bool { !lifted && controller.editingID == id }
+
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            if controller.editingID == id {
-                BoardTextField(controller: controller, id: id, text: column.title.text, font: style.titleFont,
-                               color: style.palette.ink, placeholder: "Untitled", height: $titleHeight)
-                    .frame(height: titleHeight)
-                    .alignmentGuide(.firstTextBaseline) { _ in BoardTextField.firstBaseline(for: style.titleFont) }
-            } else {
-                Text(column.title.text.isEmpty ? "Untitled" : BoardInline.attributed(column.title.text, font: style.titleFont, style: style))
-                    .font(Font(style.titleFont))
-                    .foregroundStyle(column.title.text.isEmpty ? style.muted.opacity(0.7) : style.ink)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .onTapGesture { controller.beginEditing(line: column.title.line) }
-                Text("\(column.cards.count)")
-                    .font(.system(size: max(10, style.fontSize * 0.68), weight: .medium).monospacedDigit())
-                    .foregroundStyle(style.muted.opacity(0.75))
-                    .contentTransition(.numericText())
+            Group {
+                if editingTitle {
+                    BoardTextField(controller: controller, id: id, column: id, place: id, text: column.title.text, font: style.titleFont,
+                                   color: style.palette.ink, placeholder: "Untitled", singleLine: true, height: titleHeight) { titleHeight = $0 }
+                        .alignmentGuide(.firstTextBaseline) { _ in BoardTextField.firstBaseline(for: style.titleFont) }
+                } else {
+                    Text(column.title.text.isEmpty ? "Untitled" : BoardInline.attributed(column.title.text, font: style.titleFont, style: style))
+                        .font(Font(style.titleFont))
+                        .foregroundStyle(column.title.text.isEmpty ? style.muted.opacity(0.7) : style.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .onTapGesture { if !lifted { controller.beginEditing(id: id, caret: .end) } }
+                    Text("\(cards.count)")
+                        .font(.system(size: max(10, style.fontSize * 0.68), weight: .medium).monospacedDigit())
+                        .foregroundStyle(style.muted.opacity(0.75))
+                        .contentTransition(.numericText())
+                }
             }
+            .animation(nil, value: editingTitle)
             Spacer(minLength: 4)
             BoardColumnMenu(controller: controller, column: column, index: index, count: count)
                 .opacity(hovering && !lifted ? 1 : 0)
@@ -254,25 +285,26 @@ struct BoardColumnView: View {
         .frame(height: BoardMetrics.headerHeight)
         .contentShape(.rect)
         .gesture(columnDrag)
-        .animation(Motion.animation(.snappy(duration: 0.2)), value: column.cards.count)
+        .animation(Motion.animation(.snappy(duration: 0.2)), value: cards.count)
     }
 
     private var columnDrag: some Gesture {
         DragGesture(minimumDistance: 5, coordinateSpace: .named(BoardView.space))
             .onChanged { value in
-                guard controller.editingID != id else { return }
+                guard !lifted, controller.editingID != id else { return }
                 let begins = controller.drag == nil
                 if begins {
                     guard !controller.dragSpent else { return }
-                    controller.beginColumnDrag(column, at: value.startLocation)
+                    controller.beginColumnDrag(id: id, at: value.startLocation)
                 }
+                guard controller.drag?.id == id else { return }
                 // Once the mouse monitor has the drag, it moves the copy (once per move, not twice).
                 if begins || controller.dragAnchor == nil { controller.moveDrag(to: value.location) }
                 controller.noteDragPointer(value.location)
             }
             .onEnded { _ in
                 if controller.dragSpent { controller.dragSpent = false; return }
-                controller.endDrag()
+                if controller.drag?.id == id { controller.endDrag() }
             }
     }
 
@@ -280,7 +312,7 @@ struct BoardColumnView: View {
 
     private var collapsedStrip: some View {
         VStack(spacing: 10) {
-            Button { controller.toggleCollapsed(column) } label: {
+            Button { controller.toggleCollapsed(id) } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(style.muted)
@@ -288,10 +320,12 @@ struct BoardColumnView: View {
                     .contentShape(.rect)
             }
             .buttonStyle(.plain)
+            .pointerStyle(.link)
             .help("Expand Column")
-            Text("\(column.cards.count)")
+            Text("\(cards.count)")
                 .font(.system(size: max(10, style.fontSize * 0.68), weight: .medium).monospacedDigit())
-                .foregroundStyle(style.muted.opacity(0.75))
+                .foregroundStyle(dropTarget ? style.accent : style.muted.opacity(0.75))
+                .contentTransition(.numericText())
             Text(column.title.text.isEmpty ? "Untitled" : column.title.text)
                 .font(Font(style.titleFont))
                 .foregroundStyle(style.ink.opacity(0.8))
@@ -302,37 +336,23 @@ struct BoardColumnView: View {
         }
         .padding(.top, (BoardMetrics.headerHeight - 22) / 2)
         .frame(maxWidth: .infinity)
+        .background {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(style.accent.opacity(0.1))
+                .padding(.horizontal, 3)
+                .opacity(dropTarget ? 1 : 0)
+        }
+        .animation(Motion.animation(.easeOut(duration: 0.15)), value: dropTarget)
+        .animation(Motion.animation(.snappy(duration: 0.2)), value: cards.count)
         .contentShape(.rect)
-        .onTapGesture { controller.toggleCollapsed(column) }
+        .onTapGesture { if !lifted { controller.toggleCollapsed(id) } }
+        .pointerStyle(.link)
         .gesture(columnDrag)
     }
 
-    // MARK: Cards, with the gap a dragged card would land in
-
-    private enum CardEntry: Identifiable {
-        case card(BoardCard, id: Int)
-        case gap(CGFloat)
-        var id: Int {
-            switch self {
-            case .card(_, let id): id
-            case .gap: Int.min
-            }
-        }
-    }
-
-    private var cardEntries: [CardEntry] {
-        let drag = controller.drag?.kind == .card ? controller.drag : nil
-        var entries: [CardEntry] = column.cards
-            .filter { controller.id(ofLine: $0.item.line) != drag?.id }
-            .map { .card($0, id: controller.id(ofLine: $0.item.line)) }
-        if let drag, drag.column == index {
-            entries.insert(.gap(drag.origin.height), at: min(drag.index, entries.count))
-        }
-        return entries
-    }
-
-    private func cardTransition(_ card: BoardCard) -> AnyTransition {
-        if controller.justDropped == controller.id(ofLine: card.item.line) { return .identity }
+    /// A card added or removed fades and scales; one flying elsewhere (hidden here) just goes.
+    private func cardTransition(_ id: Int) -> AnyTransition {
+        if lifted || controller.floating.contains(id) { return .identity }
         return Motion.transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .top)),
                                              removal: .opacity.combined(with: .scale(scale: 0.9))))
     }
@@ -343,27 +363,81 @@ struct BoardColumnView: View {
 struct BoardCardView: View {
     @ObservedObject var controller: BoardController
     let card: BoardCard
+    /// The column it's drawn in (its title's uid).
+    let column: Int
     var lifted = false
+    /// How far a lifted copy is raised (0 as it lands): its edge darkens with it, and is the card's
+    /// own edge by the time it's down.
+    var lift: CGFloat = 0
 
     @State private var hovering = false
-    @State private var fieldHeight: CGFloat = 20
+    @State private var fieldHeight: CGFloat = 0
+    /// Where the card's text starts, in the card.
+    @State private var textOrigin: CGPoint = .zero
 
     private var style: BoardStyle { controller.style }
-    private var id: Int { controller.id(ofLine: card.item.line) }
+    private var id: Int { card.item.uid }
     private var folded: Bool { controller.foldedCards.contains(id) }
     private var checked: Bool { card.item.checked == true }
+    /// Drawn above the board meanwhile (see `BoardFloaterLayer`).
+    private var hidden: Bool { !lifted && controller.floating.contains(id) }
+    private var isEditing: Bool { controller.editingID == id }
+    static let space = "boardCard"
 
     var body: some View {
+        face
+            .opacity(hidden ? 0 : 1)
+            .animation(nil, value: hidden)
+            .background {
+                // Where a dragged card will land.
+                RoundedRectangle(cornerRadius: BoardMetrics.cardRadius, style: .continuous)
+                    .fill(style.ink.opacity(0.045))
+                    .opacity(!lifted && controller.drag?.id == id ? 1 : 0)
+            }
+            .contentShape(.rect)
+            .onHover { h in withAnimation(Motion.animation(.easeOut(duration: 0.15))) { hovering = h } }
+            .onChange(of: controller.debugHover, initial: true) { _, v in if v == id { hovering = true } }
+            .onTapGesture(coordinateSpace: .named(Self.space)) { location in
+                guard !lifted else { return }
+                // ⌘-click follows the card's link, as it does in the page.
+                if NSEvent.modifierFlags.contains(.command), let url = BoardInline.firstLink(in: card.item.text) {
+                    NSWorkspace.shared.open(url)
+                    return
+                }
+                guard !isEditing else { return }
+                // The caret goes where the text was clicked (its end, for a click beside it).
+                controller.beginEditing(id: id, caret: .point(CGPoint(x: location.x - textOrigin.x, y: location.y - textOrigin.y)))
+            }
+            .gesture(cardDrag)
+            .environment(\.openURL, OpenURLAction { url in controller.linkClicked(url, in: id) })
+            .contextMenu {
+                if !lifted {
+                    Button("Delete Card") { controller.deleteCard(id) }
+                }
+            }
+            .coordinateSpace(.named(Self.space))
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(BoardView.content)) } action: { f in
+                // Only where the card is now: a view of it leaving another column says nothing.
+                guard !lifted, controller.shownColumnID(of: id) == column else { return }
+                controller.cardFrames[id] = f
+                controller.itemFrameChanged(id)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+    }
+
+    private var face: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 if let state = card.item.checked {
                     BoardCheckbox(checked: state, size: (style.cardSize * 0.95).rounded(), style: style) {
-                        controller.toggle(card.item)
+                        controller.toggle(id: id)
                     }
                     .alignmentGuide(.firstTextBaseline) { d in d[.bottom] - (d.height - style.cardFont.capHeight) / 2 }
                 }
-                text(card.item, font: style.cardFont, muted: checked, height: $fieldHeight)
+                text
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGPoint.self) { $0.frame(in: .named(Self.space)).origin } action: { textOrigin = $0 }
             }
             if !card.details.isEmpty {
                 if folded {
@@ -374,8 +448,8 @@ struct BoardCardView: View {
                         .transition(.opacity)
                 } else {
                     VStack(alignment: .leading, spacing: 3) {
-                        ForEach(card.details, id: \.line) { detail in
-                            BoardDetailRow(controller: controller, item: detail)
+                        ForEach(card.details, id: \.uid) { detail in
+                            BoardDetailRow(controller: controller, item: detail, column: column, card: id, lifted: lifted)
                         }
                     }
                     .padding(.leading, card.item.checked != nil ? style.cardSize + 9 : 0)
@@ -391,13 +465,13 @@ struct BoardCardView: View {
         }
         .overlay {
             RoundedRectangle(cornerRadius: BoardMetrics.cardRadius, style: .continuous)
-                .strokeBorder(isEditing && !lifted ? style.accent.opacity(0.6) : style.ink.opacity(lifted ? 0.14 : hovering ? 0.17 : 0.1),
-                              lineWidth: isEditing && !lifted ? 1.5 : 1)
+                .strokeBorder(isEditing ? style.accent.opacity(0.6) : style.ink.opacity(lifted ? 0.1 + 0.04 * lift : hovering ? 0.17 : 0.1),
+                              lineWidth: isEditing ? 1.5 : 1)
                 .animation(Motion.animation(.easeOut(duration: 0.15)), value: isEditing)
         }
         .overlay(alignment: .topTrailing) {
             if !card.details.isEmpty {
-                Button { controller.toggleFolded(card) } label: {
+                Button { controller.toggleFolded(id) } label: {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(style.muted)
@@ -406,58 +480,53 @@ struct BoardCardView: View {
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .pointerStyle(.link)
                 .help(folded ? "Show Details" : "Hide Details")
                 .padding(4)
-                .opacity(hovering || folded ? 1 : 0)
+                .opacity((hovering && !lifted) || folded ? 1 : 0)
             }
         }
         .shadow(color: .black.opacity(hovering && !lifted ? 0.07 : 0), radius: hovering ? 8 : 0, y: hovering ? 3 : 0)
-        .contentShape(.rect)
-        .onHover { h in withAnimation(Motion.animation(.easeOut(duration: 0.15))) { hovering = h } }
-        .onChange(of: controller.debugHover, initial: true) { _, v in if v == id { hovering = true } }
-        .onTapGesture { if !isEditing { controller.beginEditing(line: card.item.line) } }
-        .gesture(cardDrag)
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(BoardView.content)) } action: { f in
-            if !lifted { controller.cardFrames[id] = f }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
     }
 
-    private var isEditing: Bool { controller.editingID == id }
-
+    /// The card's text, or the field editing it: the same font, wrap and line spacing, so the card
+    /// keeps its size and the words stay where they were when one takes the other's place.
     @ViewBuilder
-    private func text(_ item: BoardItem, font: NSFont, muted: Bool, height: Binding<CGFloat>) -> some View {
-        if controller.isEditing(item) && !lifted {
-            BoardTextField(controller: controller, id: controller.id(ofLine: item.line), text: item.text, font: font,
-                           color: style.palette.ink, placeholder: "Card", height: height)
-                .frame(height: height.wrappedValue)
-                .alignmentGuide(.firstTextBaseline) { _ in BoardTextField.firstBaseline(for: font) }
-        } else {
-            Text(item.text.isEmpty ? AttributedString(" ") : BoardInline.attributed(item.text, font: font, style: style, muted: muted))
-                .font(Font(font))
-                .lineSpacing(1)
-                .fixedSize(horizontal: false, vertical: true)
-                .animation(Motion.animation(.easeOut(duration: 0.18)), value: muted)
+    private var text: some View {
+        let font = style.cardFont
+        Group {
+            if isEditing && !lifted {
+                BoardTextField(controller: controller, id: id, column: column, place: id, text: card.item.text, font: font,
+                               color: style.palette.ink, placeholder: "Card", height: fieldHeight) { fieldHeight = $0 }
+                    .alignmentGuide(.firstTextBaseline) { _ in BoardTextField.firstBaseline(for: font) }
+            } else {
+                Text(card.item.text.isEmpty ? AttributedString(" ") : BoardInline.attributed(card.item.text, font: font, style: style, muted: checked))
+                    .font(Font(font))
+                    .lineSpacing(1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .animation(Motion.animation(.easeOut(duration: 0.18)), value: checked)
+            }
         }
+        .animation(nil, value: isEditing)
     }
 
     private var cardDrag: some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named(BoardView.space))
             .onChanged { value in
-                guard !isEditing, !lifted else { return }
+                guard !lifted else { return }
                 let begins = controller.drag == nil
                 if begins {
                     guard !controller.dragSpent else { return }
-                    controller.beginCardDrag(card, at: value.startLocation)
+                    controller.beginCardDrag(id: id, at: value.startLocation)
                 }
+                guard controller.drag?.id == id else { return }
                 // Once the mouse monitor has the drag, it moves the copy (once per move, not twice).
                 if begins || controller.dragAnchor == nil { controller.moveDrag(to: value.location) }
                 controller.noteDragPointer(value.location)
             }
             .onEnded { _ in
                 if controller.dragSpent { controller.dragSpent = false; return }
-                controller.endDrag()
+                if controller.drag?.id == id { controller.endDrag() }
             }
     }
 }
@@ -466,32 +535,43 @@ struct BoardCardView: View {
 struct BoardDetailRow: View {
     @ObservedObject var controller: BoardController
     let item: BoardItem
-    @State private var height: CGFloat = 16
+    /// The column it's drawn in (its title's uid).
+    let column: Int
+    /// The card it's drawn in (its uid).
+    let card: Int
+    var lifted = false
+    @State private var height: CGFloat = 0
 
     private var style: BoardStyle { controller.style }
+    private var isEditing: Bool { !lifted && controller.editingID == item.uid }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
             if let checked = item.checked {
-                BoardCheckbox(checked: checked, size: (style.detailFont.pointSize * 0.95).rounded(), style: style) { controller.toggle(item) }
+                BoardCheckbox(checked: checked, size: (style.detailFont.pointSize * 0.95).rounded(), style: style) { controller.toggle(id: item.uid) }
                     .alignmentGuide(.firstTextBaseline) { d in d[.bottom] - (d.height - style.detailFont.capHeight) / 2 }
             } else {
                 Circle().fill(style.muted.opacity(0.7)).frame(width: 3.5, height: 3.5)
                     .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + style.detailFont.capHeight / 2 - 1.75 }
             }
-            if controller.isEditing(item) {
-                BoardTextField(controller: controller, id: controller.id(ofLine: item.line), text: item.text, font: style.detailFont,
-                               color: style.palette.ink, placeholder: "Detail", height: $height)
-                    .frame(height: height)
-            } else {
-                Text(item.text.isEmpty ? AttributedString(" ") : BoardInline.attributed(item.text, font: style.detailFont, style: style, muted: item.checked == true))
-                    .font(Font(style.detailFont))
-                    .foregroundStyle(style.ink.opacity(0.82))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(.rect)
-                    .onTapGesture { controller.beginEditing(line: item.line) }
+            Group {
+                if isEditing {
+                    BoardTextField(controller: controller, id: item.uid, column: column, place: card, text: item.text, font: style.detailFont,
+                                   color: style.palette.ink, placeholder: "Detail", lineSpacing: 0, height: height) { height = $0 }
+                        .alignmentGuide(.firstTextBaseline) { _ in BoardTextField.firstBaseline(for: style.detailFont) }
+                } else {
+                    Text(item.text.isEmpty ? AttributedString(" ") : BoardInline.attributed(item.text, font: style.detailFont, style: style, muted: item.checked == true))
+                        .font(Font(style.detailFont))
+                        .foregroundStyle(style.ink.opacity(0.82))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(.rect)
+                        .onTapGesture { location in
+                            if !lifted { controller.beginEditing(id: item.uid, caret: .point(location)) }
+                        }
+                }
             }
+            .animation(nil, value: isEditing)
         }
         .padding(.leading, CGFloat(max(0, item.depth - 2)) * 12)
     }
@@ -522,6 +602,7 @@ struct BoardCheckbox: View {
             .contentShape(.rect.inset(by: -4))
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .animation(Motion.animation(.spring(response: 0.28, dampingFraction: 0.7)), value: checked)
         .accessibilityLabel(checked ? "Checked" : "Unchecked")
     }
@@ -560,6 +641,7 @@ struct BoardAddRow: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .opacity(shown ? (emptyColumn && !hovering ? 0.75 : 1) : 0)
         .onHover { h in withAnimation(Motion.animation(.easeOut(duration: 0.15))) { hovering = h } }
         .animation(Motion.animation(.easeOut(duration: 0.15)), value: shown)
@@ -583,6 +665,7 @@ struct BoardAddColumnTile: View {
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .opacity(emphasised || hovering ? 1 : 0.5)
         .onHover { h in withAnimation(Motion.animation(.easeOut(duration: 0.15))) { hovering = h } }
         .help("Add Column")
@@ -597,15 +680,17 @@ struct BoardColumnMenu: View {
     let index: Int
     let count: Int
 
+    private var id: Int { column.title.uid }
+
     var body: some View {
         Menu {
-            Button("Rename") { controller.renameColumn(index) }
+            Button("Rename") { controller.renameColumn(id) }
             Divider()
-            Button("Move Left") { controller.moveColumn(index, by: -1) }.disabled(index == 0)
-            Button("Move Right") { controller.moveColumn(index, by: 1) }.disabled(index >= count - 1)
-            Button("Collapse") { controller.toggleCollapsed(column) }
+            Button("Move Left") { controller.moveColumn(id, by: -1) }.disabled(index == 0)
+            Button("Move Right") { controller.moveColumn(id, by: 1) }.disabled(index >= count - 1)
+            Button("Collapse") { controller.toggleCollapsed(id) }
             Divider()
-            Button("Delete Column…", role: .destructive) { controller.deleteColumn(index) }
+            Button("Delete Column…", role: .destructive) { controller.deleteColumn(id) }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 12, weight: .semibold))
@@ -615,6 +700,7 @@ struct BoardColumnMenu: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Column")

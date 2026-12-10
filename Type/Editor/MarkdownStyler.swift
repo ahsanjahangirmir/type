@@ -31,7 +31,8 @@ extension NSAttributedString.Key {
     static let typeAtomic = NSAttributedString.Key("TypeAtomic")
     /// Every line of a fenced code block.
     static let typeCodeBlock = NSAttributedString.Key("TypeCodeBlock")
-    /// Table rows; value is an `NSValue` holding the whole table's range.
+    /// Every line of a table, with its final newline; the value is the table's `TableMarker`.
+    /// The table is the attribute's run, so it follows edits made around it.
     static let typeTable = NSAttributedString.Key("TypeTable")
     /// The column borders of a table (a `TableLayout`), over the whole table.
     static let typeTableLayout = NSAttributedString.Key("TypeTableLayout")
@@ -40,11 +41,28 @@ extension NSAttributedString.Key {
     static let typeTableFill = NSAttributedString.Key("TypeTableFill")
 }
 
-/// Where a table's column borders are, measured from the start of each row's line.
+/// Marks the lines of one table (the value of `.typeTable`). A new one each time a table is styled,
+/// equal only to itself, so the attribute's run is exactly that table even next to another one.
+/// It holds no position: an absolute range went stale whenever text above the table changed
+/// without restyling it, and the table's grid and editing then worked on the wrong lines.
+final class TableMarker: NSObject {}
+
+/// Where a table's column borders are, measured from where its rows start: the column's leading
+/// edge, or nested under a list item, `indent` in from it (the item's text). Leading is the column's
+/// left edge, or its right one for a table laid out `rightToLeft`, whose first column is on the right.
 final class TableLayout: NSObject {
     let borders: [CGFloat]
-    init(borders: [CGFloat]) { self.borders = borders }
-    override func isEqual(_ object: Any?) -> Bool { (object as? TableLayout)?.borders == borders }
+    let indent: CGFloat
+    let rightToLeft: Bool
+    init(borders: [CGFloat], indent: CGFloat = 0, rightToLeft: Bool = false) {
+        self.borders = borders
+        self.indent = indent
+        self.rightToLeft = rightToLeft
+    }
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let o = object as? TableLayout else { return false }
+        return o.borders == borders && o.indent == indent && o.rightToLeft == rightToLeft
+    }
     override var hash: Int { borders.count }
 }
 
@@ -79,12 +97,19 @@ final class ImageSpec: NSObject {
     let path: String
     let width: CGFloat?
     let displaySize: CGSize
-    init(alt: String, path: String, width: CGFloat?, displaySize: CGSize) {
+    /// Nested under a list item: how far in from the column's leading edge the item's text starts,
+    /// where the image starts (its room is the rest of the column).
+    let inset: CGFloat
+    /// Whether the image keeps to the column's right edge: on a right-to-left page, or nested in a
+    /// list that runs right to left.
+    let rightToLeft: Bool
+    init(alt: String, path: String, width: CGFloat?, displaySize: CGSize, inset: CGFloat = 0, rightToLeft: Bool = false) {
         self.alt = alt; self.path = path; self.width = width; self.displaySize = displaySize
+        self.inset = inset; self.rightToLeft = rightToLeft
     }
     override func isEqual(_ object: Any?) -> Bool {
         guard let o = object as? ImageSpec else { return false }
-        return o.path == path && o.width == width && o.displaySize == displaySize && o.alt == alt
+        return o.path == path && o.width == width && o.displaySize == displaySize && o.alt == alt && o.inset == inset && o.rightToLeft == rightToLeft
     }
     override var hash: Int { path.hashValue ^ Int(displaySize.width) }
 
@@ -139,6 +164,10 @@ struct BlockRanges: Equatable {
 final class MarkdownStyler {
     private(set) var config: EditorConfig
     private var fontCache: [String: NSFont] = [:]
+    /// The marker for each table being styled (by its start), so all its rows share one.
+    private var tableMarkers: [Int: TableMarker] = [:]
+    /// Each top-level table's direction under Automatic, found once a style pass (its rows ask in turn).
+    private var tableDirections: [Int: Bool] = [:]
 
     /// Width available to block images (the text column).
     var columnWidth: CGFloat = 700
@@ -149,9 +178,15 @@ final class MarkdownStyler {
     /// The room a board takes, from its place among the page's boards and its source (see MarkdownStyler+Board).
     var boardHeightProvider: ((Int, String) -> CGFloat)?
     /// The size a diagram's code is drawn at on the page (see MarkdownStyler+Diagrams); nil draws no diagrams.
-    var diagramSize: ((String) -> CGSize)?
+    var diagramSize: ((String, CGFloat) -> CGSize)?
     /// Whether the diagram fenced at this location shows its code instead.
     var diagramShowsCode: ((Int) -> Bool)?
+    /// The list item the page is zoomed into, if any (see MarkdownStyler+Outline).
+    var listZoom: (() -> ListZoom?)?
+    /// That zoom, read once for each restyle.
+    private(set) var activeListZoom: ListZoom?
+    /// Whether the line being styled runs right to left (see `lineDirection`).
+    private(set) var lineRunsRightToLeft = false
 
     init(config: EditorConfig) { self.config = config }
 
@@ -207,6 +242,8 @@ final class MarkdownStyler {
     var textColor: NSColor { palette.ink }
     var syntaxColor: NSColor { palette.syntax }
     var mutedColor: NSColor { palette.muted }
+    /// What a bulleted or numbered item's text gains beyond a word-gap from its marker (3pt at 16pt).
+    var listMarkerGap: CGFloat { config.fontSize * 3 / 16 }
     var accentColor: NSColor { palette.accent }
     var codeBackground: NSColor { palette.code }
     var commentColor: NSColor { config.commentTint.nsColor }
@@ -223,6 +260,447 @@ final class MarkdownStyler {
         p.baseWritingDirection = config.direction.nsDirection
         p.alignment = .natural
         return p
+    }
+
+    /// With the direction set to Automatic, a line is laid out right to left whole when its first
+    /// strong letter is (Arabic, Hebrew…), as with Right to Left chosen: aligned and indented from the
+    /// right. TextKit on its own orders its letters so, but aligns it from the left (where the app's
+    /// language starts lines), and a list's nesting then doesn't show. A list keeps to one side: its
+    /// items, the lines written under them and the code nested in them all run as its first item with
+    /// a letter does (see `lineDirection`). Tables and drawn blocks keep the page's direction, and so
+    /// does code that isn't in a list.
+    ///
+    /// `rightToLeft` is how the line runs (`lineDirection`); `inList` whether it is a list's.
+    func followParagraphDirection(_ s: NSTextStorage, ns: NSString, line: NSRange, enclosing: NSRange, rightToLeft: Bool?, inList: Bool) {
+        if config.direction == .rightToLeft, line.length > 0, s.attribute(.typeCodeBlock, at: line.location, effectiveRange: nil) != nil {
+            return keepCodeLeftToRight(s, line: line)
+        }
+        guard config.direction == .natural, line.length > 0, let rightToLeft, rightToLeft || inList else { return }
+        let code = s.attribute(.typeCodeBlock, at: line.location, effectiveRange: nil) != nil
+        if code, !inList { return }
+        // A code block's fences are atomic lines of its own: they run as its lines do, so its background does too.
+        for key in [NSAttributedString.Key.typeTable, .typeAtomic, .typeBoard] where !(code && key == .typeAtomic)
+        && s.attribute(key, at: line.location, effectiveRange: nil) != nil { return }
+        let direction: NSWritingDirection = rightToLeft ? .rightToLeft : .leftToRight
+        s.enumerateAttribute(.paragraphStyle, in: enclosing) { value, r, _ in
+            let p = ((value as? NSParagraphStyle) ?? paragraphStyle()).mutableCopy() as! NSMutableParagraphStyle
+            p.baseWritingDirection = direction
+            s.addAttribute(.paragraphStyle, value: p, range: r)
+        }
+        if code, rightToLeft { keepCodeLeftToRight(s, line: line) }
+    }
+
+    /// Code in a line laid out right to left (nested in such a list item, or on a Right to Left page)
+    /// sits on the right, but reads left to right as code does: its punctuation stays where it was
+    /// written (at the line's ends the bidi algorithm would move it to the other side).
+    private func keepCodeLeftToRight(_ s: NSTextStorage, line: NSRange) {
+        let embedding = [NSNumber(value: NSWritingDirection.leftToRight.rawValue | NSWritingDirectionFormatType.embedding.rawValue)]
+        s.addAttribute(.writingDirection, value: embedding, range: line)
+    }
+
+    // MARK: Direction
+
+    /// A line as a list's direction goes: blank, a list item (numbered or not: a bulleted list and a
+    /// numbered one beside it are two lists, as they show), indented (under an item), or neither.
+    enum ListLine: Equatable { case blank, item(ordered: Bool), indented, other }
+
+    /// What `line` is to a list (as `BlockMap` takes lines): a line of code is a list's only when
+    /// indented (nested in an item), whatever it looks like.
+    static func listLine(_ ns: NSString, _ line: NSRange, inCode: Bool) -> ListLine {
+        let end = NSMaxRange(line)
+        var i = line.location
+        while i < end, ns.character(at: i) == 32 || ns.character(at: i) == 9 { i += 1 }
+        if i >= end || ns.character(at: i) == 10 || ns.character(at: i) == 13 { return .blank }
+        if i > line.location { return .indented }
+        if inCode { return .other }
+        // A bullet, or a number with "." or ")", and a space.
+        var j = i
+        let c = ns.character(at: j)
+        let bullet = c == 0x2D || c == 0x2A || c == 0x2B
+        if bullet {
+            j += 1
+        } else {
+            while j < end, (0x30...0x39).contains(ns.character(at: j)) { j += 1 }
+            guard j > i, j - i <= 9, j < end, ns.character(at: j) == 0x2E || ns.character(at: j) == 0x29 else { return .other }
+            j += 1
+        }
+        return j < end && (ns.character(at: j) == 32 || ns.character(at: j) == 9) ? .item(ordered: !bullet) : .other
+    }
+
+    /// The code block holding `location`, among `code` (in order).
+    static func codeBlock(at location: Int, in code: [NSRange]) -> NSRange? {
+        var lo = 0, hi = code.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if location < code[mid].location { hi = mid - 1 } else if location >= NSMaxRange(code[mid]) { lo = mid + 1 } else { return code[mid] }
+        }
+        return nil
+    }
+
+    static func listLine(_ ns: NSString, _ line: NSRange, code: [NSRange]) -> ListLine {
+        listLine(ns, line, inCode: codeBlock(at: line.location, in: code) != nil)
+    }
+
+    /// The text of the item on `line` (an `.item` line): past its marker, the spaces after it and a
+    /// task's box (as `MDPattern.list` matches them).
+    static func itemText(_ ns: NSString, _ line: NSRange) -> NSRange {
+        let end = NSMaxRange(line)
+        var i = line.location
+        func isSpace(_ k: Int) -> Bool { k < end && (ns.character(at: k) == 32 || ns.character(at: k) == 9) }
+        while isSpace(i) { i += 1 }
+        while i < end, !isSpace(i) { i += 1 }
+        while isSpace(i) { i += 1 }
+        if i + 3 < end, ns.character(at: i) == 0x5B, [32, 0x78, 0x58].contains(ns.character(at: i + 1)), ns.character(at: i + 2) == 0x5D, isSpace(i + 3) {
+            i += 3
+            while isSpace(i) { i += 1 }
+        }
+        return NSRange(location: i, length: end - i)
+    }
+
+    /// Where the list holding `line` starts (its first item's line) and whether it is numbered, looking
+    /// up past its items, the lines indented under them and blank lines; nil when `line` is in no list.
+    static func listStart(of line: NSRange, in ns: NSString, code: [NSRange]) -> (location: Int, ordered: Bool)? {
+        var first: (location: Int, ordered: Bool)?
+        var current = line
+        while true {
+            switch listLine(ns, current, code: code) {
+            case .other: return first
+            case .item(let ordered):
+                // An item of the other kind is the list before's.
+                if let first, first.ordered != ordered { return first }
+                first = (current.location, ordered)
+            case .blank, .indented: break
+            }
+            guard current.location > 0 else { return first }
+            current = ns.lineRange(for: NSRange(location: current.location - 1, length: 0))
+        }
+    }
+
+    /// The most items `listRunsRightToLeft` reads for a letter: a list with none in its first ones (of
+    /// numbers, or emoji) runs as TextKit takes it, so a key typed in a long one doesn't read it all.
+    static let listDirectionItems = 64
+
+    /// How the list starting at `start` (numbered as `ordered` says) runs: as its first item with a
+    /// letter does. Nil when none of its first `listDirectionItems` items has one.
+    static func listRunsRightToLeft(from start: Int, ordered: Bool, in ns: NSString, code: [NSRange]) -> Bool? {
+        var location = start, items = 0
+        while location < ns.length, items < listDirectionItems {
+            let line = ns.lineRange(for: NSRange(location: location, length: 0))
+            location = NSMaxRange(line)
+            switch listLine(ns, line, code: code) {
+            case .other where line.location > start: return nil
+            case .item(let o):
+                if o != ordered { return nil }
+                items += 1
+                if let rightToLeft = firstStrongRightToLeft(ns, itemText(ns, line)) { return rightToLeft }
+            default: break
+            }
+        }
+        return nil
+    }
+
+    /// Whether `line` is a quote's (not code's).
+    static func isQuoteLine(_ ns: NSString, _ line: NSRange, code: [NSRange]) -> Bool {
+        let end = NSMaxRange(line)
+        var i = line.location
+        while i < end, ns.character(at: i) == 32 || ns.character(at: i) == 9 { i += 1 }
+        return i < end && ns.character(at: i) == 0x3E && codeBlock(at: line.location, in: code) == nil
+    }
+
+    /// How far `quoteRunsRightToLeft` looks, each way.
+    static let quoteDirectionLines = 200
+
+    /// How a quote's line with no letter (an empty `>`, a year, a dash) runs: as the nearest line of the
+    /// quote with one does, above it or else below, so the quote keeps its side and its bar one piece.
+    static func quoteRunsRightToLeft(around line: NSRange, in ns: NSString, code: [NSRange]) -> Bool {
+        for up in [true, false] {
+            var current = line
+            for _ in 0..<quoteDirectionLines {
+                if up {
+                    guard current.location > 0 else { break }
+                    current = ns.lineRange(for: NSRange(location: current.location - 1, length: 0))
+                } else {
+                    guard NSMaxRange(current) < ns.length else { break }
+                    current = ns.lineRange(for: NSRange(location: NSMaxRange(current), length: 0))
+                }
+                guard isQuoteLine(ns, current, code: code) else { break }
+                if let rightToLeft = firstStrongRightToLeft(ns, current) { return rightToLeft }
+            }
+        }
+        return false
+    }
+
+    /// How the lines of a style pass run, in order (see `lineDirection`): the list the last ones were
+    /// in, and the lists' starts and directions found so far (the text doesn't change while styling, so
+    /// the pass that widens the range and the one that styles it share them).
+    struct DirectionPass {
+        var list: (start: Int, ordered: Bool, rightToLeft: Bool?)?
+        var starts: [Int: (location: Int, ordered: Bool)] = [:]
+        var directions: [Int: Bool?] = [:]
+    }
+
+    /// How `line` runs: true right to left, false left to right, nil as TextKit takes it (no letter
+    /// says); and whether it is a list's. With Automatic chosen, a list's line runs as the list does
+    /// (`listRunsRightToLeft`), a quote's line with no letter as its quote (`quoteRunsRightToLeft`), any
+    /// other line as its first strong letter does.
+    private func lineDirection(_ ns: NSString, line: NSRange, code: [NSRange], pass: inout DirectionPass) -> (rightToLeft: Bool?, inList: Bool) {
+        switch config.direction {
+        case .rightToLeft: return (true, false)
+        case .leftToRight: return (false, false)
+        case .natural: break
+        }
+        let kind = Self.listLine(ns, line, code: code)
+        switch kind {
+        case .other:
+            pass.list = nil
+        case .blank:
+            return (nil, pass.list != nil)
+        case .item, .indented:
+            if case .item(let ordered) = kind, let list = pass.list, list.ordered != ordered { pass.list = nil }
+            if pass.list == nil, let start = pass.starts[line.location] ?? Self.listStart(of: line, in: ns, code: code) {
+                pass.starts[line.location] = start
+                let rightToLeft: Bool?
+                if let known = pass.directions[start.location] {
+                    rightToLeft = known
+                } else {
+                    rightToLeft = Self.listRunsRightToLeft(from: start.location, ordered: start.ordered, in: ns, code: code)
+                    pass.directions[start.location] = .some(rightToLeft)
+                }
+                pass.list = (start.location, start.ordered, rightToLeft)
+            }
+            if let list = pass.list { return (list.rightToLeft, true) }
+        }
+        let own = Self.firstStrongRightToLeft(ns, line)
+        if own == nil, Self.isQuoteLine(ns, line, code: code) { return (Self.quoteRunsRightToLeft(around: line, in: ns, code: code), false) }
+        return (own == true, false)
+    }
+
+    /// `range` widened over each list it holds lines of whose lines outside it run otherwise than the
+    /// list now does: a list runs as its first item with a letter, so an edit there (or one joining or
+    /// splitting lists) can turn every line of it. Leaves `pass` with what it found of the lists.
+    func extendedOverListDirection(_ range: NSRange, storage s: NSTextStorage, in ns: NSString, code: [NSRange],
+                                   pass: inout DirectionPass) -> NSRange {
+        defer { pass.list = nil }
+        guard config.direction == .natural, range.length < ns.length else { return range }
+        var result = range
+        var checked = Set<Int>()
+        /// How a line is set now, as a list's line of that list would be.
+        func stale(_ location: Int, _ rightToLeft: Bool?) -> Bool {
+            let want: NSWritingDirection = rightToLeft.map { $0 ? .rightToLeft : .leftToRight } ?? .natural
+            let have = (s.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle)?.baseWritingDirection ?? .natural
+            return have != want
+        }
+        /// Whether a line of `kind` is past the end of a list numbered as `ordered` says.
+        func ends(_ kind: ListLine, ordered: Bool) -> Bool {
+            if case .item(let o) = kind { return o != ordered }
+            return kind == .other
+        }
+        func check(_ start: Int, ordered: Bool, _ rightToLeft: Bool?) {
+            guard checked.insert(start).inserted else { return }
+            // The list's first line before the range, and its first item or note after it: either set
+            // otherwise than the list now runs (an edit joined lists, or split one) and all of it restyles.
+            var outside: [Int] = start < range.location ? [start] : []
+            var location = NSMaxRange(range)
+            while location < ns.length {
+                let line = ns.lineRange(for: NSRange(location: location, length: 0))
+                location = NSMaxRange(line)
+                let kind = Self.listLine(ns, line, code: code)
+                if ends(kind, ordered: ordered) { break }
+                // A line of the list set as one (not a block that keeps the page's direction).
+                if kind != .blank, Self.codeBlock(at: line.location, in: code) == nil,
+                   ![NSAttributedString.Key.typeTable, .typeAtomic, .typeBoard].contains(where: { s.attribute($0, at: line.location, effectiveRange: nil) != nil }) {
+                    outside.append(line.location)
+                    break
+                }
+            }
+            guard outside.contains(where: { stale($0, rightToLeft) }) else { return }
+            // The whole list.
+            var end = start
+            location = start
+            while location < ns.length {
+                let line = ns.lineRange(for: NSRange(location: location, length: 0))
+                if line.location > start, ends(Self.listLine(ns, line, code: code), ordered: ordered) { break }
+                location = NSMaxRange(line)
+                end = location
+            }
+            result = NSUnionRange(result, NSRange(location: start, length: end - start))
+        }
+        var location = range.location
+        // The line right after the range too: a list may start there that the edit split off.
+        while location < ns.length, location <= NSMaxRange(range) {
+            let line = ns.lineRange(for: NSRange(location: location, length: 0))
+            location = NSMaxRange(line)
+            let direction = lineDirection(ns, line: line, code: code, pass: &pass)
+            if direction.inList, let list = pass.list { check(list.start, ordered: list.ordered, direction.rightToLeft) }
+        }
+        return result
+    }
+
+    /// `range` widened over the quote lines with no letter just above and below it: they run as the
+    /// nearest line of their quote with one (`quoteRunsRightToLeft`), which may be in the range.
+    func extendedOverQuoteDirection(_ range: NSRange, in ns: NSString, code: [NSRange]) -> NSRange {
+        guard config.direction == .natural else { return range }
+        var start = range.location, end = NSMaxRange(range)
+        for _ in 0..<Self.quoteDirectionLines {
+            guard start > 0 else { break }
+            let line = ns.lineRange(for: NSRange(location: start - 1, length: 0))
+            guard Self.isQuoteLine(ns, line, code: code), Self.firstStrongRightToLeft(ns, line) == nil else { break }
+            start = line.location
+        }
+        for _ in 0..<Self.quoteDirectionLines {
+            guard end < ns.length else { break }
+            let line = ns.lineRange(for: NSRange(location: end, length: 0))
+            guard Self.isQuoteLine(ns, line, code: code), Self.firstStrongRightToLeft(ns, line) == nil else { break }
+            end = NSMaxRange(line)
+        }
+        return NSRange(location: start, length: end - start)
+    }
+
+    /// Hidden syntax stays hidden in right-to-left text. There the bidi algorithm draws a bracket as
+    /// its mirror image (`[` as `]`), and TextKit lays the mirrored glyph out as an ordinary one: shown,
+    /// with its width, though the bracket is hidden. A hidden bracket is set left to right instead,
+    /// where nothing is mirrored. It takes no room, so the letters around it keep their order.
+    ///
+    /// A task's box is drawn over its hidden "[ ]", so in a line that runs right to left its text is
+    /// embedded right to left: else the brackets, now left to right, would join the text after them
+    /// when it is English (one run, laid out left to right) and the box would sit at the text's far end.
+    private func keepHiddenBracketsUnmirrored(_ s: NSTextStorage, ns: NSString, range: NSRange) {
+        let ltr = NSNumber(value: NSWritingDirection.leftToRight.rawValue | NSWritingDirectionFormatType.override.rawValue)
+        var paragraph = NSRange(location: NSNotFound, length: 0), rightToLeft = false
+        var brackets: [Int] = []
+        s.enumerateAttribute(.typeHidden, in: range) { value, run, _ in
+            guard value != nil else { return }
+            for i in run.location..<NSMaxRange(run) where Self.mirroredBrackets.contains(ns.character(at: i)) {
+                if !NSLocationInRange(i, paragraph) {
+                    paragraph = ns.paragraphRange(for: NSRange(location: i, length: 0))
+                    // As its letters may be laid out, or as the line is (an English item in a list that runs right to left).
+                    let runs = config.direction == .rightToLeft
+                        || (s.attribute(.paragraphStyle, at: i, effectiveRange: nil) as? NSParagraphStyle)?.baseWritingDirection == .rightToLeft
+                    rightToLeft = runs || Self.containsRightToLeft(ns, paragraph)
+                    if runs { keepTaskTextBesideItsBox(s, ns: ns, line: NSIntersectionRange(paragraph, range)) }
+                }
+                if rightToLeft { brackets.append(i) }
+            }
+        }
+        for i in brackets {
+            let outer = s.attribute(.writingDirection, at: i, effectiveRange: nil) as? [NSNumber] ?? []
+            s.addAttribute(.writingDirection, value: outer + [ltr], range: NSRange(location: i, length: 1))
+        }
+    }
+
+    /// The text of the task on `line` (one that runs right to left) embedded right to left.
+    private func keepTaskTextBesideItsBox(_ s: NSTextStorage, ns: NSString, line: NSRange) {
+        guard line.length > 0, let m = MDPattern.list.firstMatch(in: ns.substring(with: line), range: NSRange(location: 0, length: line.length)),
+              m.range(at: 3).location != NSNotFound else { return }
+        var end = NSMaxRange(line)
+        while end > line.location, ns.character(at: end - 1) == 10 || ns.character(at: end - 1) == 13 { end -= 1 }
+        let text = NSRange(location: line.location + m.range.length, length: max(0, end - line.location - m.range.length))
+        guard text.length > 0 else { return }
+        let rtl = NSNumber(value: NSWritingDirection.rightToLeft.rawValue | NSWritingDirectionFormatType.embedding.rawValue)
+        s.enumerateAttribute(.writingDirection, in: text) { value, r, _ in
+            s.addAttribute(.writingDirection, value: [rtl] + (value as? [NSNumber] ?? []), range: r)
+        }
+    }
+
+    /// `( ) < > [ ] { }`: the syntax characters right-to-left text draws mirrored.
+    static let mirroredBrackets: Set<unichar> = [40, 41, 60, 62, 91, 93, 123, 125]
+
+    /// A character that may be laid out right to left, or move what is beside it there (the Hebrew,
+    /// Arabic, Syriac, Thaana and N'Ko blocks and their presentation forms: letters, and their digits
+    /// and punctuation too).
+    static func isRightToLeftLetter(_ c: unichar) -> Bool {
+        (0x0590...0x08FF).contains(c) || (0xFB1D...0xFDFF).contains(c) || (0xFE70...0xFEFF).contains(c)
+    }
+
+    /// Whether `range` has any character in it that may be laid out right to left.
+    static func containsRightToLeft(_ ns: NSString, _ range: NSRange) -> Bool {
+        for i in range.location..<NSMaxRange(range) where isRightToLeftLetter(ns.character(at: i)) { return true }
+        return false
+    }
+
+    /// Whether the first strong letter in `line` is a right-to-left one, as the bidi algorithm takes a
+    /// paragraph's direction (see `firstStrongRightToLeft`).
+    static func startsRightToLeft(_ ns: NSString, _ line: NSRange) -> Bool {
+        firstStrongRightToLeft(ns, line) == true
+    }
+
+    /// The direction of the first strong character in `range`, as the bidi algorithm finds a
+    /// paragraph's (rule P2): true for one of class R or AL (Hebrew and Arabic letters…), false for a
+    /// letter of class L (Latin, Greek, Han…), nil when there is none. Digits (Arabic-Indic ones too),
+    /// marks, punctuation and spaces are weak or neutral and don't count, and neither do class L's few
+    /// characters that aren't letters (Devanagari digits, Roman numerals): a letter decides.
+    static func firstStrongRightToLeft(_ ns: NSString, _ range: NSRange) -> Bool? {
+        var end = NSMaxRange(range)
+        // The paragraph's own text only, up to a paragraph separator (rule P1).
+        for j in range.location..<end where paragraphSeparators.contains(ns.character(at: j)) {
+            end = j
+            break
+        }
+        // Letters outside the right-to-left scripts are left to right: up to the first character that
+        // may be laid out right to left (or set a direction), a letter decides, with no bidi pass.
+        var i = range.location
+        var pastASCII: Int?
+        while i < end {
+            let c = ns.character(at: i)
+            if c < 0x80 {
+                if (65...90).contains(c) || (97...122).contains(c) { return false }
+                i += 1
+                continue
+            }
+            if pastASCII == nil { pastASCII = i }
+            var scalar = UInt32(c), width = 1
+            if UTF16.isLeadSurrogate(c), i + 1 < end, UTF16.isTrailSurrogate(ns.character(at: i + 1)) {
+                scalar = 0x10000 + ((UInt32(c) - 0xD800) << 10) + (UInt32(ns.character(at: i + 1)) - 0xDC00)
+                width = 2
+            }
+            if mayRunRightToLeft(scalar) { break }
+            if let u = Unicode.Scalar(scalar), letters.contains(u) { return false }
+            i += width
+        }
+        guard i < end, let from = pastASCII else { return nil }
+        // The rest (from the first character past ASCII) by the bidi algorithm itself: the direction it
+        // gives the text, and with a Hebrew letter put after it, whether it had a strong character at
+        // all (else the letter decides).
+        let rest = ns.substring(with: NSRange(location: from, length: end - from))
+        if paragraphRunsRightToLeft(rest) { return true }
+        return paragraphRunsRightToLeft(rest + "\u{05D0}") ? nil : false
+    }
+
+    /// A character the bidi algorithm may lay out right to left, or that sets a direction: the
+    /// right-to-left scripts' blocks (with their digits and punctuation), and the direction marks,
+    /// embeddings and isolates.
+    static func mayRunRightToLeft(_ scalar: UInt32) -> Bool {
+        (0x0590...0x08FF).contains(scalar) || (0xFB1D...0xFDFF).contains(scalar) || (0xFE70...0xFEFF).contains(scalar)
+            || (0x200E...0x200F).contains(scalar) || (0x202A...0x202E).contains(scalar) || (0x2066...0x2069).contains(scalar)
+            || (0x10800...0x10FFF).contains(scalar) || (0x1E800...0x1EFFF).contains(scalar)
+    }
+
+    /// Letters (Unicode's L classes, no marks): left to right, outside `mayRunRightToLeft`. Not the
+    /// modifier letters the bidi algorithm takes as neutral (class ON), as it does punctuation (ˈ, ʹ…).
+    private static let letters: CharacterSet = {
+        var set = CharacterSet.letters.subtracting(.nonBaseCharacters)
+        for (a, b) in [(0x02B9, 0x02BA), (0x02C6, 0x02CF), (0x02EC, 0x02EC), (0x0374, 0x0374), (0x2E2F, 0x2E2F),
+                       (0xA67F, 0xA67F), (0xA717, 0xA71F), (0xA788, 0xA788)] as [(UInt32, UInt32)] {
+            set.remove(charactersIn: Unicode.Scalar(a)!...Unicode.Scalar(b)!)
+        }
+        return set
+    }()
+
+    /// The characters that end a paragraph for the bidi algorithm (class B).
+    private static let paragraphSeparators: Set<unichar> = [0x0A, 0x0D, 0x1C, 0x1D, 0x1E, 0x85, 0x2029]
+
+    /// Whether the bidi algorithm lays `text` (one paragraph's) out right to left: the level it gives a
+    /// paragraph separator put after it, which is the paragraph's own (rules P2 and P3, left to right
+    /// when no character is strong).
+    private static func paragraphRunsRightToLeft(_ text: String) -> Bool {
+        let probe = text + "\u{2029}"
+        let length = (probe as NSString).length
+        guard let attributed = CFAttributedStringCreate(nil, probe as CFString, nil) else { return false }
+        var levels = [UInt8](repeating: 0, count: length)
+        var directions = [UInt8](repeating: 0, count: length)
+        _ = CFAttributedStringGetBidiLevelsAndResolvedDirections(attributed, CFRange(location: 0, length: length),
+                                                                 Int8(NSWritingDirection.natural.rawValue), &levels, &directions)
+        return levels[length - 1] & 1 == 1
     }
 
     /// Code and table lines sit flush against each other.
@@ -305,18 +783,44 @@ final class MarkdownStyler {
         if range.location == NSNotFound { range = full }
         // A list item's spacing depends on the line after it, so restyle the line above too.
         if range.location > 0 { range = NSUnionRange(range, ns.paragraphRange(for: NSRange(location: range.location - 1, length: 0))) }
-        // Column widths depend on every row, so a table is always restyled whole.
-        let probe = NSRange(location: max(0, range.location - 1), length: min(full.length - max(0, range.location - 1), range.length + 2))
-        let tables = blocks.tables.filter { NSIntersectionRange($0, probe).length > 0 || NSLocationInRange(range.location, $0) }
+        // A list item's continuation lines sit under its text, so they follow it (MarkdownStyler+Outline).
+        activeListZoom = listZoom?()
+        range = extendedOverContinuations(range, edited: requested, in: ns)
+        // Column widths depend on every row, so a table is always restyled whole. So is a table the
+        // edit broke up or shortened (found by its styling, which still covers what it was): none of
+        // its old rows may keep a table's hidden pipes and grid once they aren't one.
+        func probe(_ r: NSRange) -> NSRange {
+            NSRange(location: max(0, r.location - 1), length: min(full.length - max(0, r.location - 1), r.length + 2))
+        }
+        if range.length < full.length {
+            var former: [NSRange] = []
+            storage.enumerateAttribute(.typeTable, in: probe(range)) { value, run, _ in
+                guard value != nil else { return }
+                var whole = run
+                _ = storage.attribute(.typeTable, at: run.location, longestEffectiveRange: &whole, in: full)
+                former.append(whole)
+            }
+            for t in former { range = NSUnionRange(range, ns.paragraphRange(for: t)) }
+        }
+        let tables = blocks.tables.filter { NSIntersectionRange($0, probe(range)).length > 0 || NSLocationInRange(range.location, $0) }
         for t in tables { range = NSUnionRange(range, ns.paragraphRange(for: t)) }
+        tableMarkers = Dictionary(uniqueKeysWithValues: tables.map { ($0.location, TableMarker()) })
+        tableDirections = [:]
         let boards = BoardScanner.blocks(in: ns, comments: blocks.comments)
         range = expandedOverBoards(range, boards: boards, in: ns)
+        var directions = DirectionPass()
+        range = extendedOverListDirection(range, storage: storage, in: ns, code: blocks.code, pass: &directions)
+        range = extendedOverQuoteDirection(range, in: ns, code: blocks.code)
 
         storage.beginEditing()
         storage.setAttributes(baseAttributes, range: range)
 
         ns.enumerateSubstrings(in: range, options: [.byParagraphs, .substringNotRequired]) { _, line, enclosing, _ in
+            let direction = self.lineDirection(ns, line: line, code: blocks.code, pass: &directions)
+            self.lineRunsRightToLeft = direction.rightToLeft == true
             self.styleLine(storage, ns: ns, line: line, enclosing: enclosing, blocks: blocks)
+            self.followParagraphDirection(storage, ns: ns, line: line, enclosing: enclosing,
+                                          rightToLeft: direction.rightToLeft, inList: direction.inList)
         }
         for t in tables { alignTable(storage, ns: ns, table: t) }
         spaceAfterCodeBlocks(storage, ns: ns, range: range, blocks: blocks)
@@ -336,6 +840,7 @@ final class MarkdownStyler {
             }
         }
         styleBoards(storage, ns: ns, range: range, boards: boards)
+        keepHiddenBracketsUnmirrored(storage, ns: ns, range: range)
         storage.endEditing()
     }
 
@@ -359,8 +864,16 @@ final class MarkdownStyler {
         // Fenced code blocks
         if let block = blocks.code.first(where: { NSIntersectionRange($0, enclosing).length > 0 || NSLocationInRange(line.location, $0) }) {
             if styleDiagramLine(s, ns: ns, line: line, enclosing: enclosing, block: block) { return }
+            // Nested under a list item, the block sits under the item's text, its background too.
+            let nesting = nestedCodeIndent(s, ns: ns, block: block)
+            func indented(_ style: NSParagraphStyle) -> NSParagraphStyle {
+                guard let nesting, let p = style.mutableCopy() as? NSMutableParagraphStyle else { return style }
+                p.headIndent = nesting.indent
+                p.firstLineHeadIndent = nesting.indent
+                return p
+            }
             s.addAttributes([.font: font(mono: true), .backgroundColor: codeBackground, .typeCode: true,
-                             .typeCodeBlock: true, .paragraphStyle: tightParagraphStyle], range: enclosing)
+                             .typeCodeBlock: true, .paragraphStyle: indented(tightParagraphStyle)], range: enclosing)
             let text = ns.substring(with: line)
             let trimmed = text.trimmingCharacters(in: .whitespaces)
             let isFence = line.location == block.location || ((trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")) && NSMaxRange(line) >= NSMaxRange(block) - 1)
@@ -370,8 +883,12 @@ final class MarkdownStyler {
                 if line.length > 0 { s.addAttribute(.typeAtomic, value: AtomicKind.fence.rawValue, range: line) }
                 let p = NSMutableParagraphStyle()
                 p.lineHeightMultiple = 0.45
-                s.addAttribute(.paragraphStyle, value: p, range: enclosing)
+                // The page's direction, as the block's other lines have (so its background is one box).
+                p.baseWritingDirection = config.direction.nsDirection
+                s.addAttribute(.paragraphStyle, value: indented(p), range: enclosing)
             }
+            let nestingChars = nesting.map { Self.leadingBlankChars(ns, line, columns: $0.columns) } ?? 0
+            hideRange(s, NSRange(location: line.location, length: max(zoomHiddenIndent(ns, line: line), nestingChars)), prefix: true)
             return
         }
         // A blank line is a full body line (base attributes), so the caret sits
@@ -406,6 +923,13 @@ final class MarkdownStyler {
             s.addAttributes([.foregroundColor: syntaxColor, .kern: config.fontSize * 0.4], range: line)
             hideRange(s, line)
             s.addAttributes([.typeRule: true, .typeAtomic: AtomicKind.rule.rawValue], range: line)
+            // Nested under a list item, the rule runs from the item's text (its paragraph's indent and
+            // direction say where), as the item's other lines do.
+            if let nesting = nestedCodeIndent(s, ns: ns, block: line), nesting.indent > 0 {
+                let p = paragraphStyle(headIndent: nesting.indent, firstLineIndent: nesting.indent).mutableCopy() as! NSMutableParagraphStyle
+                p.baseWritingDirection = lineRunsRightToLeft ? .rightToLeft : .leftToRight
+                s.addAttribute(.paragraphStyle, value: p, range: enclosing)
+            }
             return
         }
 
@@ -440,6 +964,10 @@ final class MarkdownStyler {
         }
         // Lists & tasks
         else if let m = MDPattern.list.firstMatch(in: text, range: textRange) {
+            if activeListZoom?.title.location == line.location {
+                return styleZoomTitle(s, ns: ns, line: line, enclosing: enclosing, match: m)
+            }
+            let hiddenIndent = zoomHiddenIndent(ns, line: line)
             let markerRange = NSRange(location: line.location, length: m.range.length)
             let bullet = NSRange(location: line.location + m.range(at: 2).location, length: m.range(at: 2).length)
             let isTask = m.range(at: 3).location != NSNotFound
@@ -467,7 +995,7 @@ final class MarkdownStyler {
                 let trailing = NSRange(location: box.location + 3, length: max(0, box.length - 3))
                 s.addAttribute(.typeHiddenPrefix, value: true, range: trailing)
                 let markerWidth = boxWidth + (ns.substring(with: trailing) as NSString).size(withAttributes: [.font: font()]).width
-                indentList(s, indent: NSRange(location: line.location, length: m.range(at: 1).length), markerWidth: markerWidth, enclosing: enclosing)
+                indentList(s, indent: NSRange(location: line.location, length: m.range(at: 1).length), markerWidth: markerWidth, enclosing: enclosing, hidden: hiddenIndent)
                 styleInline(s, ns: ns, range: NSRange(location: NSMaxRange(markerRange), length: NSMaxRange(line) - NSMaxRange(markerRange)))
                 return
             } else if "-*+".contains(ns.substring(with: bullet)) {
@@ -479,12 +1007,32 @@ final class MarkdownStyler {
                 let target = ("1. " as NSString).size(withAttributes: [.font: font()]).width
                 if target > natural { s.addAttribute(.kern, value: target - natural, range: bullet) }
             }
+            // The text sits a little further from its bullet or number than a word-gap, so the ring a
+            // folded item shows (and the halo under the pointer) has room between them.
+            let last = NSRange(location: NSMaxRange(bullet) - 1, length: 1)
+            let kerned = (s.attribute(.kern, at: last.location, effectiveRange: nil) as? CGFloat) ?? 0
+            s.addAttribute(.kern, value: kerned + listMarkerGap, range: last)
             let indentLength = m.range(at: 1).length
             let markerText = (visiblePrefix as NSString).substring(from: indentLength)
             var markerWidth = (markerText as NSString).size(withAttributes: [.font: font()]).width
-            if let kern = s.attribute(.kern, at: bullet.location, effectiveRange: nil) as? CGFloat { markerWidth += kern }
-            indentList(s, indent: NSRange(location: line.location, length: indentLength), markerWidth: markerWidth, enclosing: enclosing)
+            for i in bullet.location..<NSMaxRange(bullet) {
+                if let kern = s.attribute(.kern, at: i, effectiveRange: nil) as? CGFloat { markerWidth += kern }
+            }
+            // Right to left a glyph's kerning lands on its right, between the margin and the bullet:
+            // there it goes on the space after the bullet instead, so the bullet keeps to the margin
+            // and the gap faces the text, as left to right.
+            let space = NSMaxRange(bullet)
+            if space < NSMaxRange(markerRange), ns.character(at: space) == 32, lineRunsRightToLeft,
+               let kern = s.attribute(.kern, at: last.location, effectiveRange: nil) as? CGFloat {
+                s.removeAttribute(.kern, range: last)
+                s.addAttribute(.kern, value: kern, range: NSRange(location: space, length: 1))
+            }
+            indentList(s, indent: NSRange(location: line.location, length: indentLength), markerWidth: markerWidth, enclosing: enclosing, hidden: hiddenIndent)
             contentStart = NSMaxRange(markerRange)
+        }
+        // Lines indented under a list item
+        else if let start = styleContinuationLine(s, ns: ns, line: line, enclosing: enclosing) {
+            contentStart = start
         }
 
         styleInline(s, ns: ns, range: NSRange(location: contentStart, length: NSMaxRange(line) - contentStart))
@@ -492,14 +1040,17 @@ final class MarkdownStyler {
 
     /// Indents a list item: the item sits `listIndent` in from the margin, each
     /// nesting level (a tab or four spaces) steps in by `levelIndent`, and wrapped
-    /// lines align with the text after the marker.
-    private func indentList(_ s: NSTextStorage, indent: NSRange, markerWidth: CGFloat, enclosing: NSRange) {
+    /// lines align with the text after the marker. The first `hidden` characters of the indentation
+    /// are hidden (in a zoomed list item, what nests its lines under it).
+    private func indentList(_ s: NSTextStorage, indent: NSRange, markerWidth: CGFloat, enclosing: NSRange, hidden: Int = 0) {
         let base = (config.fontSize * 1.2).rounded()
         let level = (config.fontSize * 1.5).rounded()
         let spaceWidth = (" " as NSString).size(withAttributes: [.font: font()]).width
         let ns = s.string as NSString
         var leading: CGFloat = 0
-        for i in indent.location..<NSMaxRange(indent) {
+        let hidden = min(hidden, indent.length)
+        hideRange(s, NSRange(location: indent.location, length: hidden), prefix: true)
+        for i in (indent.location + hidden)..<NSMaxRange(indent) {
             if ns.character(at: i) == 9 {
                 leading = (leading / level).rounded(.down) * level + level
             } else {
@@ -511,13 +1062,7 @@ final class MarkdownStyler {
         p.tabStops = (1...12).map { NSTextTab(textAlignment: .natural, location: base + CGFloat($0) * level) }
         p.defaultTabInterval = level
         // Items of one list sit close together, like Word and Notes; the gap comes after the list.
-        let next = NSMaxRange(enclosing)
-        if next < ns.length {
-            let nextLine = ns.lineRange(for: NSRange(location: next, length: 0))
-            if MDPattern.list.firstMatch(in: ns.substring(with: nextLine), range: NSRange(location: 0, length: nextLine.length)) != nil {
-                p.paragraphSpacing = (config.fontSize * 0.2).rounded()
-            }
-        }
+        if continuesList(after: enclosing, in: ns) { p.paragraphSpacing = (config.fontSize * 0.2).rounded() }
         s.addAttribute(.paragraphStyle, value: p, range: enclosing)
     }
 
@@ -530,10 +1075,15 @@ final class MarkdownStyler {
             width = ImageSpec.width(fromTitle: text.substring(with: m.range(at: 3)))
         }
         guard let image = imageProvider?(path), image.size.width > 0 else { return false }
-        let maxWidth = max(80, columnWidth)
+        // Nested under a list item it starts at the item's text and has the rest of the column; it
+        // keeps to the side its list runs from (a top-level one to the page's).
+        let nesting = nestedCodeIndent(s, ns: s.string as NSString, block: line)
+        let inset = nesting?.indent ?? 0
+        let rightToLeft = nesting != nil ? lineRunsRightToLeft : config.direction == .rightToLeft
+        let maxWidth = max(80, columnWidth - inset)
         let w = min(width ?? image.size.width, maxWidth)
         let size = CGSize(width: w.rounded(), height: (w * image.size.height / image.size.width).rounded())
-        let spec = ImageSpec(alt: alt, path: path, width: width, displaySize: size)
+        let spec = ImageSpec(alt: alt, path: path, width: width, displaySize: size, inset: inset, rightToLeft: rightToLeft)
 
         s.addAttributes([.typeHidden: true, .typeImage: spec, .typeAtomic: AtomicKind.image.rawValue], range: line)
         let p = NSMutableParagraphStyle()
@@ -566,9 +1116,17 @@ final class MarkdownStyler {
     private func styleTableRow(_ s: NSTextStorage, ns: NSString, text: String, line: NSRange, enclosing: NSRange, table: NSRange) {
         let isHeader = line.location == table.location
         let isDivider = !isHeader && MDPattern.tableDivider.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
-        s.addAttributes([.font: tableFont(header: isHeader), .typeTable: NSValue(range: table)], range: enclosing)
+        let marker = tableMarkers[table.location] ?? TableMarker()
+        tableMarkers[table.location] = marker
+        s.addAttributes([.font: tableFont(header: isHeader), .typeTable: marker], range: enclosing)
         let p = NSMutableParagraphStyle()
-        p.baseWritingDirection = config.direction.nsDirection
+        // One direction for the whole table, so its rows line up (each row's own letters would turn
+        // some of them); nested under a list item, it sits under the item's text.
+        let nesting = nestedCodeIndent(s, ns: ns, block: table)
+        let rightToLeft = tableRunsRightToLeft(ns, table: table, nested: nesting != nil)
+        p.baseWritingDirection = rightToLeft ? .rightToLeft : .leftToRight
+        p.headIndent = nesting?.indent ?? 0
+        p.firstLineHeadIndent = nesting?.indent ?? 0
         p.lineBreakMode = .byClipping
         if isDivider {
             p.minimumLineHeight = 1
@@ -583,14 +1141,22 @@ final class MarkdownStyler {
         p.paragraphSpacing = pad
         p.lineHeightMultiple = 1.05
         s.addAttribute(.paragraphStyle, value: p, range: enclosing)
+        // Indentation before the first border takes no room, so every row starts at the margin (nested
+        // under an item, at its text: the paragraph's indent), whichever way the table runs.
+        let lead = Self.leadingBlanks(ns, line)
+        if lead.chars > 0, !lead.blank { hideRange(s, NSRange(location: line.location, length: lead.chars), prefix: true) }
         let pipeFont = tableFont(header: false)
         // A hidden pipe is drawn as a space with the pipe's advance: the grid
         // owns the borders, and no temporary colour (focus dimming, typing
         // fades) can bring the glyph back.
         let pipeKern = Self.width(of: "|", in: pipeFont) - Self.width(of: " ", in: pipeFont)
+        // A border is a strong character of the table's direction, so cells keep their order whatever
+        // their letters are (a neutral pipe between two Hebrew cells would join them, swapped, in a
+        // table laid out left to right, and digits in one laid out right to left).
+        let border = NSNumber(value: (rightToLeft ? NSWritingDirection.rightToLeft : .leftToRight).rawValue | NSWritingDirectionFormatType.override.rawValue)
         for i in Self.pipes(in: text) {
             // Same pipe width in every row (a bold header pipe is wider), so borders line up.
-            var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.clear, .font: pipeFont]
+            var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.clear, .font: pipeFont, .writingDirection: [border]]
             attributes[.typeGlyph] = " "; attributes[.kern] = pipeKern
             s.addAttributes(attributes, range: NSRange(location: line.location + i, length: 1))
         }
@@ -599,6 +1165,27 @@ final class MarkdownStyler {
             return
         }
         styleInline(s, ns: ns, range: line)
+    }
+
+    /// Whether `table` is laid out right to left: as the page is set; with Automatic, nested under a
+    /// list item as the item's list runs (it is the item's), else as the first letter in it does.
+    private func tableRunsRightToLeft(_ ns: NSString, table: NSRange, nested: Bool) -> Bool {
+        switch config.direction {
+        case .rightToLeft: return true
+        case .leftToRight: return false
+        case .natural: break
+        }
+        if nested { return lineRunsRightToLeft }
+        if let known = tableDirections[table.location] { return known }
+        var rightToLeft = false
+        var at = table.location
+        while at < NSMaxRange(table) {
+            let row = ns.lineRange(for: NSRange(location: at, length: 0))
+            if let strong = Self.firstStrongRightToLeft(ns, row) { rightToLeft = strong; break }
+            at = NSMaxRange(row)
+        }
+        tableDirections[table.location] = rightToLeft
+        return rightToLeft
     }
 
     /// Offsets of the cell-border pipes in a table row (escaped `\|` and pipes in code are skipped).
@@ -665,10 +1252,23 @@ final class MarkdownStyler {
             }
         }
         let pad = tableCellPadding
+        let style = s.attribute(.paragraphStyle, at: table.location, effectiveRange: nil) as? NSParagraphStyle
+        let rightToLeft = style?.baseWritingDirection == .rightToLeft
         for row in rows {
-            // Indentation before the first border takes no room, so every row starts at the margin.
-            if let first = row.cells.first, first.pipe > row.line.location {
-                for i in row.line.location..<first.pipe { addKern(s, at: i, -visibleWidth(s, NSRange(location: i, length: 1))) }
+            if rightToLeft {
+                // Right to left a glyph's kerning lands on its right, the side the row starts from. So
+                // every border carries it all: the padding before its cell's text, and the fill of the
+                // cell before it (its own right), which then ends where that cell's column does.
+                for (c, cell) in row.cells.enumerated() {
+                    var kern = pad - visibleWidth(s, cell.lead)
+                    if c > 0 { kern += widths[c - 1] + pad - visibleWidth(s, row.cells[c - 1].content) - visibleWidth(s, row.cells[c - 1].trail) }
+                    addKern(s, at: cell.pipe, kern)
+                }
+                if let last = row.cells.last, last.closed, NSMaxRange(last.segment) < NSMaxRange(row.line) {
+                    let c = row.cells.count - 1
+                    addKern(s, at: NSMaxRange(last.segment), widths[c] + pad - visibleWidth(s, last.content) - visibleWidth(s, last.trail))
+                }
+                continue
             }
             for (c, cell) in row.cells.enumerated() {
                 addKern(s, at: cell.pipe, pad - visibleWidth(s, cell.lead))
@@ -688,7 +1288,7 @@ final class MarkdownStyler {
         let pipeWidth = Self.width(of: "|", in: tableFont(header: false))
         var borders: [CGFloat] = [(pipeWidth / 2).rounded()]
         for w in widths { borders.append(borders[borders.count - 1] + pipeWidth + 2 * pad + w) }
-        s.addAttribute(.typeTableLayout, value: TableLayout(borders: borders.map { $0.rounded() }), range: table)
+        s.addAttribute(.typeTableLayout, value: TableLayout(borders: borders.map { $0.rounded() }, indent: style?.headIndent ?? 0, rightToLeft: rightToLeft), range: table)
     }
 
     private static func isBlank(_ c: unichar) -> Bool { c == 32 || c == 9 }
@@ -707,18 +1307,22 @@ final class MarkdownStyler {
         return nil
     }
 
-    /// Width of the characters in `range` that are actually drawn.
+    /// Width of the characters in `range` that are actually drawn. Measured without the paragraph's
+    /// style: in a paragraph laid out right to left, trailing blanks measure nothing (a cell's padding
+    /// spaces among them), though they take their room in the row.
     private func visibleWidth(_ s: NSTextStorage, _ range: NSRange) -> CGFloat {
         guard range.length > 0 else { return 0 }
         var width: CGFloat = 0
         s.enumerateAttribute(.typeHidden, in: range) { hidden, run, _ in
             guard hidden == nil else { return }
-            width += s.attributedSubstring(from: run).size().width
+            let piece = NSMutableAttributedString(attributedString: s.attributedSubstring(from: run))
+            piece.removeAttribute(.paragraphStyle, range: NSRange(location: 0, length: piece.length))
+            width += piece.size().width
         }
         return width
     }
 
-    private func styleInline(_ s: NSTextStorage, ns: NSString, range: NSRange) {
+    func styleInline(_ s: NSTextStorage, ns: NSString, range: NSRange) {
         guard range.length > 0 else { return }
         let source = ns.substring(with: range)
         // Escaped characters are hidden behind placeholders so no pattern can use them as syntax.
@@ -822,7 +1426,7 @@ final class MarkdownStyler {
     }
 
     /// A syntax marker: dimmed and hidden.
-    private func marker(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
+    func marker(_ s: NSTextStorage, _ r: NSRange, prefix: Bool = false) {
         dim(s, r)
         hideRange(s, r, prefix: prefix)
     }

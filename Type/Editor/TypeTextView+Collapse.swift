@@ -27,26 +27,60 @@ extension TypeTextView {
         return nil
     }
 
-    /// The whole run of collapsed text around `i` (spans and styler runs together), if `i` is collapsed.
-    func collapsedRun(containing i: Int) -> NSRange? {
+    /// The whole run of collapsed text around `i` (spans and styler runs together), if `i` is collapsed,
+    /// as far as `limit` reaches (all of the text by default). Only a styler run is looked up beyond the
+    /// character it starts at, so a page with nothing collapsed by the styler costs no scan of its runs.
+    func collapsedRun(containing i: Int, within limit: NSRange? = nil) -> NSRange? {
         guard let s = textStorage, isCollapsed(i) else { return nil }
+        let bounds = limit.map { NSIntersectionRange($0, NSRange(location: 0, length: s.length)) } ?? NSRange(location: 0, length: s.length)
+        guard NSLocationInRange(i, bounds) else { return nil }
+        /// The styler's run of collapsed text holding `j`, if it is in one.
+        func stylerRun(at j: Int) -> NSRange? {
+            guard s.attribute(.typeCollapsed, at: j, effectiveRange: nil) != nil else { return nil }
+            var run = NSRange()
+            return s.attribute(.typeCollapsed, at: j, longestEffectiveRange: &run, in: bounds) != nil ? run : nil
+        }
         var start = i, end = i + 1
         for _ in 0..<64 {
             let before = start, after = end
-            if let span = collapsedSpan(containing: start) { start = min(start, span.location) }
-            if let span = collapsedSpan(containing: end - 1) { end = max(end, NSMaxRange(span)) }
-            var run = NSRange()
-            if s.attribute(.typeCollapsed, at: start, longestEffectiveRange: &run, in: NSRange(location: 0, length: s.length)) != nil {
-                start = min(start, run.location)
-            }
-            if s.attribute(.typeCollapsed, at: end - 1, longestEffectiveRange: &run, in: NSRange(location: 0, length: s.length)) != nil {
-                end = max(end, NSMaxRange(run))
-            }
-            if start > 0, isCollapsed(start - 1) { start -= 1 }
-            if end < s.length, isCollapsed(end) { end += 1 }
+            if let span = collapsedSpan(containing: start) { start = max(bounds.location, min(start, span.location)) }
+            if let span = collapsedSpan(containing: end - 1) { end = min(NSMaxRange(bounds), max(end, NSMaxRange(span))) }
+            if let run = stylerRun(at: start) { start = min(start, run.location) }
+            if let run = stylerRun(at: end - 1) { end = max(end, NSMaxRange(run)) }
+            if start > bounds.location, isCollapsed(start - 1) { start -= 1 }
+            if end < NSMaxRange(bounds), isCollapsed(end) { end += 1 }
             if start == before && end == after { break }
         }
         return NSRange(location: start, length: end - start)
+    }
+
+    /// The parts of `chars` that aren't on collapsed lines, in order. Each lookup keeps to `chars`.
+    func uncollapsedRanges(in chars: NSRange) -> [NSRange] {
+        guard let s = textStorage else { return [chars] }
+        var parts: [NSRange] = [], i = chars.location
+        let end = min(NSMaxRange(chars), s.length)
+        let drawn = NSRange(location: i, length: max(0, end - i))
+        while i < end {
+            if let run = collapsedRun(containing: i, within: drawn) { i = NSMaxRange(run); continue }
+            var next = min(end, firstCollapsedSpan(after: i)?.location ?? end)
+            var plain = NSRange()
+            if s.attribute(.typeCollapsed, at: i, longestEffectiveRange: &plain, in: NSRange(location: i, length: next - i)) == nil {
+                next = NSMaxRange(plain)
+            }
+            parts.append(NSRange(location: i, length: next - i))
+            i = next
+        }
+        return parts
+    }
+
+    /// The first collapsed span (view state) that starts after `i`.
+    func firstCollapsedSpan(after i: Int) -> NSRange? {
+        var lo = 0, hi = collapsedSpans.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if collapsedSpans[mid].location > i { hi = mid } else { lo = mid + 1 }
+        }
+        return lo < collapsedSpans.count ? collapsedSpans[lo] : nil
     }
 
     /// Replaces the view-state spans. Each is widened to whole lines; overlapping ones merge.
@@ -105,10 +139,10 @@ extension TypeTextView {
         // The end of a run is the start of the next shown line, which is fine. At the end of the
         // page it usually isn't: there the caret would sit after the hidden text, and typing would
         // add to it (a folded last section). The empty line under a drawn block is its own line.
-        if location == NSMaxRange(run) && (location < length || emptyLineFollowsDrawnBlock(run)) { return location }
+        if location == NSMaxRange(run) && (location < length || emptyLineFollowsDrawnBlock(run) || emptyLineFollowsFold(run)) { return location }
         if location < run.location { return location }
         let after = NSMaxRange(run)
-        let canGoForward = after < length || (after == length && emptyLineFollowsDrawnBlock(run))
+        let canGoForward = after < length || (after == length && (emptyLineFollowsDrawnBlock(run) || emptyLineFollowsFold(run)))
         if forward && canGoForward { return after }
         if run.location > 0 { return run.location - 1 }
         return after
@@ -119,8 +153,20 @@ extension TypeTextView {
     func caretRestsOnCollapsedLine(_ location: Int) -> Bool {
         let length = (string as NSString).length
         guard length > 0, location <= length, let run = collapsedRun(containing: min(location, length - 1)) else { return false }
-        if location == length && emptyLineFollowsDrawnBlock(run) { return false }
+        if location == length && (emptyLineFollowsDrawnBlock(run) || emptyLineFollowsFold(run)) { return false }
         return location >= run.location && (location < NSMaxRange(run) || location == length)
+    }
+
+    /// Whether folded lines end the page with a newline, so the page's empty last line sits under
+    /// the folded line and the caret can rest there: a fold keeps to the lines it hid, so what's
+    /// typed there shows. Outside a zoom it can't (that line is the zoomed-away page's).
+    func emptyLineFollowsFold(_ run: NSRange) -> Bool {
+        let ns = string as NSString
+        let length = ns.length
+        guard NSMaxRange(run) == length, length > 0, ns.character(at: length - 1) == 10,
+              collapsedSpan(containing: length - 1) != nil else { return false }
+        if let zoom = outlining.zoom, NSMaxRange(zoom) < length { return false }
+        return outlining.hidden.values.contains { NSLocationInRange(length - 1, $0) }
     }
 
     /// Whether collapsed text that ends the page is a drawn block (a diagram's or board's source)

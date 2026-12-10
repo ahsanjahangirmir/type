@@ -207,13 +207,16 @@ final class DiagramBlockView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
-        let t = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        let t = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect, .cursorUpdate], owner: self)
         addTrackingArea(t)
         tracking = t
     }
 
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
+
+    /// The arrow over the diagram (a click selects it; it isn't text), the hand over its Edit button.
+    override func cursorUpdate(with event: NSEvent) { NSCursor.arrow.set() }
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 { return edit() }
@@ -256,7 +259,7 @@ final class DiagramBlockView: NSView {
     private static func makeEditButton() -> NSGlassEffectView {
         let glass = NSGlassEffectView()
         glass.cornerRadius = 13
-        let button = NSButton(title: "Edit", target: nil, action: nil)
+        let button = PointingHandButton(title: "Edit", target: nil, action: nil)
         button.isBordered = false
         button.font = .systemFont(ofSize: 12, weight: .medium)
         button.contentTintColor = .labelColor
@@ -301,7 +304,7 @@ final class DiagramNote: NSView {
     var onEdit: (() -> Void)?
     private let icon = NSImageView()
     private let label = NSTextField(labelWithString: "")
-    private let button = NSButton(title: "Edit", target: nil, action: nil)
+    private let button = PointingHandButton(title: "Edit", target: nil, action: nil)
     private let glass = NSGlassEffectView()
     private let stack = NSStackView()
 
@@ -365,5 +368,26 @@ final class DiagramNote: NSView {
         icon.contentTintColor = palette.muted
         label.textColor = palette.muted
         button.contentTintColor = palette.ink
+    }
+}
+
+/// A button in Type's own chrome over the page: the pointing hand over it, as over the SwiftUI ones.
+final class PointingHandButton: NSButton {
+    private var cursorArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let cursorArea { removeTrackingArea(cursorArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.cursorUpdate, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        cursorArea = area
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        (isEnabled ? NSCursor.pointingHand : .arrow).set()
+    }
+
+    override func resetCursorRects() {
+        if isEnabled { addCursorRect(bounds, cursor: .pointingHand) }
     }
 }

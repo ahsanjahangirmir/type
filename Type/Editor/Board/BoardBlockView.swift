@@ -179,6 +179,21 @@ final class BoardBlockView: NSView {
 
     func returnToText() { textView?.returnFromBoard(self) }
 
+    /// ↑ past a column's title or ↓ past its last card: the caret goes to the text above or below.
+    func leave(upward: Bool) {
+        if upward { textView?.leaveBoardUpward(self) } else { textView?.returnFromBoard(self) }
+    }
+
+    /// Return in an empty last card: writing goes on below the board, on a new line when the
+    /// board ends the page.
+    func continueBelow() { textView?.continueAfterBoard(self) }
+
+    /// Nothing follows the board in the page: there's no line below it to go to.
+    var endsPage: Bool {
+        guard let tv = textView else { return false }
+        return NSMaxRange(sourceRange) >= (tv.string as NSString).length
+    }
+
     /// Removes the board whole: marker line, list and the newline after it. Only while the page
     /// still holds this board where it was last drawn; otherwise it is drawn again from the page.
     func deleteWholeBoard() {

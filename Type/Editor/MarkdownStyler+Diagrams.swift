@@ -12,16 +12,28 @@ final class DiagramSpec: NSObject {
     let block: NSRange
     /// The size the diagram is drawn at on the page.
     let displaySize: CGSize
+    /// Nested under a list item: how far in from the column's leading edge the item's text starts. The
+    /// diagram is centred in the room from there to the column's other edge.
+    let inset: CGFloat
+    /// Whether that leading edge is the column's right one (nested in a list that runs right to left).
+    let rightToLeft: Bool
 
-    init(code: String, block: NSRange, displaySize: CGSize) {
+    init(code: String, block: NSRange, displaySize: CGSize, inset: CGFloat = 0, rightToLeft: Bool = false) {
         self.code = code
         self.block = block
         self.displaySize = displaySize
+        self.inset = inset
+        self.rightToLeft = rightToLeft
+    }
+
+    /// The same diagram, its fence now at `block`.
+    func moved(to block: NSRange) -> DiagramSpec {
+        DiagramSpec(code: code, block: block, displaySize: displaySize, inset: inset, rightToLeft: rightToLeft)
     }
 
     override func isEqual(_ object: Any?) -> Bool {
         guard let o = object as? DiagramSpec else { return false }
-        return o.code == code && o.block == block && o.displaySize == displaySize
+        return o.code == code && o.block == block && o.displaySize == displaySize && o.inset == inset && o.rightToLeft == rightToLeft
     }
 
     override var hash: Int { code.hashValue ^ block.location }
@@ -47,22 +59,39 @@ extension MarkdownStyler {
         guard closing.first == fence.first, closing.count >= fence.count, closing.allSatisfy({ $0 == fence.first }) else { return nil }
         let bodyStart = NSMaxRange(open)
         let body = NSRange(location: bodyStart, length: max(0, lastLine.location - bodyStart))
-        var code = ns.substring(with: body)
+        // Without the indentation that nests the block under a list item (as Markdown reads it).
+        let nesting = leadingBlanks(ns, open).columns
+        var code = ""
+        ns.enumerateSubstrings(in: body, options: [.byLines, .substringNotRequired]) { _, line, enclosing, _ in
+            let cut = leadingBlankChars(ns, line, columns: nesting)
+            code += ns.substring(with: NSRange(location: line.location + cut, length: NSMaxRange(enclosing) - line.location - cut))
+        }
         if code.hasSuffix("\n") { code.removeLast() }
         return code
+    }
+
+    /// `code` written into a block whose opening fence is `fence`: each line indented as the fence
+    /// is, so a diagram nested under a list item stays in it.
+    static func nestedDiagramCode(_ code: String, fence: NSRange, of ns: NSString) -> String {
+        let indent = ns.substring(with: NSRange(location: fence.location, length: leadingBlanks(ns, fence).chars))
+        guard !indent.isEmpty, !code.isEmpty else { return code }
+        return code.components(separatedBy: "\n").map { indent + $0 }.joined(separator: "\n")
     }
 
     /// Styles a line of a ```mermaid fence as part of a drawn diagram: the first line keeps the
     /// diagram's room and is atomic; the others take no room. Every character stays as it is.
     /// False when the block isn't a diagram (or shows its code), so it is styled as code.
+    /// Nested under a list item, the diagram has the room from the item's text to the column's other
+    /// edge (mirrored in a list that runs right to left), as a top-level one has the column.
     func styleDiagramLine(_ s: NSTextStorage, ns: NSString, line: NSRange, enclosing: NSRange, block: NSRange) -> Bool {
         guard let sizeOf = diagramSize, diagramShowsCode?(block.location) != true,
               let code = Self.mermaidCode(in: block, of: ns) else { return false }
         s.addAttributes([.typeHidden: true, .typeCode: true], range: enclosing)
         if line.location == block.location {
-            let size = sizeOf(code)
-            s.addAttributes([.typeDiagram: DiagramSpec(code: code, block: block, displaySize: size),
-                             .typeAtomic: AtomicKind.diagram.rawValue], range: line)
+            let inset = nestedCodeIndent(s, ns: ns, block: block)?.indent ?? 0
+            let size = sizeOf(code, inset)
+            let spec = DiagramSpec(code: code, block: block, displaySize: size, inset: inset, rightToLeft: lineRunsRightToLeft)
+            s.addAttributes([.typeDiagram: spec, .typeAtomic: AtomicKind.diagram.rawValue], range: line)
             s.addAttribute(.paragraphStyle, value: diagramParagraphStyle(height: size.height), range: enclosing)
         } else {
             s.addAttribute(.typeCollapsed, value: true, range: enclosing)

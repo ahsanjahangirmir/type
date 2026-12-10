@@ -1195,15 +1195,17 @@ final class BlockRemovalTests: XCTestCase {
         XCTAssertEqual(e.text, "Intro\n" + table + "\nMore")
     }
 
-    func testBackspaceAtOtherCellStartsStillDoesNothing() {
+    /// Backspace at the start of any other cell deletes nothing: it steps back to the end of the
+    /// cell before (from a row's first cell, the end of the row above).
+    func testBackspaceAtOtherCellStartsStepsBack() {
         let doc = "| Name | Notes |\n| --- | --- |\n| kdf |   |"
         let e = RegressionEditor(doc)
         defer { e.close() }
-        for word in ["Notes", "kdf"] {
+        for (word, back) in [("Notes", "Name"), ("kdf", "Notes")] {
             e.caret(e.index(of: word))
             e.command(#selector(NSResponder.deleteBackward(_:)))
             XCTAssertEqual(e.text, doc)
-            XCTAssertEqual(e.sel, NSRange(location: e.index(of: word), length: 0))
+            XCTAssertEqual(e.sel, NSRange(location: e.index(of: back) + back.count, length: 0), word)
         }
     }
 

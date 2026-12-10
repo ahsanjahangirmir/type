@@ -16,16 +16,27 @@ extension TypeTextView {
         DiagramStyle.page(config ?? AppSettings.shared.editorConfig, appearance: effectiveAppearance)
     }
 
-    /// The size `code` takes on the page: its drawing fitted to the column, or the room kept for
-    /// it until it is drawn (its last drawn size, so a theme change moves nothing).
-    func diagramDisplaySize(for code: String) -> CGSize {
-        if let animating = diagramSizeAnimations[DiagramRenderer.normalized(code)] { return animating }
-        return diagramTargetSize(for: code)
+    /// The size `code` takes on the page: its drawing fitted to the room it has (the column, less the
+    /// `inset` that nests it under a list item), or the room kept for it until it is drawn (its last
+    /// drawn size, so a theme change moves nothing).
+    func diagramDisplaySize(for code: String, inset: CGFloat = 0) -> CGSize {
+        if let animating = diagramSizeAnimations[Self.diagramSizeKey(code, inset: inset)] { return animating }
+        return diagramTargetSize(for: code, inset: inset)
     }
 
-    private func diagramTargetSize(for code: String) -> CGSize {
+    /// The width a diagram nested `inset` in from the column's leading edge has.
+    func diagramRoom(inset: CGFloat) -> CGFloat { max(80, columnWidth - inset) }
+
+    /// What a size animation is kept under: the code, and how far in the diagram sits (the same code
+    /// nested and at the top level has two sizes).
+    private static func diagramSizeKey(_ code: String, inset: CGFloat) -> String {
+        let key = DiagramRenderer.normalized(code)
+        return inset == 0 ? key : "\(inset)\u{0}" + key
+    }
+
+    private func diagramTargetSize(for code: String, inset: CGFloat) -> CGSize {
         let renderer = DiagramRenderer.shared
-        let column = max(80, columnWidth)
+        let column = diagramRoom(inset: inset)
         switch renderer.cached(code, style: diagramStyle) {
         case .diagram(let d)?: return DiagramStyle.fitted(d.size, width: column)
         case .failure?: return CGSize(width: column, height: Self.diagramErrorHeight)
@@ -48,7 +59,7 @@ extension TypeTextView {
                 guard range.location != spec.block.location else { return (range, spec) }
                 let block = NSRange(location: range.location, length: spec.block.length)
                 guard NSMaxRange(block) <= storage.length else { return nil }
-                return (range, DiagramSpec(code: spec.code, block: block, displaySize: spec.displaySize))
+                return (range, spec.moved(to: block))
             }
             // The code under a diagram keeps no spelling marks (they would draw as stray dots).
             for (_, spec) in diagramRuns { refreshSpellingMarks(in: spec.block, recheckShown: false) }
@@ -70,8 +81,11 @@ extension TypeTextView {
             view.configure(spec: spec, style: style)
             let g = lm.glyphIndexForCharacter(at: range.location)
             let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
-            let size = diagramDisplaySize(for: spec.code)
-            let x = textContainerOrigin.x + frag.minX + (columnWidth - size.width) / 2
+            let size = diagramDisplaySize(for: spec.code, inset: spec.inset)
+            // Centred in its room: the column, or nested under a list item from the item's text to the
+            // column's far edge (from the column's near edge to the item's text, right to left).
+            let room = diagramRoom(inset: spec.inset)
+            let x = textContainerOrigin.x + frag.minX + (spec.rightToLeft ? 0 : spec.inset) + (room - size.width) / 2
             let frame = NSRect(x: x.rounded(), y: (textContainerOrigin.y + frag.minY + DiagramSpec.padding).rounded(),
                                width: size.width, height: size.height)
             if view.frame != frame { view.frame = frame }
@@ -84,12 +98,16 @@ extension TypeTextView {
     /// A diagram finished drawing: if it needs a different room than was kept, the room grows
     /// or shrinks to it smoothly.
     func diagramDidRender(_ code: String) {
-        let key = DiagramRenderer.normalized(code)
-        guard let run = diagramRuns.first(where: { DiagramRenderer.normalized($0.1.code) == key }) else { return }
-        let from = diagramSizeAnimations[key] ?? run.1.displaySize
-        let to = diagramTargetSize(for: code)
-        guard abs(from.height - to.height) >= 1 || abs(from.width - to.width) >= 1 else { return }
-        animateDiagramSize(key, from: from, to: to)
+        let normalized = DiagramRenderer.normalized(code)
+        var insets = Set<CGFloat>()
+        // Each room the code is drawn in (nested under items, or not) once.
+        for (_, spec) in diagramRuns where DiagramRenderer.normalized(spec.code) == normalized && insets.insert(spec.inset).inserted {
+            let key = Self.diagramSizeKey(code, inset: spec.inset)
+            let from = diagramSizeAnimations[key] ?? spec.displaySize
+            let to = diagramTargetSize(for: code, inset: spec.inset)
+            guard abs(from.height - to.height) >= 1 || abs(from.width - to.width) >= 1 else { continue }
+            animateDiagramSize(key, from: from, to: to)
+        }
     }
 
     /// Steps the kept room from `from` to `to` (changing only the first line's paragraph style),
@@ -119,7 +137,7 @@ extension TypeTextView {
         guard let storage = textStorage else { return }
         let ns = storage.string as NSString
         storage.beginEditing()
-        for (range, spec) in diagramRuns where DiagramRenderer.normalized(spec.code) == key && NSMaxRange(range) <= ns.length {
+        for (range, spec) in diagramRuns where Self.diagramSizeKey(spec.code, inset: spec.inset) == key && NSMaxRange(range) <= ns.length {
             let line = ns.lineRange(for: NSRange(location: range.location, length: 0))
             let current = storage.attribute(.paragraphStyle, at: line.location, effectiveRange: nil) as? NSParagraphStyle
             let p = (current?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
@@ -223,7 +241,7 @@ extension TypeTextView {
         let lastLine = contentLineRange(at: max(current.location, NSMaxRange(current) - 1))
         guard lastLine.location > open.location else { return false }
         let body = NSRange(location: NSMaxRange(open) + 1, length: max(0, lastLine.location - NSMaxRange(open) - 1))
-        let text = code.isEmpty ? "" : code + "\n"
+        let text = code.isEmpty ? "" : MarkdownStyler.nestedDiagramCode(code, fence: open, of: ns) + "\n"
         let newBlock = NSRange(location: current.location, length: current.length - body.length + (text as NSString).length)
         replace(body, with: text, caret: nil, select: newBlock)
         return true
@@ -249,8 +267,18 @@ extension TypeTextView {
         let ns = string as NSString
         let loc = min(max(0, location), ns.length)
         var text = "```mermaid\n" + code + "\n```"
-        if loc > 0, ns.character(at: loc - 1) != 10 { text = "\n" + text }
-        let hasBreak = loc < ns.length && ns.character(at: loc) == 10
+        // Not in a table (after it), nor in a list item's line (under the item, nested).
+        let at = NSRange(location: loc, length: 0)
+        if insertBlockAfterTable(text, caret: nil, for: at) || insertBlockUnderItem(text, caret: nil, replacing: at) { return }
+        // Something drawn before it on the line: the diagram starts on the next one. Where the line's
+        // indentation is hidden (in a zoomed item, under an item) it is indented with it.
+        if loc > 0, !startsDrawnLine(loc) { text = "\n" + text }
+        text = indentedTemplate(text, at: loc, caret: 0).text
+        var hasBreak = loc < ns.length && ns.character(at: loc) == 10
+        // A zoomed item's last line ends the page as far as the diagram goes: a line under it to write on.
+        if hasBreak, let z = listZoomStyle(), NSLocationInRange(loc, z.range), loc + 1 == NSMaxRange(z.range), NSMaxRange(z.range) < ns.length {
+            hasBreak = false
+        }
         if !hasBreak { text += "\n" }
         replace(NSRange(location: loc, length: 0), with: text, caret: loc + (text as NSString).length + (hasBreak ? 1 : 0))
     }

@@ -164,22 +164,23 @@ final class FeedbackRoundTests: XCTestCase {
         e.spin(0.3)
         let c = try XCTUnwrap(e.tv.boardViews.first?.controller)
         let card = try XCTUnwrap(c.board?.columns.first?.cards.first)
-        c.beginCardDrag(card, at: CGPoint(x: 40, y: 60))
+        c.beginCardDrag(id: card.item.uid, at: CGPoint(x: 40, y: 60))
         XCTAssertNotNil(c.drag)
         XCTAssertNotNil(c.dragMouseMonitor, "the drag watches the mouse")
         // A move carries the copy by the distance the mouse went (window y runs up).
         c.dragAnchor = (CGPoint(x: 40, y: 60), CGPoint(x: 300, y: 500))
         c.handleDragMouse(.leftMouseDragged, windowLocation: CGPoint(x: 330, y: 480))
-        XCTAssertEqual(c.drag?.pointer, CGPoint(x: 70, y: 80))
+        XCTAssertEqual(c.dragPointer, CGPoint(x: 70, y: 80))
         // Esc mid-drag leaves the gesture spent until the button comes up.
         c.dragSpent = true
         c.handleDragMouse(.leftMouseUp, windowLocation: CGPoint(x: 330, y: 480))
         XCTAssertNil(c.dragMouseMonitor)
         XCTAssertNil(c.dragAnchor)
         XCTAssertFalse(c.dragSpent, "the next drag isn't refused")
-        XCTAssertEqual(c.drag?.settling, true, "the release dropped the card")
-        e.spin(0.8)
-        XCTAssertNil(c.drag, "nothing is left lifted")
+        XCTAssertNil(c.drag, "the release dropped the card")
+        e.spin(1.4)
+        XCTAssertTrue(c.floaters.items.isEmpty, "nothing is left lifted")
+        XCTAssertTrue(c.floating.isEmpty, "every card shows in its place")
         // A later move or release with no drag does nothing.
         c.handleDragMouse(.leftMouseDragged, windowLocation: .zero)
         c.handleDragMouse(.leftMouseUp, windowLocation: .zero)
@@ -530,8 +531,11 @@ extension FeedbackRoundTests {
         e.tv.fold(ideas, animated: false)
         e.tv.fold((e.text as NSString).range(of: "## Side hustles").location, animated: false)
         XCTAssertTrue(shown("Crypto course", in: e))
-        let ring = try XCTUnwrap(e.tv.foldedBulletRingRect(ideas)?.rect)
-        XCTAssertNil(e.tv.bulletAnchor(at: NSPoint(x: ring.midX, y: ring.midY)))
+        // Drawn as the title, without its bullet: where it was does nothing.
+        XCTAssertNil(e.tv.foldedBulletRingRect(ideas), "the title shows no bullet")
+        let lm = try XCTUnwrap(e.tv.layoutManager)
+        let frag = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: ideas), effectiveRange: nil)
+        XCTAssertNil(e.tv.bulletAnchor(at: NSPoint(x: frag.minX + e.tv.textContainerOrigin.x + 4, y: frag.midY + e.tv.textContainerOrigin.y)))
         // An item inside still folds.
         let crypto = (e.text as NSString).lineRange(for: NSRange(location: (e.text as NSString).range(of: "Crypto course").location, length: 0)).location
         e.tv.fold(crypto, animated: false)

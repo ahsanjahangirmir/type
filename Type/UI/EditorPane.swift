@@ -28,6 +28,8 @@ struct EditorPane: View {
     var documentID: AnyHashable? = nil
     var inLibrary = false
     @Binding var showOutline: Bool
+    /// Library pages: a New Page button in the toolbar (standalone documents have no notebook to add to).
+    var onNewPage: (() -> Void)? = nil
 
     @EnvironmentObject private var settings: AppSettings
     @State private var goal = 0
@@ -64,10 +66,12 @@ struct EditorPane: View {
         .onGeometryChange(for: CGSize.self) { $0.size } action: { paneSize = $0 }
         .animation(Motion.animation(.snappy(duration: 0.26)), value: showOutline)
         .background(settings.theme.color.ignoresSafeArea())
-        .toolbar { EditorToolbar(controller: controller, showOutline: $showOutline) }
+        .toolbar { EditorToolbar(controller: controller, showOutline: $showOutline, onNewPage: onNewPage) }
         .toolbarVisibility(chromeShown ? .visible : .hidden, for: .windowToolbar)
-        // The toolbar floats over the page with no band or divider behind it, even when text scrolls under it.
+        // The toolbar floats over the page with no band or divider behind it, even when text scrolls under it,
+        // and in full screen (where AppKit gives it a window and a strip of its own) over the page's colour.
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .background { FullScreenToolbarTinter(color: settings.theme.palette.page) }
         .onContinuousHover { phase in
             if case .active = phase { controller.mouseMoved() }
         }
@@ -113,8 +117,7 @@ struct EditorPane: View {
                 ToolbarFade(rail: controller.rail, color: settings.theme.color, shown: chromeShown)
             }
             .overlay(alignment: .topTrailing) {
-                EditorRailView(rail: controller.rail, ink: Color(nsColor: settings.theme.palette.muted),
-                               accent: Color(nsColor: settings.theme.palette.accent))
+                SearchMatchMarks(rail: controller.rail, accent: Color(nsColor: settings.theme.palette.accent))
                     .padding(.top, chromeShown ? 56 : 12)
                     .padding(.bottom, 10)
                     .padding(.trailing, railInset)
@@ -294,10 +297,19 @@ struct EditorPane: View {
 struct EditorToolbar: ToolbarContent {
     @ObservedObject var controller: EditorController
     @Binding var showOutline: Bool
+    var onNewPage: (() -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
     @State private var showFonts = false
 
     var body: some ToolbarContent {
+        if let onNewPage {
+            ToolbarItem(placement: .primaryAction) {
+                Button(action: onNewPage) { Label("New Page", systemImage: "square.and.pencil") }
+                    .help("New Page (⌘N)")
+            }
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+
         ToolbarItemGroup(placement: .primaryAction) {
             Button { showFonts.toggle() } label: { Label("Fonts", systemImage: "textformat") }
                 .help("Fonts and Text Size")

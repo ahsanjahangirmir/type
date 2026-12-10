@@ -19,7 +19,7 @@ struct EditorTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = EditorScrollView()
         scroll.drawsBackground = false
-        // The hairline rail (EditorRailView) stands in for the system scroller.
+        // No scroll bar: the heading rail shows where you are (SearchMatchMarks marks search matches).
         scroll.hasVerticalScroller = false
         scroll.borderType = .noBorder
         scroll.scrollerStyle = .overlay
@@ -59,8 +59,13 @@ struct EditorTextView: NSViewRepresentable {
         coordinator.styler.boardHeightProvider = { [weak tv] ordinal, source in
             MainActor.assumeIsolated { tv?.boardReservedHeight(ordinal: ordinal, source: source) ?? 200 }
         }
-        coordinator.styler.diagramSize = { [weak tv] code in tv?.diagramDisplaySize(for: code) ?? .zero }
+        coordinator.styler.diagramSize = { [weak tv] code, inset in tv?.diagramDisplaySize(for: code, inset: inset) ?? .zero }
         coordinator.styler.diagramShowsCode = { [weak tv] location in tv?.diagramShowingCode == location }
+        coordinator.styler.listZoom = { [weak tv] in MainActor.assumeIsolated { tv?.listZoomStyle() } }
+        tv.outlining.restyle = { [weak tv, weak coordinator] range in
+            guard let tv, let coordinator else { return }
+            coordinator.restyle(tv, range: range)
+        }
         tv.onDiagramRestyle = { [weak tv, weak coordinator] in
             guard let tv, let coordinator else { return }
             coordinator.restyle(tv, range: nil)

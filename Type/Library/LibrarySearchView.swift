@@ -38,6 +38,7 @@ struct SidebarSearchField: View {
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .pointerStyle(.link)
                 .help("Clear Search")
                 .accessibilityLabel("Clear search")
                 .transition(.opacity)
@@ -143,7 +144,7 @@ struct SearchResultsList: View {
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
             }
-            .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted))
+            .scrollIndicators(.never)
             // Pages were saved, added, renamed or removed.
             .onChange(of: library.pages) { search.refresh() }
             .onChange(of: search.selection) { _, selection in
@@ -204,6 +205,7 @@ private struct SearchResultRow: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)

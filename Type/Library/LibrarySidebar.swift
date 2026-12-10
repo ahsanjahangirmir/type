@@ -26,6 +26,7 @@ struct LibrarySidebar: View {
     @ObservedObject var state: LibraryWindowState
     @ObservedObject private var search: LibrarySearchModel
     @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var pageTags = PageTags.shared
     @EnvironmentObject private var settings: AppSettings
     @Namespace private var selectionSpace
     /// The page order shown while you stay in a notebook, so a page you edit doesn't jump to the top.
@@ -51,9 +52,22 @@ struct LibrarySidebar: View {
         return Self.stableOrder(previous: order, sorted: sorted.map(\.url), renames: library.renames).compactMap { byURL[$0] }
     }
 
+    /// The tags the current notebook's pages have (the filter above the bottom bar offers these).
+    private func tagsInUse(_ pages: [PageInfo]) -> [PageTag] { pageTags.inUse(among: pages.map(\.url)) }
+
+    /// `pages`, or only those with the tag being filtered by.
+    private func filtered(_ pages: [PageInfo]) -> [PageInfo] { Self.filter(pages, by: state.tagFilter, tags: pageTags) }
+
+    static func filter(_ pages: [PageInfo], by tag: PageTag?, tags: PageTags) -> [PageInfo] {
+        guard let tag else { return pages }
+        return pages.filter { tags.has(tag, $0.url) }
+    }
+
     var body: some View {
-        let pages = self.pages
+        let all = self.pages
+        let pages = filtered(all)
         let urls = pages.map(\.url)
+        let inUse = tagsInUse(all)
         VStack(spacing: 0) {
             SidebarSearchField(state: state, search: search)
                 .padding(.horizontal, 8)
@@ -62,12 +76,13 @@ struct LibrarySidebar: View {
                 SearchResultsList(state: state, search: search)
                     .transition(.opacity)
             } else {
-                browser(pages, urls: urls)
+                browser(pages)
                     .transition(.opacity)
             }
         }
         .animation(.easeOut(duration: 0.15), value: search.isActive)
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+        // The dots filter the page list: not while searching, nor while the notebook list covers it.
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar(tags: search.isActive || state.notebookListOpen ? [] : inUse) }
         .background {
             // A faint wash of the theme inside the sidebar's glass, so the window reads as one surface.
             if let chrome = settings.theme.palette.chrome {
@@ -75,7 +90,8 @@ struct LibrarySidebar: View {
             }
         }
         #if DEBUG
-        // Debug builds: `-TypePage /path/page.md` opens a page and `-TypeSearch "words"` starts a search, for screenshots.
+        // Debug builds: `-TypePage /path/page.md` opens a page, `-TypeSearch "words"` starts a search and
+        // `-TypeTagFilter green` filters by a tag and `-TypeFullScreen YES` enters full screen, for screenshots.
         .onAppear {
             if let path = LaunchArguments().string(forKey: "TypePage") {
                 let url = URL(fileURLWithPath: path).standardizedFileURL
@@ -83,10 +99,27 @@ struct LibrarySidebar: View {
                 state.notebook = url.deletingLastPathComponent()
             }
             if let query = LaunchArguments().string(forKey: "TypeSearch") { search.query = query }
+            if LaunchArguments().bool(forKey: "TypeFullScreen") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    NSApp.windows.first { $0.isVisible && $0.canBecomeMain }?.toggleFullScreen(nil)
+                }
+            }
+            if let tag = LaunchArguments().string(forKey: "TypeTagFilter") {
+                // After the notebook opened above has settled (opening one clears the filter).
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { state.tagFilter = PageTag(rawValue: tag) }
+            }
         }
         #endif
-        .onChange(of: urls) { _, new in order = new }
-        .onChange(of: state.notebook) { order = [] }
+        .onChange(of: all.map(\.url), initial: true) { _, new in order = new }
+        .onChange(of: urls, initial: true) { _, new in state.pageOrder = new }
+        // A filter whose tag no page here has any more would leave the list empty with nothing to undo it.
+        .onChange(of: inUse) { _, tags in
+            if let tag = state.tagFilter, !tags.contains(tag) { state.tagFilter = nil }
+        }
+        .onChange(of: state.notebook) {
+            order = []
+            state.tagFilter = nil
+        }
         .onChange(of: settings.pageSort) { order = [] }
         .confirmationDialog(trashTitle, isPresented: trashPrompt, titleVisibility: .visible, presenting: state.pendingTrash) { url in
             Button("Move to Trash", role: .destructive) { state.confirmTrash(url) }
@@ -97,7 +130,7 @@ struct LibrarySidebar: View {
     }
 
     /// The notebook switcher and the current notebook's pages (shown when not searching).
-    private func browser(_ pages: [PageInfo], urls: [URL]) -> some View {
+    private func browser(_ pages: [PageInfo]) -> some View {
         VStack(spacing: 0) {
             header
                 .padding(.horizontal, 8)
@@ -115,27 +148,29 @@ struct LibrarySidebar: View {
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
             }
-            .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted))
+            .scrollIndicators(.never)
             .focusable()
             .focusEffectDisabled()
             .focused($listFocused)
-            .onKeyPress(.downArrow) { movePageSelection(by: 1, in: urls) }
-            .onKeyPress(.upArrow) { movePageSelection(by: -1, in: urls) }
+            .onKeyPress(.downArrow) { movePageSelection(by: 1) }
+            .onKeyPress(.upArrow) { movePageSelection(by: -1) }
             .onKeyPress(.return) {
                 guard state.renaming == nil, let page = state.page else { return .ignored }
                 state.renaming = page
                 return .handled
             }
             .onKeyPress(keys: [.delete, .deleteForward], phases: .down) { press in
-                guard press.modifiers.contains(.command), state.renaming == nil, !Self.typingInText, let page = state.page else { return .ignored }
-                trashNow(page, in: urls)
+                guard press.modifiers.contains(.command), state.renaming == nil, !Self.typingInText, state.page != nil else { return .ignored }
+                trashSelectedPage()
                 return .handled
             }
             .background {
                 // ⌘⌫ as a shortcut too, so it reaches the list before anything else can take it; it
                 // exists only while the list has the keyboard, so in a page ⌘⌫ is left alone.
-                if listFocused, state.renaming == nil, !state.creatingNotebook, let page = state.page {
-                    Button("Move to Trash") { trashFromShortcut(page, in: urls) }
+                // Its action reads the selection when it runs: SwiftUI can keep a shortcut's first
+                // action, so a page captured here was trashed again (or a page no longer selected was).
+                if listFocused, state.renaming == nil, !state.creatingNotebook, state.page != nil {
+                    Button("Move to Trash") { trashFromShortcut() }
                         .keyboardShortcut(.delete, modifiers: .command)
                         .focusable(false)
                         .opacity(0)
@@ -257,7 +292,7 @@ struct LibrarySidebar: View {
                 LazyVStack(spacing: 1) {
                     ForEach(pages) { page in
                         PageRow(page: page, now: context.date, state: state,
-                                live: page.url == state.page ? state.model : nil,
+                                live: page.url == state.page ? state.model : nil, tags: pageTags.tags(for: page.url),
                                 tint: settings.theme.tint, selectionSpace: selectionSpace) {
                             let editorOpens = state.model == nil
                             state.page = page.url
@@ -278,26 +313,26 @@ struct LibrarySidebar: View {
     /// ⌘⌫ deletes to the start of the line.
     private static var typingInText: Bool { NSApp.keyWindow?.firstResponder is NSText }
 
-    /// The ⌘⌫ shortcut: the page, unless the keyboard is in text after all, where ⌘⌫ keeps its
-    /// usual meaning.
-    private func trashFromShortcut(_ page: URL, in urls: [URL]) {
+    /// The ⌘⌫ shortcut: the selected page, unless the keyboard is in text after all, where ⌘⌫
+    /// keeps its usual meaning.
+    private func trashFromShortcut() {
         if let text = NSApp.keyWindow?.firstResponder as? NSTextView {
             text.doCommand(by: #selector(NSResponder.deleteToBeginningOfLine(_:)))
             return
         }
-        trashNow(page, in: urls)
+        trashSelectedPage()
     }
 
-    /// Trashes `page` at once (Edit ▸ Undo puts it back) and selects the page after it, or before.
-    private func trashNow(_ page: URL, in urls: [URL]) {
-        let next = urls.firstIndex(of: page).flatMap { i in i + 1 < urls.count ? urls[i + 1] : (i > 0 ? urls[i - 1] : nil) }
+    /// Trashes the selected page at once (Edit ▸ Undo puts it back) and selects the page after it,
+    /// or before. Reads the selection and the list as they are now, never as a view last saw them.
+    private func trashSelectedPage() {
         // The undo manager ⌘Z reaches from here (the window's), not one a view may hold.
-        let undo = NSApp.keyWindow?.firstResponder?.undoManager ?? undoManager
-        state.trashPage(page, selecting: next, undoManager: undo)
+        state.trashSelectedPage(undoManager: NSApp.keyWindow?.firstResponder?.undoManager ?? undoManager)
         listFocused = true
     }
 
-    private func movePageSelection(by step: Int, in urls: [URL]) -> KeyPress.Result {
+    private func movePageSelection(by step: Int) -> KeyPress.Result {
+        let urls = state.pageOrder
         guard state.renaming == nil, !urls.isEmpty else { return .ignored }
         let index = state.page.flatMap { urls.firstIndex(of: $0) }
         let next = index.map { min(max($0 + step, 0), urls.count - 1) } ?? (step > 0 ? 0 : urls.count - 1)
@@ -307,12 +342,31 @@ struct LibrarySidebar: View {
 
     // MARK: Bottom bar
 
-    private var bottomBar: some View {
+    /// The tag filter (when any page here is tagged), then New Page and Sort under a hairline.
+    private func bottomBar(tags: [PageTag]) -> some View {
+        VStack(spacing: 0) {
+            if !tags.isEmpty {
+                TagFilterDots(tags: tags, active: state.tagFilter) { tag in
+                    withAnimation(Motion.animation(.snappy(duration: 0.22))) {
+                        state.tagFilter = state.tagFilter == tag ? nil : tag
+                    }
+                }
+                // The first dot lines up with the page titles above and the New Page icon below.
+                .padding(.leading, 8 + 10 - TagFilterDots.inset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 4)
+                .transition(.opacity)
+            }
+            actionBar
+        }
+        .animation(Motion.animation(.snappy(duration: 0.22)), value: tags)
+    }
+
+    private var actionBar: some View {
         HStack(spacing: 4) {
             Button { state.newPage() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "square.and.pencil").frame(width: 18)
-                    Text("New Page")
+                HStack(spacing: 0) {
+                    NewPageLabel()
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 10)
@@ -457,6 +511,7 @@ private struct NotebookRow: View {
         .contentShape(Rectangle())
         .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
         .onTapGesture { choose() }
+        .pointerStyle(.link)
         .simultaneousGesture(TapGesture(count: 2).onEnded { state.renaming = notebook.url })
         .draggable(LibraryItem(path: notebook.url.path)) {
             Label(notebook.name, systemImage: "book.closed").padding(6)
@@ -470,6 +525,7 @@ private struct NotebookRow: View {
             Button("New Page") { state.notebook = notebook.url; state.newPage() }
             Button("Rename") { state.renaming = notebook.url }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([notebook.url]) }
+            Button("Copy Path") { copyPath(of: notebook.url) }
             Divider()
             Button("Move to Trash…", role: .destructive) { state.pendingTrash = notebook.url }
         }
@@ -493,6 +549,7 @@ private struct PageRow: View {
     @ObservedObject var state: LibraryWindowState
     /// The open page's model, so its name follows the heading as you type.
     let live: PageModel?
+    let tags: [PageTag]
     let tint: Color
     let selectionSpace: Namespace.ID
     let select: () -> Void
@@ -515,6 +572,10 @@ private struct PageRow: View {
                 }
                 .lineLimit(1)
                 .truncationMode(.tail)
+                if !tags.isEmpty {
+                    TagDots(tags: tags)
+                        .alignmentGuide(.firstTextBaseline) { $0.height }
+                }
                 Spacer(minLength: 6)
                 Text(CompactDate.string(for: page.modified, now: now))
                     .font(.caption)
@@ -542,6 +603,7 @@ private struct PageRow: View {
         .contentShape(Rectangle())
         .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
         .onTapGesture { if !isRenaming { select() } }
+        .pointerStyle(isRenaming ? nil : .link)
         .simultaneousGesture(TapGesture(count: 2).onEnded { state.renaming = page.url })
         .draggable(LibraryItem(path: page.url.path)) {
             Label(page.title, systemImage: "doc.text").padding(6)
@@ -567,9 +629,19 @@ private struct PageMenu: View {
         }
         Button("Duplicate") { state.duplicate(url) }
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        Button("Copy Path") { copyPath(of: url) }
+        Divider()
+        PageTagPalette(url: url)
         Divider()
         Button("Move to Trash…", role: .destructive) { state.pendingTrash = url }
     }
+}
+
+/// Puts a file's full path on the clipboard as text, like Finder's Copy as Pathname.
+@MainActor
+func copyPath(of url: URL, to pasteboard: NSPasteboard = .general) {
+    pasteboard.clearContents()
+    pasteboard.setString(url.standardizedFileURL.path, forType: .string)
 }
 
 /// The open page's name, updated live from its first heading.
@@ -627,6 +699,22 @@ struct InlineNameField: View {
 
 // MARK: - Styles
 
+/// New Page's icon and title in the sidebar's bottom bar.
+struct NewPageLabel: View {
+    /// How far the icon is lifted. The symbol's frame takes in the pencil's tip above the square, so
+    /// centred on the title it leaves the square a point below the middle of the capitals.
+    static let iconLift: CGFloat = 1
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "square.and.pencil")
+                .frame(width: 18)
+                .offset(y: -Self.iconLift)
+            Text("New Page")
+        }
+    }
+}
+
 /// A sidebar row button: a soft, theme-tinted fill on hover and a slight press.
 struct SidebarRowButtonStyle: ButtonStyle {
     var tint: Color
@@ -653,6 +741,7 @@ struct SidebarRowButtonStyle: ButtonStyle {
                 .scaleEffect(configuration.isPressed && !Motion.reduced ? pressScale : 1)
                 .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
                 .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
+                .pointerStyle(isEnabled ? .link : nil)
         }
     }
 }

@@ -206,6 +206,7 @@ struct FontPicker: View {
                 if !search.isEmpty {
                     Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
                         .buttonStyle(.plain)
+                        .pointerStyle(.link)
                         .accessibilityLabel("Clear search")
                 }
             }
@@ -229,6 +230,7 @@ struct FontPicker: View {
         let on = filter == value
         return Button(title) { filter = value }
             .buttonStyle(.plain)
+            .pointerStyle(.link)
             .font(.caption.weight(on ? .semibold : .regular))
             .help(help ?? title)
             .accessibilityLabel(help ?? title)
@@ -262,7 +264,7 @@ struct FontPicker: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
             }
-            .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted))
+            .scrollIndicators(.never)
             .onAppear {
                 // After the lazy list has laid out its first rows.
                 DispatchQueue.main.async { proxy.scrollTo(current, anchor: .center) }
@@ -339,6 +341,7 @@ struct FontPicker: View {
                     .frame(width: 40, alignment: .trailing)
                 Button { settings.resetZoom() } label: { Image(systemName: "arrow.counterclockwise") }
                     .buttonStyle(.plain)
+                    .pointerStyle(.link)
                     .foregroundStyle(.secondary)
                     .opacity(settings.zoom == 1 ? 0.3 : 1)
                     .disabled(settings.zoom == 1)
@@ -435,6 +438,7 @@ private struct FontRow: View {
                         .foregroundStyle(favorite ? AnyShapeStyle(tint) : AnyShapeStyle(.tertiary))
                 }
                 .buttonStyle(.plain)
+                .pointerStyle(.link)
                 .opacity(favorite || hovering ? 1 : 0)
                 .help(favorite ? "Unstar" : "Star")
                 .accessibilityLabel(favorite ? "Unstar \(option.name)" : "Star \(option.name)")
@@ -448,6 +452,7 @@ private struct FontRow: View {
         }
         .contentShape(.rect)
         .onTapGesture(perform: choose)
+        .pointerStyle(.link)
         .onHover { hovering = $0 }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)

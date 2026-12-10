@@ -16,15 +16,27 @@ extension TypeTextView {
         case rowAbove, rowBelow, columnLeft, columnRight, deleteRow, deleteColumn, deleteTable
     }
 
+    /// The table whose line holds the character at `index`: the run of its `TableMarker`, without
+    /// the final newline. It moves with the text around it, so it is right even when text above
+    /// the table changed and the table itself wasn't restyled.
+    func tableBlock(at index: Int) -> NSRange? {
+        guard let s = textStorage, index >= 0, index < s.length else { return nil }
+        var run = NSRange(location: NSNotFound, length: 0)
+        guard s.attribute(.typeTable, at: index, longestEffectiveRange: &run, in: NSRange(location: 0, length: s.length)) is TableMarker,
+              run.length > 0 else { return nil }
+        if (s.string as NSString).character(at: NSMaxRange(run) - 1) == 10 { run.length -= 1 }
+        return run
+    }
+
     /// The table containing `location`, if any.
     func tableContext(at location: Int) -> TableContext? {
         guard let s = textStorage, s.length > 0 else { return nil }
         let ns = string as NSString
-        var value: NSValue?
+        var found: NSRange?
         for i in [location, location - 1] where i >= 0 && i < s.length {
-            if let v = s.attribute(.typeTable, at: i, effectiveRange: nil) as? NSValue { value = v; break }
+            if let block = tableBlock(at: i) { found = block; break }
         }
-        guard let block = value?.rangeValue, NSMaxRange(block) <= ns.length,
+        guard let block = found, NSMaxRange(block) <= ns.length,
               location >= block.location, location <= NSMaxRange(block) else { return nil }
         var rows: [NSRange] = []
         var loc = block.location
@@ -96,6 +108,18 @@ extension TypeTextView {
         return at.table.block.location > 0 ? snapOutOfAtomicLines(at.table.block.location - 1, forward: false) : nil
     }
 
+    /// Moves a caret that is in a table row but outside all its cells (before its first border or
+    /// after its last) into the nearest cell. Undo can leave it there, and typing from there would
+    /// add a stray cell. A caret in a cell's padding stays: a space just typed after a word is
+    /// padding until the next word follows it.
+    func snapCaretIntoTableCell() {
+        let sel = selectedRange()
+        guard sel.length == 0, let at = tableCell(at: sel.location), let first = at.cells.first, let last = at.cells.last else { return }
+        let outside = sel.location <= first.pipe || (last.closed && sel.location > NSMaxRange(last.segment))
+        guard outside, let loc = tableCaret(for: sel.location, from: sel.location), loc != sel.location else { return }
+        setSelectedRange(NSRange(location: loc, length: 0))
+    }
+
     /// A selection inside one cell keeps to its text; extending it past the text
     /// reaches into the neighbouring cell. Nil when nothing changes.
     func tableSelection(for range: NSRange, from old: NSRange) -> NSRange? {
@@ -122,12 +146,31 @@ extension TypeTextView {
         return s.attribute(.typeTableFill, at: i, effectiveRange: nil) as? CGFloat ?? 0
     }
 
-    /// Backspace at the start of a cell's text, or Delete at its end, does nothing
-    /// (it would otherwise eat padding or a border).
+    /// Delete at the end of a cell's text does nothing (it would otherwise eat padding or a
+    /// border); for Backspace at a cell's start see `backspaceAtTableCellStart`.
     func isAtTableCellEdge(_ location: Int, backward: Bool) -> Bool {
         guard let at = tableCell(at: location) else { return false }
         let content = at.cells[at.index].content
         return backward ? location <= content.location : location >= NSMaxRange(content)
+    }
+
+    /// Backspace at the start of a cell's text. In the first cell of an empty body row it deletes
+    /// the row (the caret goes to the end of the row above); anywhere else it steps back to the end
+    /// of the previous cell's text, across rows. It never eats a border or padding.
+    func backspaceAtTableCellStart(_ location: Int) -> Bool {
+        guard let at = tableCell(at: location), location <= at.cells[at.index].content.location else { return false }
+        if at.index == 0, at.row > TableContext.divider, at.cells.allSatisfy({ $0.content.length == 0 }) {
+            let above = at.row - 1 == TableContext.divider ? at.row - 2 : at.row - 1
+            let caret = tableCells(in: at.table.rows[above]).last.map { NSMaxRange($0.content) } ?? NSMaxRange(at.table.rows[above])
+            let row = at.table.rows[at.row]
+            // The row's line and the line break before it, so the rows around it stay whole.
+            replace(NSRange(location: row.location - 1, length: row.length + 1), with: "", caret: caret)
+            return true
+        }
+        if let previous = neighbouringCellPosition(of: at, forward: false), previous < location {
+            setSelectedRange(NSRange(location: previous, length: 0))
+        }
+        return true
     }
 
     /// Backspace at the start of a table's first cell: an empty table goes, leaving an empty line in
@@ -138,7 +181,8 @@ extension TypeTextView {
             i == TableContext.divider || tableCells(in: row).allSatisfy { $0.content.length == 0 }
         }
         if empty {
-            replace(at.table.block, with: "", caret: at.table.block.location)
+            let indent = tableIndent(at.table)
+            replace(at.table.block, with: indent, caret: at.table.block.location + (indent as NSString).length)
         } else {
             setSelectedRange(at.table.block)
         }
@@ -170,8 +214,8 @@ extension TypeTextView {
         guard let s = textStorage, range.length > 0, NSMaxRange(range) <= s.length else { return nil }
         var tables: [TableContext] = []
         var seen = Set<Int>()
-        s.enumerateAttribute(.typeTable, in: range) { value, _, _ in
-            guard let block = (value as? NSValue)?.rangeValue, seen.insert(block.location).inserted,
+        s.enumerateAttribute(.typeTable, in: range) { value, run, _ in
+            guard value != nil, let block = tableBlock(at: run.location), seen.insert(block.location).inserted,
                   let t = tableContext(at: block.location) else { return }
             tables.append(t)
         }
@@ -248,7 +292,9 @@ extension TypeTextView {
         let row = table.rows[index]
         let empty = tableCells(in: row).allSatisfy { $0.content.length == 0 }
         if empty, index == table.rows.count - 1, index > TableContext.divider {
-            replace(row, with: "", caret: row.location)
+            // Nested under a list item, the line left is one written under the item (as a note's is).
+            let indent = tableIndent(table)
+            replace(row, with: indent, caret: row.location + (indent as NSString).length)
             return true
         }
         appendTableRow(after: max(index, TableContext.divider), in: table)
@@ -257,9 +303,18 @@ extension TypeTextView {
 
     private func appendTableRow(after index: Int, in table: TableContext) {
         let columns = max(1, table.rows.map { tableCells(in: $0).count }.max() ?? 1)
-        let row = "|" + String(repeating: "   |", count: columns)
+        // As indented as the table (nested under a list item, it stays there).
+        let indent = tableIndent(table)
+        let row = indent + "|" + String(repeating: "   |", count: columns)
         let at = NSMaxRange(table.rows[index])
-        replace(NSRange(location: at, length: 0), with: "\n" + row, caret: at + 3)
+        replace(NSRange(location: at, length: 0), with: "\n" + row, caret: at + 3 + (indent as NSString).length)
+    }
+
+    /// The blanks that nest `table` (its first row's), empty for a table at the margin.
+    func tableIndent(_ table: TableContext) -> String {
+        let ns = string as NSString
+        let first = ns.lineRange(for: NSRange(location: table.block.location, length: 0))
+        return ns.substring(with: NSRange(location: first.location, length: MarkdownStyler.leadingBlanks(ns, first).chars))
     }
 
     /// Backspace / Delete next to a cell border moves over it instead of
@@ -270,6 +325,75 @@ extension TypeTextView {
         guard i >= 0, i < ns.length, ns.character(at: i) == 124, !isEscapeBackslash(i - 1), let table = tableContext(at: location) else { return false }
         guard table.rows.contains(where: { NSLocationInRange(i, $0) }) else { return false }
         setSelectedRange(NSRange(location: backward ? i : i + 1, length: 0))
+        return true
+    }
+
+    // MARK: Blocks asked for in a table
+
+    /// The table `range` (a caret or a selection) is in or reaches into, if any: the first one.
+    func tableTouched(by range: NSRange) -> TableContext? {
+        if let table = tableContext(at: range.location) { return table }
+        guard range.length > 0, let s = textStorage, range.location < s.length else { return nil }
+        var found: TableContext?
+        s.enumerateAttribute(.typeTable, in: NSIntersectionRange(range, NSRange(location: 0, length: s.length))) { value, run, stop in
+            guard value != nil, let block = tableBlock(at: run.location), let table = tableContext(at: block.location) else { return }
+            found = table
+            stop.pointee = true
+        }
+        return found
+    }
+
+    /// Code Block with the selection in a table: a fenced block there would split the row it is in,
+    /// and so the table. The cell's own text becomes inline code instead: the selection, or with none
+    /// the word at the caret (an empty cell, or a caret between words, types code next, as Inline Code
+    /// does there). Asked again over code, it turns back. One undo step. False outside tables.
+    func codeInTable() -> Bool {
+        let sel = selectedRange()
+        guard tableTouched(by: sel) != nil else { return false }
+        if sel.length == 0 {
+            let word = wordRange(at: sel.location)
+            if word.length > 0 { setSelectedRange(word) }
+        }
+        toggleFormat(.code)
+        return true
+    }
+
+    /// Where a block asked for at `range` goes when that is in a table (a block can't go in one): on
+    /// its own after the table, at the end of its last row. Nil outside tables.
+    func blockPlaceAfterTable(for range: NSRange) -> (location: Int, indent: String)? {
+        guard let table = tableTouched(by: range) else { return nil }
+        let ns = string as NSString
+        let first = ns.lineRange(for: NSRange(location: table.block.location, length: 0))
+        let blanks = MarkdownStyler.leadingBlanks(ns, first).chars
+        // A table nested under a list item keeps what follows it there, as nested as itself.
+        return (NSMaxRange(table.block), ns.substring(with: NSRange(location: first.location, length: blanks)))
+    }
+
+    /// Puts a block template in after the table `range` is in: a blank line between them (two
+    /// tables side by side would be read as one), every line of it as indented as the table.
+    /// `caret` is an offset in `snippet`; nil leaves the selection where it is. One undo step.
+    /// False when `range` isn't in a table.
+    func insertBlockAfterTable(_ snippet: String, caret: Int?, for range: NSRange) -> Bool {
+        guard let place = blockPlaceAfterTable(for: range) else { return false }
+        var body = snippet as NSString
+        var offset = caret ?? 0
+        while body.hasPrefix("\n") { body = body.substring(from: 1) as NSString; offset -= 1 }
+        // The newline after the table ends the block's last line.
+        while body.hasSuffix("\n") { body = body.substring(to: body.length - 1) as NSString }
+        offset = min(max(0, offset), body.length)
+        var text = "\n"   // ends the table's last row; a blank line follows
+        var mapped: Int?
+        var consumed = 0
+        for line in (body as String).components(separatedBy: "\n") {
+            let length = (line as NSString).length
+            text += "\n" + place.indent
+            if mapped == nil, offset <= consumed + length { mapped = (text as NSString).length + offset - consumed }
+            text += line
+            consumed += length + 1
+        }
+        // Without a caret for it (a divider, images, a diagram), the selection stays in the table.
+        let at = NSRange(location: place.location, length: 0)
+        if caret == nil { replace(at, with: text, caret: nil, select: range) } else { replace(at, with: text, caret: place.location + (mapped ?? 0)) }
         return true
     }
 
@@ -318,7 +442,15 @@ extension TypeTextView {
             deleteLine(containing: table.block)
             return
         }
-        let (text, cellStarts) = Self.serializeTable(matrix, aligns: aligns)
+        var (text, cellStarts) = Self.serializeTable(matrix, aligns: aligns)
+        // Nested under a list item, every line keeps the table's indentation.
+        let indent = tableIndent(table)
+        if !indent.isEmpty {
+            let length = (indent as NSString).length
+            text = text.components(separatedBy: "\n").map { indent + $0 }.joined(separator: "\n")
+            // Row r is line r (the header) or r + 1 (past the divider); each line before it and its own carry the indent.
+            cellStarts = cellStarts.enumerated().map { r, starts in starts.map { $0 + length * (r == 0 ? 1 : r + 2) } }
+        }
         replace(table.block, with: text, caret: table.block.location + cellStarts[r][c])
     }
 
@@ -373,12 +505,18 @@ extension TypeTextView {
         return rows
     }
 
-    /// The x of each column border of `table`, in view coordinates (only those inside the text column).
+    /// The x of each column border of `table`, in view coordinates (only those inside the text
+    /// column), in the table's order: from the left, or from the right in a table laid out right to
+    /// left. Nested under a list item, the table starts at the item's text.
     func tableBorders(_ table: NSRange) -> [CGFloat] {
         guard let s = textStorage, let tc = textContainer, table.location < s.length,
               let layout = s.attribute(.typeTableLayout, at: table.location, effectiveRange: nil) as? TableLayout else { return [] }
-        let limit = (textContainerOrigin.x + tc.size.width).rounded()
-        return layout.borders.map { ($0 + textContainerOrigin.x).rounded() }.filter { $0 <= limit }
+        let left = textContainerOrigin.x + tc.lineFragmentPadding
+        let right = textContainerOrigin.x + tc.size.width - tc.lineFragmentPadding
+        if layout.rightToLeft {
+            return layout.borders.map { (right - layout.indent - $0).rounded() }.filter { $0 >= left.rounded() }
+        }
+        return layout.borders.map { (left + layout.indent + $0).rounded() }.filter { $0 <= right.rounded() }
     }
 
     /// Draws a hidden-syntax table as a grid: rounded outline, a tinted header
@@ -386,16 +524,11 @@ extension TypeTextView {
     /// The grid spans the widest row (shorter rows end in empty cells) and stops
     /// at the text column when the table is wider than it.
     func drawTableGrid(_ table: NSRange) {
-        guard let config else { return }
         let columns = tableBorders(table)
         let rows = tableRowRects(table).map(\.rect)
-        guard let firstRow = rows.first, let lastRow = rows.last, columns.count >= 2 else { return }
-        let pad = MarkdownStyler.tableRowPadding(fontSize: config.fontSize)
-        let top = (firstRow.minY - pad).rounded()
-        let bottom = (lastRow.maxY + pad).rounded()
+        guard let rect = tableGridRect(columns: columns, rows: rows) else { return }
         // Hairlines sit halfway between the text of neighbouring rows.
         let lines = zip(rows, rows.dropFirst()).map { (($0.maxY + $1.minY) / 2).rounded() }
-        let rect = NSRect(x: columns.first!, y: top, width: columns.last! - columns.first!, height: bottom - top)
         let outline = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
         NSGraphicsContext.saveGraphicsState()
         outline.addClip()
@@ -408,5 +541,19 @@ extension TypeTextView {
         palette.rule.setStroke()
         outline.lineWidth = 1
         outline.stroke()
+    }
+
+    /// The rect a table's grid is drawn in (on whole points, so it can reach a little past its rows' lines).
+    func tableGridRect(_ table: NSRange) -> NSRect? {
+        tableGridRect(columns: tableBorders(table), rows: tableRowRects(table).map(\.rect))
+    }
+
+    private func tableGridRect(columns: [CGFloat], rows: [NSRect]) -> NSRect? {
+        guard let config, let firstRow = rows.first, let lastRow = rows.last, columns.count >= 2 else { return nil }
+        let pad = MarkdownStyler.tableRowPadding(fontSize: config.fontSize)
+        let top = (firstRow.minY - pad).rounded()
+        let bottom = (lastRow.maxY + pad).rounded()
+        let lo = min(columns.first!, columns.last!), hi = max(columns.first!, columns.last!)
+        return NSRect(x: lo, y: top, width: hi - lo, height: bottom - top)
     }
 }

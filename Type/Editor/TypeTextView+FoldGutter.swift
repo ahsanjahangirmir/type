@@ -32,7 +32,9 @@ extension TypeTextView {
     /// Shows the chevron for the heading or list item under `point` (view coordinates), or hides it.
     func updateFoldHover(at point: NSPoint?) {
         let o = outlining
-        guard let point, let lm = layoutManager, let tc = textContainer, !hasMarkedText(), o.motion == nil else { return setFoldHover(nil) }
+        // While lines slide, the chevron stays as it is (the motion's end looks again).
+        if point != nil, o.motion != nil { return }
+        guard let point, let lm = layoutManager, let tc = textContainer, !hasMarkedText() else { return setFoldHover(nil) }
         let origin = textContainerOrigin
         // The line's band runs from the chevron in the margin to the column's right edge.
         guard point.x >= origin.x - 34, point.x <= origin.x + columnWidth + 8 else { return setFoldHover(nil) }
@@ -56,18 +58,54 @@ extension TypeTextView {
             chevron.show(false)
             return
         }
-        let size = FoldChevronView.size
-        let frame = NSRect(x: textContainerOrigin.x - 24 - size / 2 + 4, y: (mid - size / 2).rounded(), width: size, height: size)
+        let frame = foldChevronFrame(anchor, lineMid: mid)
         let moved = o.hoverAnchor != anchor
         o.hoverAnchor = anchor
         chevron.color = palette.muted
         chevron.hoverColor = palette.ink
-        if moved {
-            chevron.frame = frame
-            chevron.setFolded(isFolded(anchor), animated: false)
-        }
+        if chevron.frame != frame { chevron.frame = frame }
+        // Folded or unfolded some other way (the keys, a capsule) while the pointer stayed: it turns.
+        if moved || chevron.isFolded != isFolded(anchor) { chevron.setFolded(isFolded(anchor), animated: !moved && chevron.isShown) }
         chevron.show(true)
     }
+
+    /// Where the chevron for the line at `anchor` sits: in the margin beside a heading, and just
+    /// before a list item's bullet, number or box (clear of the bullet's hover halo), at any depth.
+    /// On a line that runs right to left, mirrored: in the right margin, right of the bullet.
+    func foldChevronFrame(_ anchor: Int, lineMid: CGFloat) -> NSRect {
+        let size = FoldChevronView.size
+        let rightToLeft = lineRunsRightToLeft(anchor)
+        var center = NSPoint(x: rightToLeft ? textContainerOrigin.x + columnWidth + 20 : textContainerOrigin.x - 20, y: lineMid)
+        if blockMap.itemIndex(at: anchor) != nil, let ring = foldedBulletRingRect(anchor) {
+            let halo = ring.box ? ring.rect.width : BulletHaloView.haloDiameter(ring: ring.rect, room: bulletHaloRoom(anchor, ink: ring.ink))
+            let offset = Self.chevronGap + FoldChevronView.inkWidth / 2
+            if rightToLeft {
+                let right = max(ring.rect.maxX, ring.ink.midX + halo / 2)
+                center = NSPoint(x: min(bounds.width - size / 2, right + offset), y: ring.rect.midY)
+            } else {
+                let left = min(ring.rect.minX, ring.ink.midX - halo / 2)
+                center = NSPoint(x: max(size / 2, left - offset), y: ring.rect.midY)
+            }
+        }
+        // On the pixel grid (half points on Retina), so it centres on a ring or line that sits between points.
+        let scale = window?.backingScaleFactor ?? 2
+        func pixel(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
+        return NSRect(x: pixel(center.x - size / 2), y: pixel(center.y - size / 2), width: size, height: size)
+    }
+
+    /// The column moved (a new width): the chevron leaves the place its line was, and comes back over
+    /// whatever line the pointer is on once the text has rewrapped.
+    func columnMovedUnderFoldHover() {
+        setFoldHover(nil)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.outlining.motion == nil, let window = self.window, window.isKeyWindow else { return }
+            let point = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            self.updateFoldHover(at: self.visibleRect.contains(point) ? point : nil)
+        }
+    }
+
+    /// The room between a list item's chevron and its bullet's halo.
+    static let chevronGap: CGFloat = 5
 
     /// Hides the chevron when its line folded away or no longer folds.
     func hideFoldChevronIfStale() {
@@ -113,7 +151,10 @@ extension TypeTextView {
         let label = foldCapsuleLabel(for: hidden) as NSString
         let textWidth = label.size(withAttributes: [.font: Self.foldCapsuleFont]).width
         let width = (textWidth + 16).rounded(), height: CGFloat = 18
-        let x = min(used.maxX + textContainerOrigin.x + 10, textContainerOrigin.x + columnWidth - width)
+        // After the line's text: to its left, right to left.
+        let x = lineRunsRightToLeft(anchor)
+            ? max(used.minX + textContainerOrigin.x - 10 - width, textContainerOrigin.x)
+            : min(used.maxX + textContainerOrigin.x + 10, textContainerOrigin.x + columnWidth - width)
         return NSRect(x: x.rounded(), y: (mid - height / 2).rounded(), width: width, height: height)
     }
 
@@ -138,7 +179,7 @@ extension TypeTextView {
 
     /// A subtle ring around a folded list item's bullet, number or checkbox.
     private func drawFoldedBulletRing(_ anchor: Int) {
-        guard let (r, box) = foldedBulletRingRect(anchor) else { return }
+        guard let (r, box, _) = foldedBulletRingRect(anchor) else { return }
         let radius = box ? r.height * 0.3 : r.height / 2
         let ring = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
         // A soft halo rather than an outline: it says "more here" without boxing the bullet in.
@@ -151,7 +192,8 @@ extension TypeTextView {
 
     /// Where the ring around a list item's marker goes, centred on the ink of the drawn bullet
     /// or number (not on its advance, which a bullet's kerning pads); `box` for a checklist item.
-    func foldedBulletRingRect(_ anchor: Int) -> (rect: NSRect, box: Bool)? {
+    /// `ink` is the drawn marker's own bounds (the box's, for a checklist item).
+    func foldedBulletRingRect(_ anchor: Int) -> (rect: NSRect, box: Bool, ink: NSRect)? {
         guard let lm = layoutManager, let s = textStorage, let config, anchor < s.length else { return nil }
         let ns = s.string as NSString
         let line = ns.lineRange(for: NSRange(location: anchor, length: 0))
@@ -175,9 +217,9 @@ extension TypeTextView {
         let x0 = frag.minX + first.x + textContainerOrigin.x
         let baseline = frag.minY + first.y + textContainerOrigin.y
         if box {
-            guard let mid = lineMidY(anchor) else { return nil }
-            let size = (config.fontSize * 0.95).rounded() + 7
-            return (NSRect(x: x0 - 3.5, y: mid - size / 2, width: size, height: size), true)
+            // Around the box as it is drawn, at its size on this line (a title's box is larger).
+            let drawn = checkboxRect(forCharacterAt: marker.location)
+            return (drawn.insetBy(dx: -3.5, dy: -3.5), true, drawn)
         }
         // The ink of the glyphs as drawn ("•" stands in for "-", "*" or "+").
         var ink = NSRect.null
@@ -190,20 +232,76 @@ extension TypeTextView {
         guard !ink.isNull else { return nil }
         // Flipped view: the ink's y runs up from the baseline.
         let center = NSPoint(x: x0 + ink.midX, y: baseline - ink.midY)
-        let height = font.capHeight + 5
-        let width = max(height, ink.width + 9)
-        return (NSRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height), false)
+        var height = font.capHeight + 5
+        var width = max(height, ink.width + 9)
+        // It stops short of the item's text (which starts at the paragraph's head indent, or right to
+        // left, ends there).
+        let textX = listTextX(at: marker.location)
+        let room = textX.map { lineRunsRightToLeft(anchor) ? center.x - $0 - Self.ringClearance : $0 - Self.ringClearance - center.x } ?? .infinity
+        if width / 2 > room {
+            width = max(ink.width + 4, 2 * room)
+            height = min(height, width)
+        }
+        let drawn = NSRect(x: center.x - ink.width / 2, y: center.y - ink.height / 2, width: ink.width, height: ink.height)
+        return (NSRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height), false, drawn)
+    }
+
+    /// The least room between a bullet's ring (or halo) and the item's text.
+    static let ringClearance: CGFloat = 2
+
+    /// Where a list item's text starts (view coordinates): its paragraph's head indent, which the
+    /// styler sets to the end of the marker. Right to left, where the marker ends on its left (the
+    /// text's right edge).
+    func listTextX(at location: Int) -> CGFloat? {
+        guard let s = textStorage, location < s.length,
+              let style = s.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle else { return nil }
+        if lineRunsRightToLeft(location), let lm = layoutManager {
+            let ns = s.string as NSString
+            let line = contentLineRange(at: location)
+            let textStart = blockPrefixEnd(of: line)
+            guard textStart > line.location else { return nil }
+            // The last character of the marker (the space after it) is drawn just right of the text.
+            let g = lm.glyphIndexForCharacter(at: textStart - 1)
+            guard g < lm.numberOfGlyphs, ns.length > 0 else { return nil }
+            return lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil).minX + lm.location(forGlyphAt: g).x + textContainerOrigin.x
+        }
+        return textContainerOrigin.x + (textContainer?.lineFragmentPadding ?? 0) + style.headIndent
+    }
+
+    /// The most a bullet's halo may reach from its centre: short of the item's text.
+    func bulletHaloRoom(_ anchor: Int, ink: NSRect) -> CGFloat {
+        guard let x = listTextX(at: anchor) else { return .infinity }
+        return lineRunsRightToLeft(anchor) ? ink.midX - x - Self.ringClearance : x - Self.ringClearance - ink.midX
+    }
+
+    /// Whether the line at `location` runs right to left (its bullet, number or heading mark drawn at
+    /// its right): its paragraph's direction, or with Automatic, its first letter's.
+    func lineRunsRightToLeft(_ location: Int) -> Bool {
+        guard let s = textStorage, location < s.length else { return false }
+        let ns = s.string as NSString
+        let line = ns.lineRange(for: NSRange(location: location, length: 0))
+        switch (s.attribute(.paragraphStyle, at: line.location, effectiveRange: nil) as? NSParagraphStyle)?.baseWritingDirection ?? .natural {
+        case .rightToLeft: return true
+        case .leftToRight: return false
+        default: return MarkdownStyler.startsRightToLeft(ns, line)
+        }
     }
 
     /// A click on a folded line's capsule unfolds it. True when the click was handled.
     func foldCapsuleClick(at point: NSPoint) -> Bool {
-        for anchor in outlining.hidden.keys where !isCollapsed(anchor) {
-            guard let rect = foldCapsuleRect(anchor), rect.insetBy(dx: -3, dy: -3).contains(point) else { continue }
-            unfold(anchor)
-            return true
-        }
-        return false
+        guard let anchor = foldCapsule(at: point) else { return false }
+        unfold(anchor)
+        return true
     }
+
+    /// The fold whose capsule is under `point`, if any.
+    func foldCapsule(at point: NSPoint) -> Int? {
+        outlining.hidden.keys.first { anchor in
+            !isCollapsed(anchor) && foldCapsuleRect(anchor)?.insetBy(dx: -3, dy: -3).contains(point) == true
+        }
+    }
+
+    func isOverFoldCapsule(_ point: NSPoint) -> Bool { foldCapsule(at: point) != nil }
 
     /// The pointing hand over each capsule on screen.
     func addFoldCursorRects() {
@@ -241,12 +339,17 @@ final class FoldHoverOwner: NSResponder {
 /// right while folded. It fades in and turns with a spring.
 final class FoldChevronView: NSView {
     static let size: CGFloat = 18
+    /// How wide the drawn "v" is.
+    static let inkWidth: CGFloat = 8
     var onClick: (() -> Void)?
     var color: NSColor = .secondaryLabelColor { didSet { updateColor() } }
     var hoverColor: NSColor = .labelColor
     private let shape = CAShapeLayer()
     private var shown = false
     private var folded = false
+    /// Whether it shows (or is fading in), and whether it's turned to say "folded".
+    var isShown: Bool { shown }
+    var isFolded: Bool { folded }
     private var hovering = false
     private var tracking: NSTrackingArea?
 

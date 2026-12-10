@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The scroll position of a page as the hairline rail draws it: everything in points of content,
+/// The scroll position of a page as the heading rail and search marks use it: everything in points of content,
 /// with `offset` 0 at the very top (above any inset) and `content - visible` at the bottom.
 struct RailMetrics: Equatable {
     var content: CGFloat
@@ -14,25 +14,6 @@ struct RailMetrics: Equatable {
     var maxOffset: CGFloat { max(0, content - visible) }
     /// How far down the page is scrolled, from 0 to 1.
     var progress: CGFloat { maxOffset > 0 ? min(max(offset / maxOffset, 0), 1) : 0 }
-
-    /// The knob's top and length on a track `track` points long.
-    func knob(track: CGFloat, minLength: CGFloat = 28) -> (y: CGFloat, length: CGFloat) {
-        guard scrollable, track > 0 else { return (0, max(0, track)) }
-        let length = min(track, max(minLength, track * visible / content))
-        return (progress * (track - length), length)
-    }
-
-    /// The offset that puts the knob's top at `y`.
-    func offset(forKnobY y: CGFloat, track: CGFloat, minLength: CGFloat = 28) -> CGFloat {
-        let length = knob(track: track, minLength: minLength).length
-        guard track > length else { return 0 }
-        return min(max(y / (track - length), 0), 1) * maxOffset
-    }
-
-    /// The offset that centres the point `fraction` of the way down the content.
-    func offset(centering fraction: CGFloat) -> CGFloat {
-        min(max(fraction * content - visible / 2, 0), maxOffset)
-    }
 
     /// Where a point `y` points down the content sits on the track.
     func trackY(forContentY y: CGFloat, track: CGFloat) -> CGFloat {
@@ -77,22 +58,19 @@ final class EditorScrollView: NSScrollView {
     }
 }
 
-/// Follows the editor's scroll view for the hairline rail: where the page is, whether it is
-/// moving, and where its headings and search matches fall.
+/// Follows the editor's scroll view for the heading rail and the search marks: where the page
+/// is, and where its headings and search matches fall.
 @MainActor
 final class EditorScrollRail: ObservableObject {
     @Published private(set) var metrics = RailMetrics.zero
     @Published private(set) var headings: [RailMark] = []
     @Published private(set) var matches: [RailMark] = []
-    /// True while the page scrolls and for a moment after.
-    @Published private(set) var scrolling = false
 
     /// Called on every scroll (the format bar steps aside while the page moves).
     var onScroll: (() -> Void)?
 
     private weak var scrollView: NSScrollView?
     private var observers: [NSObjectProtocol] = []
-    private var fade: Task<Void, Never>?
     private var marksTask: Task<Void, Never>?
     private var outline: [OutlineItem] = []
     private var matchRanges: [NSRange] = []
@@ -138,13 +116,6 @@ final class EditorScrollRail: ObservableObject {
 
     private func scrolled() {
         measure()
-        if !scrolling { scrolling = true }
-        fade?.cancel()
-        fade = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(900))
-            guard !Task.isCancelled else { return }
-            self?.scrolling = false
-        }
         onScroll?()
     }
 
@@ -204,7 +175,9 @@ final class EditorScrollRail: ObservableObject {
         let top = scroll.contentInsets.top
         let length = (tv.string as NSString).length
         func y(_ location: Int) -> CGFloat { tv.caretRect(at: min(max(0, location), length)).midY + top }
-        let newHeadings = outline.map { RailMark(id: $0.id, y: y($0.location), title: $0.title, level: $0.level, location: $0.location) }
+        // A heading a fold hides has no place on the page to show or go to: its folded heading stands for it.
+        let newHeadings = outline.filter { tv.collapsedSpan(containing: $0.location) == nil }
+            .map { RailMark(id: $0.id, y: y($0.location), title: $0.title, level: $0.level, location: $0.location) }
         let newMatches = matchRanges.prefix(Self.maxMatches).enumerated().map { RailMark(id: $0.offset, y: y($0.element.location), location: $0.element.location) }
         if newHeadings != headings { headings = newHeadings }
         if newMatches != matches { matches = newMatches }

@@ -41,6 +41,8 @@ final class LibraryStore: ObservableObject {
     private(set) var renames: [URL: URL] = [:]
     /// How many times the listing was rebuilt (for tests).
     private(set) var scanCount = 0
+    /// The pages' colour tags, which follow them when they move (replaceable in tests).
+    var tags: PageTags = .shared
     /// Moves an item to the Trash and returns where it went there, if known (replaceable in tests
     /// so they don't fill the real Trash).
     var trash: (URL) throws -> URL? = { url in
@@ -256,6 +258,7 @@ final class LibraryStore: ObservableObject {
         let dest = uniqueURL(in: rootURL, base: base, ext: nil, excluding: url)
         try fm.moveItem(at: url, to: dest)
         GoalStore.moveGoals(from: url, to: dest)
+        tags.move(from: url, to: dest)
         reassignOpenPages(from: url, to: dest)
         refresh()
         return dest.standardizedFileURL
@@ -263,7 +266,8 @@ final class LibraryStore: ObservableObject {
 
     func deleteNotebook(_ url: URL) throws {
         let doomed = openModels.filter { $0.url.path.hasPrefix(url.standardizedFileURL.path + "/") }
-        _ = try trash(url)
+        // Its pages' tags go to the Trash with them (a page made later at the same path starts untagged).
+        if let trashed = try trash(url) { tags.move(from: url, to: trashed) } else { tags.forget(url) }
         forget(doomed)
         refresh()
     }
@@ -274,6 +278,7 @@ final class LibraryStore: ObservableObject {
     func createPage(in notebook: URL, title: String = "Untitled", text: String = "# ") throws -> URL {
         let url = uniqueURL(in: notebook, base: Self.sanitize(title, fallback: "Untitled"), ext: "md")
         try Data(text.utf8).write(to: url, options: .withoutOverwriting)
+        tags.forget(url)  // a new page starts untagged, whatever was once at its path
         refresh()
         return url.standardizedFileURL
     }
@@ -287,6 +292,7 @@ final class LibraryStore: ObservableObject {
         guard dest.standardizedFileURL.path != url.standardizedFileURL.path else { return url }
         try fm.moveItem(at: url, to: dest)
         GoalStore.moveGoals(from: url, to: dest)
+        tags.move(from: url, to: dest)
         reassignOpenPages(from: url, to: dest)
         renames[url.standardizedFileURL] = dest.standardizedFileURL
         refresh()
@@ -302,6 +308,7 @@ final class LibraryStore: ObservableObject {
         let rewritten = copyReferencedAssets(of: url, to: notebook)
         try fm.moveItem(at: url, to: dest)
         GoalStore.moveGoals(from: url, to: dest)
+        tags.move(from: url, to: dest)
         reassignOpenPages(from: url, to: dest)
         if let rewritten {
             try? Data(rewritten.utf8).write(to: dest, options: .atomic)
@@ -316,6 +323,7 @@ final class LibraryStore: ObservableObject {
         page(for: url).saveNow()
         let dest = uniqueURL(in: url.deletingLastPathComponent(), base: url.deletingPathExtension().lastPathComponent + " copy", ext: url.pathExtension.isEmpty ? "md" : url.pathExtension)
         try fm.copyItem(at: url, to: dest)
+        tags.copy(from: url, to: dest)
         refresh()
         return dest.standardizedFileURL
     }
@@ -326,6 +334,9 @@ final class LibraryStore: ObservableObject {
         let doomed = openPages.object(forKey: url.standardizedFileURL as NSURL).map { [$0] } ?? []
         for model in doomed { model.saveNow() }
         let trashed = try trash(url)
+        // The tags wait with the page in the Trash, for Undo to bring back; a page made later at the
+        // same path starts untagged.
+        if let trashed { tags.move(from: url, to: trashed) } else { tags.forget(url) }
         forget(doomed)
         refresh()
         return trashed
@@ -351,6 +362,7 @@ final class LibraryStore: ObservableObject {
             dest = uniqueURL(in: dir, base: original.deletingPathExtension().lastPathComponent, ext: original.pathExtension.isEmpty ? "md" : original.pathExtension)
         }
         try fm.moveItem(at: trashed, to: dest)
+        tags.move(from: trashed, to: dest)
         refresh()
         return dest.standardizedFileURL
     }

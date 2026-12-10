@@ -198,6 +198,7 @@ final class WindowNavigation: ObservableObject {
     func createPage(titled title: String, in notebook: URL) {
         do {
             let url = try library.createPage(in: notebook, title: title, text: "# \(title)\n\n")
+            state?.tagNewPage(url, in: notebook)
             directory.rebuild()
             open(Target(url: url))
         } catch {

@@ -217,18 +217,33 @@ final class ImageBlockView: NSView {
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
 
-    override func resetCursorRects() {
-        addCursorRect(edgeHandle.frame.insetBy(dx: -6, dy: -6), cursor: .frameResize(position: .right, directions: .all))
-        addCursorRect(cornerHandle.frame.insetBy(dx: -4, dy: -4), cursor: .frameResize(position: .bottomRight, directions: .all))
+    // The pointer follows the regions a press acts on: resize arrows over the handles, the arrow
+    // over the image (a click selects it, so not the text's I-beam).
+    override func cursorUpdate(with event: NSEvent) { cursor(at: convert(event.locationInWindow, from: nil)).set() }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard drag == .none else { return }
+        cursor(at: convert(event.locationInWindow, from: nil)).set()
+    }
+
+    func cursor(at p: NSPoint) -> NSCursor {
+        switch dragRegion(at: p) {
+        case .corner: .frameResize(position: .bottomRight, directions: .all)
+        case .edge: .frameResize(position: .right, directions: .all)
+        case .none: .arrow
+        }
+    }
+
+    private func dragRegion(at p: NSPoint) -> Drag {
+        if cornerHandle.frame.insetBy(dx: -6, dy: -6).contains(p) { return .corner }
+        if edgeHandle.frame.insetBy(dx: -8, dy: -8).contains(p) { return .edge }
+        return .none
     }
 
     // MARK: Mouse
 
     override func mouseDown(with event: NSEvent) {
-        let p = convert(event.locationInWindow, from: nil)
-        if cornerHandle.frame.insetBy(dx: -6, dy: -6).contains(p) { drag = .corner }
-        else if edgeHandle.frame.insetBy(dx: -8, dy: -8).contains(p) { drag = .edge }
-        else { drag = .none }
+        drag = dragRegion(at: convert(event.locationInWindow, from: nil))
 
         if drag == .none {
             if event.clickCount == 2, let spec, let url = textView?.resolveImageURL(spec.path) {
@@ -245,7 +260,8 @@ final class ImageBlockView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard drag != .none, let tv = textView else { return }
-        let rtl = tv.baseWritingDirection == .rightToLeft
+        // The side the image keeps to is its own (its page's, or its list's when nested), not the view's.
+        let rtl = spec?.rightToLeft ?? false
         var dx = event.locationInWindow.x - dragStart.x
         if rtl { dx = -dx }
         if drag == .corner {
@@ -253,7 +269,7 @@ final class ImageBlockView: NSView {
             let dy = -(event.locationInWindow.y - dragStart.y)
             if abs(dy / max(aspect, 0.01)) > abs(dx) { dx = dy / max(aspect, 0.01) }
         }
-        let width = min(max(80, startWidth + dx), tv.columnWidth).rounded()
+        let width = min(max(80, startWidth + dx), tv.columnWidth - (spec?.inset ?? 0)).rounded()
         let newSize = NSSize(width: width, height: (width * aspect).rounded())
         var f = frame
         if rtl { f.origin.x = f.maxX - newSize.width }
@@ -274,7 +290,7 @@ final class ImageBlockView: NSView {
         guard let spec, let tv = textView else { return nil }
         let menu = NSMenu()
         menu.addItem(ClosureMenuItem(title: "Actual Size") { tv.commitImageWidth(nil, spec: spec, range: self.sourceRange) })
-        menu.addItem(ClosureMenuItem(title: "Fit Width") { tv.commitImageWidth(Int(tv.columnWidth), spec: spec, range: self.sourceRange) })
+        menu.addItem(ClosureMenuItem(title: "Fit Width") { tv.commitImageWidth(Int(tv.columnWidth - spec.inset), spec: spec, range: self.sourceRange) })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem(title: "Copy Image") {
             if let img = self.imageLayer.contents as? NSImage {

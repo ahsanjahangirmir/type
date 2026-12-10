@@ -20,7 +20,7 @@ extension TypeTextView {
                 let range = NSRange(location: run.location, length: spec.range.length)
                 guard NSMaxRange(range) <= ns.length,
                       BoardScanner.isMarker(ns.substring(with: ns.lineRange(for: NSRange(location: range.location, length: 0))).trimmingCharacters(in: .newlines)) else { return }
-                specs.append(range == spec.range ? spec : BoardSpec(range: range, height: spec.height))
+                specs.append(range == spec.range ? spec : BoardSpec(range: range, height: spec.height, inset: spec.inset))
             }
             let old = boardSpecs.map(\.range)
             boardSpecs = specs
@@ -38,8 +38,8 @@ extension TypeTextView {
             boardViews.append(v)
         }
         while boardViews.count > specs.count { boardViews.removeLast().removeFromSuperview() }
-        let left = textContainerOrigin.x - BoardMetrics.columnInset
         for (i, spec) in specs.enumerated() {
+            let left = textContainerOrigin.x + spec.inset - BoardMetrics.columnInset
             let view = boardViews[i]
             view.update(source: ns.substring(with: spec.range), range: spec.range, ordinal: i, config: config)
             let g = lm.glyphIndexForCharacter(at: spec.range.location)
@@ -97,9 +97,12 @@ extension TypeTextView {
         let location = boardSpecs[i].range.location
         guard let storage = textStorage, location < storage.length else { return }
         boardHeights[i] = height
+        // A glide still on its way to an older height stops first: asked again for the height the
+        // board has now (a column measured short for a moment, then right), it stays at that height.
+        boardHeightAnimations[i]?.invalidate()
+        boardHeightAnimations[i] = nil
         let from = reservedBoardHeight(at: location) ?? height
         guard abs(from - height) >= 0.5 else { return }
-        boardHeightAnimations[i]?.invalidate()
         let animate = window != nil && !Motion.reduced && view.hasAppeared
         guard animate else {
             setReservedBoardHeight(height, at: location)
@@ -157,6 +160,7 @@ extension TypeTextView {
         guard NSMaxRange(range) <= ns.length, ns.substring(with: range) == old else { return false }
         guard old != new else { return true }
         breakUndoCoalescing()
+        registerBoardEditMark(board: range.location)
         replace(range, with: new, caret: nil)
         if let actionName { undoManager?.setActionName(actionName) }
         breakUndoCoalescing()
@@ -164,6 +168,41 @@ extension TypeTextView {
         boardRunsStale = true
         layoutBoardViews()
         return true
+    }
+
+    /// Marks the undo step being recorded as the edit of the board starting at `board`, for undo and
+    /// for redo after it.
+    private func registerBoardEditMark(board: Int) {
+        undoManager?.registerUndo(withTarget: self) { tv in
+            tv.boardEditUndone = board
+            tv.registerBoardEditMark(board: board)
+        }
+    }
+
+    /// After the page's undo or redo took back a board's edit. The text view selects what changed,
+    /// inside the board's source, which selects the whole board (a Backspace then would delete it).
+    /// The selection goes back where it was instead (the board itself, when it was selected).
+    func settleSelectionAfterBoardUndo() {
+        guard let start = boardEditUndone else { return }
+        boardEditUndone = nil
+        // The boards as the text now has them (their views catch up after this).
+        guard window?.firstResponder === self, let before = selectionBeforeUndo,
+              let block = BoardScanner.blocks(in: string).first(where: { $0.location == start }) else { return }
+        let ns = string as NSString
+        // Only the board's own lines changed: what lies after it moved by the change in length.
+        let delta = ns.length - before.length
+        let oldEnd = NSMaxRange(block) - delta
+        if NSMaxRange(before.range) < block.location {
+            return setSelectedRange(before.range)
+        }
+        if before.range.location > oldEnd, NSMaxRange(before.range) + delta <= ns.length {
+            return setSelectedRange(NSRange(location: before.range.location + delta, length: before.range.length))
+        }
+        // It was on the board: the board selected stays selected; otherwise the line after it.
+        if before.range.length > 0 { return setSelectedRange(block) }
+        let end = NSMaxRange(block)
+        if end < ns.length, ns.character(at: end) == 10 { setSelectedRange(NSRange(location: end + 1, length: 0)) }
+        else if block.location > 0 { setSelectedRange(NSRange(location: block.location - 1, length: 0)) }
     }
 
     /// Turn into List: removes only the marker line; the list shows as written.
@@ -190,6 +229,29 @@ extension TypeTextView {
         // board, onto the last line (mid-page the blank line is where a new paragraph goes in).
         if end < ns.length, caret + 1 == ns.length, ns.character(at: caret) == 10 { caret += 1 }
         setSelectedRange(NSRange(location: min(caret, ns.length), length: 0))
+        scrollRangeToVisible(selectedRange())
+    }
+
+    /// Return in a board's empty last card: the caret goes to the line after the board (as Return
+    /// on an empty last list item ends the list). At the end of the page it opens that line, with
+    /// the blank line a board keeps under it, so what's written there isn't part of the board.
+    func continueAfterBoard(_ view: BoardBlockView) {
+        let ns = string as NSString
+        let end = NSMaxRange(view.sourceRange)
+        let rest = end < ns.length ? ns.substring(from: end) : ""
+        guard rest.isEmpty || rest == "\n" else { return returnFromBoard(view) }
+        window?.makeFirstResponder(self)
+        replace(NSRange(location: end + (rest as NSString).length, length: 0), with: rest.isEmpty ? "\n\n" : "\n", caret: end + 2)
+        scrollRangeToVisible(selectedRange())
+    }
+
+    /// ↑ out of a board: the caret goes to the end of the line above it (before the board, when
+    /// it starts the page).
+    func leaveBoardUpward(_ view: BoardBlockView) {
+        window?.makeFirstResponder(self)
+        let start = view.sourceRange.location
+        let caret = start > 0 ? start - 1 : 0
+        setSelectedRange(NSRange(location: caret, length: 0))
         scrollRangeToVisible(selectedRange())
     }
 

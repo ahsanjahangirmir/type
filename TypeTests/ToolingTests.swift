@@ -231,28 +231,13 @@ final class ToolingTests: XCTestCase {
 
     // MARK: Rail maths
 
-    func testRailKnobIsProportionalAndRoundTrips() {
+    func testRailMetricsPlaceMarksAlongTheTrack() {
         let m = RailMetrics(content: 4000, visible: 1000, offset: 1500)
         XCTAssertTrue(m.scrollable)
         XCTAssertEqual(m.maxOffset, 3000)
         XCTAssertEqual(m.progress, 0.5, accuracy: 0.0001)
-        let knob = m.knob(track: 800, minLength: 28)
-        XCTAssertEqual(knob.length, 200, accuracy: 0.5)
-        XCTAssertEqual(knob.y, 300, accuracy: 0.5)
-        XCTAssertEqual(m.offset(forKnobY: knob.y, track: 800, minLength: 28), 1500, accuracy: 0.5)
-        XCTAssertEqual(m.offset(forKnobY: -50, track: 800, minLength: 28), 0, accuracy: 0.001)
-        XCTAssertEqual(m.offset(forKnobY: 10_000, track: 800, minLength: 28), 3000, accuracy: 0.001)
         XCTAssertEqual(m.trackY(forContentY: 2000, track: 800), 400, accuracy: 0.5)
-        XCTAssertEqual(m.offset(centering: 0.5), 1500, accuracy: 0.5)
-        XCTAssertEqual(m.offset(centering: 0), 0, accuracy: 0.001)
-
-        // Long pages keep a knob you can grab.
-        let long = RailMetrics(content: 400_000, visible: 800, offset: 0)
-        XCTAssertEqual(long.knob(track: 700, minLength: 28).length, 28, accuracy: 0.001)
-        let end = RailMetrics(content: 400_000, visible: 800, offset: long.maxOffset)
-        let k = end.knob(track: 700, minLength: 28)
-        XCTAssertEqual(k.y + k.length, 700, accuracy: 0.5)
-
+        XCTAssertEqual(m.trackY(forContentY: 9000, track: 800), 800, accuracy: 0.5)
         XCTAssertFalse(RailMetrics(content: 500, visible: 800, offset: 0).scrollable)
     }
 

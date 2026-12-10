@@ -103,7 +103,7 @@ struct OpenQuicklyPanel: View {
                         .padding(.vertical, 6)
                     }
                     .frame(height: min(CGFloat(items.count), 9) * (Self.rowHeight + 1) + 12)
-                    .hairlineScroll(ink: Color(nsColor: settings.theme.palette.muted), hitWidth: 9)
+                    .scrollIndicators(.never)
                     .onChange(of: quick.selection) { _, id in
                         guard let id else { return }
                         withAnimation(Motion.animation(.easeOut(duration: 0.12))) { proxy.scrollTo(id) }
@@ -219,6 +219,7 @@ private struct QuickRow: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointerStyle(.link)
         .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
         .animation(.easeOut(duration: 0.1), value: selected)
         .accessibilityElement(children: .combine)
