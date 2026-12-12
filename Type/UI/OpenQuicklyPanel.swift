@@ -22,6 +22,11 @@ struct OpenQuicklyPanel: View {
 
     static let width: CGFloat = 560
     static let rowHeight: CGFloat = 40
+    /// A page found by its text: its title, and the line it matched under it.
+    static let textRowHeight: CGFloat = 54
+    static let captionHeight: CGFloat = 26
+    /// The list shows about nine rows before it scrolls.
+    static let listHeight: CGFloat = 9 * (rowHeight + 1)
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -61,6 +66,8 @@ struct OpenQuicklyPanel: View {
 
     private var field: some View {
         OpenQuicklyField(quick: quick, tint: settings.theme.tint) { newWindow in
+            // Return before the pages' text has been searched: finish it, so the best match opens.
+            quick.finishSearching()
             if let item = quick.selected { navigation.openQuickItem(item, newWindow: newWindow) }
         } onCancel: {
             close()
@@ -78,6 +85,8 @@ struct OpenQuicklyPanel: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 16)
+                // Not until the pages' text has been searched too.
+                .opacity(quick.searchingText ? 0 : 1)
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 if let caption {
@@ -89,12 +98,25 @@ struct OpenQuicklyPanel: View {
                         .padding(.bottom, 2)
                 }
                 ScrollViewReader { proxy in
+                    let firstText = items.first { $0.found != nil }?.id
                     ScrollView {
                         LazyVStack(spacing: 1) {
                             ForEach(items) { item in
-                                QuickRow(item: item, selected: item.id == quick.selection,
-                                         tint: settings.theme.tint, accent: accent) {
-                                    navigation.openQuickItem(item, newWindow: NSEvent.modifierFlags.contains(.command))
+                                VStack(alignment: .leading, spacing: 0) {
+                                    // Pages found by their text follow the names, under a caption.
+                                    if item.id == firstText {
+                                        Text("In page text")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.tertiary)
+                                            .padding(.horizontal, 12)
+                                            .frame(height: Self.captionHeight, alignment: .bottomLeading)
+                                            .padding(.bottom, 2)
+                                            .accessibilityAddTraits(.isHeader)
+                                    }
+                                    QuickRow(item: item, selected: item.id == quick.selection,
+                                             tint: settings.theme.tint, accent: accent) {
+                                        navigation.openQuickItem(item, newWindow: NSEvent.modifierFlags.contains(.command))
+                                    }
                                 }
                                 .id(item.id)
                             }
@@ -102,7 +124,7 @@ struct OpenQuicklyPanel: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                     }
-                    .frame(height: min(CGFloat(items.count), 9) * (Self.rowHeight + 1) + 12)
+                    .frame(height: min(Self.height(of: items), Self.listHeight) + 12)
                     .scrollIndicators(.never)
                     .onChange(of: quick.selection) { _, id in
                         guard let id else { return }
@@ -112,6 +134,12 @@ struct OpenQuicklyPanel: View {
             }
             .animation(Motion.animation(.snappy(duration: 0.18)), value: items.map(\.id))
         }
+    }
+
+    /// How tall `items` are as listed (with the text matches' caption).
+    static func height(of items: [QuickItem]) -> CGFloat {
+        let rows = items.reduce(0) { $0 + ($1.found == nil ? rowHeight : textRowHeight) + 1 }
+        return rows + (items.contains { $0.found != nil } ? captionHeight + 2 : 0)
     }
 
     private var caption: String? {
@@ -124,7 +152,9 @@ struct OpenQuicklyPanel: View {
 
     private var emptyMessage: String {
         switch QuickOpen.Query(quick.query) {
-        case .pages(let q): return q.isEmpty ? "No pages yet." : "No pages match “\(q)”."
+        case .pages(let q):
+            if q.isEmpty { return "No pages yet." }
+            return QuickOpen.searchesText(quick.query) ? "No pages have “\(q)” in their name or text." : "No pages match “\(q)”."
         case .currentHeadings, .headings: return "No headings match."
         }
     }
@@ -184,22 +214,32 @@ private struct QuickRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
+            HStack(alignment: item.found == nil ? .center : .firstTextBaseline, spacing: 10) {
                 Image(systemName: item.heading == nil ? "doc.text" : "number")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(selected ? AnyShapeStyle(tint) : AnyShapeStyle(.tertiary))
                     .frame(width: 18)
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(markedText(item.text, item.matches, accent: accent))
-                        .font(.system(size: 14))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(1)
-                    Text(item.heading == nil ? item.page.notebookName : "\(item.page.title) · \(item.page.notebookName)")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(markedText(item.text, item.matches, accent: accent))
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+                        Text(item.heading == nil ? item.page.notebookName : "\(item.page.title) · \(item.page.notebookName)")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if let found = item.found, !found.snippet.isEmpty {
+                        // The line the page matched on, with the match picked out.
+                        Text(markedText(found.snippet, found.snippetMatches, accent: accent))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
                 Spacer(minLength: 8)
                 if selected {
@@ -211,7 +251,7 @@ private struct QuickRow: View {
             }
             .padding(.leading, CGFloat(max(0, item.level - 1)) * 10)
             .padding(.horizontal, 12)
-            .frame(height: OpenQuicklyPanel.rowHeight)
+            .frame(height: item.found == nil ? OpenQuicklyPanel.rowHeight : OpenQuicklyPanel.textRowHeight)
             .background {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(tint.opacity(selected ? 0.15 : hovering ? 0.06 : 0))

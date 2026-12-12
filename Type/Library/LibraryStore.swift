@@ -43,6 +43,8 @@ final class LibraryStore: ObservableObject {
     private(set) var scanCount = 0
     /// The pages' colour tags, which follow them when they move (replaceable in tests).
     var tags: PageTags = .shared
+    /// Each notebook's page order and pinned pages, which follow them when they move (replaceable in tests).
+    var arrangement: PageArrangement = .shared
     /// Moves an item to the Trash and returns where it went there, if known (replaceable in tests
     /// so they don't fill the real Trash).
     var trash: (URL) throws -> URL? = { url in
@@ -134,6 +136,7 @@ final class LibraryStore: ObservableObject {
         switch sort {
         case .modified: return list.sorted { $0.modified > $1.modified }
         case .name: return list.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .manual: return PageArrangement.manuallyOrdered(list, by: arrangement.order(for: notebook))
         }
     }
 
@@ -246,6 +249,7 @@ final class LibraryStore: ObservableObject {
     func createNotebook(named name: String = "Untitled Notebook") throws -> URL {
         let url = uniqueURL(in: rootURL, base: Self.sanitize(name, fallback: "Untitled Notebook"), ext: nil)
         try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        arrangement.forgetNotebook(url)  // a new notebook starts unarranged, whatever was once at its path
         refresh()
         return url.standardizedFileURL
     }
@@ -259,6 +263,7 @@ final class LibraryStore: ObservableObject {
         try fm.moveItem(at: url, to: dest)
         GoalStore.moveGoals(from: url, to: dest)
         tags.move(from: url, to: dest)
+        arrangement.notebookRenamed(from: url, to: dest)
         reassignOpenPages(from: url, to: dest)
         refresh()
         return dest.standardizedFileURL
@@ -268,6 +273,7 @@ final class LibraryStore: ObservableObject {
         let doomed = openModels.filter { $0.url.path.hasPrefix(url.standardizedFileURL.path + "/") }
         // Its pages' tags go to the Trash with them (a page made later at the same path starts untagged).
         if let trashed = try trash(url) { tags.move(from: url, to: trashed) } else { tags.forget(url) }
+        arrangement.forgetNotebook(url)
         forget(doomed)
         refresh()
     }
@@ -279,6 +285,7 @@ final class LibraryStore: ObservableObject {
         let url = uniqueURL(in: notebook, base: Self.sanitize(title, fallback: "Untitled"), ext: "md")
         try Data(text.utf8).write(to: url, options: .withoutOverwriting)
         tags.forget(url)  // a new page starts untagged, whatever was once at its path
+        arrangement.pageCreated(url)
         refresh()
         return url.standardizedFileURL
     }
@@ -293,6 +300,7 @@ final class LibraryStore: ObservableObject {
         try fm.moveItem(at: url, to: dest)
         GoalStore.moveGoals(from: url, to: dest)
         tags.move(from: url, to: dest)
+        arrangement.pageRenamed(from: url, to: dest)
         reassignOpenPages(from: url, to: dest)
         renames[url.standardizedFileURL] = dest.standardizedFileURL
         refresh()
@@ -309,6 +317,7 @@ final class LibraryStore: ObservableObject {
         try fm.moveItem(at: url, to: dest)
         GoalStore.moveGoals(from: url, to: dest)
         tags.move(from: url, to: dest)
+        arrangement.pageMoved(from: url, to: dest)
         reassignOpenPages(from: url, to: dest)
         if let rewritten {
             try? Data(rewritten.utf8).write(to: dest, options: .atomic)
@@ -324,6 +333,7 @@ final class LibraryStore: ObservableObject {
         let dest = uniqueURL(in: url.deletingLastPathComponent(), base: url.deletingPathExtension().lastPathComponent + " copy", ext: url.pathExtension.isEmpty ? "md" : url.pathExtension)
         try fm.copyItem(at: url, to: dest)
         tags.copy(from: url, to: dest)
+        arrangement.pageCopied(from: url, to: dest)
         refresh()
         return dest.standardizedFileURL
     }
@@ -337,6 +347,7 @@ final class LibraryStore: ObservableObject {
         // The tags wait with the page in the Trash, for Undo to bring back; a page made later at the
         // same path starts untagged.
         if let trashed { tags.move(from: url, to: trashed) } else { tags.forget(url) }
+        arrangement.pageTrashed(url, to: trashed)
         forget(doomed)
         refresh()
         return trashed
@@ -363,6 +374,7 @@ final class LibraryStore: ObservableObject {
         }
         try fm.moveItem(at: trashed, to: dest)
         tags.move(from: trashed, to: dest)
+        arrangement.pageRestored(from: trashed, to: dest)
         refresh()
         return dest.standardizedFileURL
     }

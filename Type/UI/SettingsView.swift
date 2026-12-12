@@ -45,9 +45,11 @@ struct GeneralSettings: View {
                         .help("Show in Finder")
                     }
                 }
-                Picker("Sort pages by", selection: $settings.pageSort) {
-                    ForEach(PageSort.allCases) { Text($0.label).tag($0) }
+                Picker("Default page sort", selection: $settings.pageSort) {
+                    ForEach(PageSort.defaults) { Text($0.label).tag($0) }
                 }
+                Text("For notebooks not sorted from the Sort menu at the bottom of the sidebar.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text("Notebooks are folders and pages are Markdown files, so you can sync the library with iCloud Drive or open it in other apps.")
                     .font(.caption).foregroundStyle(.secondary)
             }
