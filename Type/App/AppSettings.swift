@@ -160,8 +160,18 @@ enum WritingDirection: String, CaseIterable, Identifiable {
 
 enum PageSort: String, CaseIterable, Identifiable {
     case modified, name
+    /// Arranged by hand, by dragging pages in the sidebar (chosen per notebook, never as the default).
+    case manual
     var id: String { rawValue }
-    var label: String { self == .modified ? "Date Modified" : "Name" }
+    var label: String {
+        switch self {
+        case .modified: "Date Modified"
+        case .name: "Name"
+        case .manual: "Manual"
+        }
+    }
+    /// The sorts Settings offers as the default for notebooks never sorted from the sidebar.
+    static let defaults: [PageSort] = [.modified, .name]
 }
 
 // MARK: - Editor configuration snapshot
@@ -264,6 +274,7 @@ final class AppSettings: ObservableObject {
 
     // Library
     @Published var libraryPath: String = AppSettings.defaultLibraryPath { didSet { save(libraryPath, "libraryPath") } }
+    /// The page sort for notebooks not given one of their own from the sidebar's Sort menu.
     @Published var pageSort: PageSort = .modified { didSet { save(pageSort.rawValue, "pageSort") } }
     /// Hand-arranged notebook order (folder names). Kept in preferences, never in the library folder.
     @Published var notebookOrder: [String] = [] { didSet { save(notebookOrder, "notebookOrder") } }

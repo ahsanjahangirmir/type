@@ -8,6 +8,10 @@ struct SidebarSearchField: View {
     @EnvironmentObject private var settings: AppSettings
     @FocusState private var focused: Bool
     @State private var hovering = false
+    @Environment(\.sidebarHoverHeld) private var hoverHeld
+
+    /// The pointer's over the field (not just a drag passing over it).
+    private var lit: Bool { hovering && !hoverHeld }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -46,7 +50,7 @@ struct SidebarSearchField: View {
                 Text("⌥⌘F")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
-                    .opacity(hovering ? 1 : 0.7)
+                    .opacity(lit ? 1 : 0.7)
                     .accessibilityHidden(true)
                     .transition(.opacity)
             }
@@ -55,7 +59,7 @@ struct SidebarSearchField: View {
         .frame(height: 30)
         .background {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(settings.theme.tint.opacity(focused ? 0.08 : hovering ? 0.07 : 0.05))
+                .fill(settings.theme.tint.opacity(focused ? 0.08 : lit ? 0.07 : 0.05))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -142,8 +146,11 @@ struct SearchResultsList: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.bottom, 8)
             }
+            // The list ends at the bottom bar's hairline, fading out above it; a result picked with
+            // the arrow keys scrolls in clear of the fade.
+            .safeAreaPadding(.bottom, SidebarListEdge.fade)
+            .fadingIntoSidebarBar()
             .scrollIndicators(.never)
             // Pages were saved, added, renamed or removed.
             .onChange(of: library.pages) { search.refresh() }

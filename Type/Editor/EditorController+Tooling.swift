@@ -25,6 +25,23 @@ extension EditorController {
         textView?.searchTerms = LibrarySearch.terms(query)
     }
 
+    /// Goes to the first place `phrase` appears on the page as it reads (else the first of `terms`),
+    /// below the page's title line where it can, and flashes it: where Open Quickly found the page.
+    func revealText(_ phrase: String, terms: [String]) {
+        guard let tv = textView else { return }
+        let ns = tv.string as NSString
+        // The title heading repeats the page's name; the result's line came from below it.
+        var bodyStart = 0
+        let start = LibraryStore.frontMatterLength(in: ns)
+        if start < ns.length {
+            let first = ns.lineRange(for: NSRange(location: start, length: 0))
+            if ns.substring(with: first).hasPrefix("#") { bodyStart = NSMaxRange(first) }
+        }
+        func best(_ ranges: [NSRange]) -> NSRange? { ranges.first { $0.location >= bodyStart } ?? ranges.first }
+        guard let range = best(tv.sourceRanges(matchingAny: [phrase])) ?? best(tv.sourceRanges(matchingAny: terms)) else { return }
+        reveal(location: range.location, length: range.length)
+    }
+
     /// Scrolls to the first place the search's words appear.
     func revealSearchMatch() {
         guard let tv = textView, let first = tv.searchMatches.first else { return }

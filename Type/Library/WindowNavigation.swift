@@ -10,6 +10,8 @@ final class WindowNavigation: ObservableObject {
         enum Reveal: Equatable {
             case heading(String)
             case range(NSRange)
+            /// The first place `phrase` (else any of `terms`) appears in the page's text, below its title.
+            case text(phrase: String, terms: [String])
         }
         var url: URL
         var reveal: Reveal?
@@ -45,6 +47,7 @@ final class WindowNavigation: ObservableObject {
             let current = self.state?.page.flatMap { self.directory.page(for: $0) }
             return (self.directory.pages, current, self.editor?.outline ?? [])
         }
+        quick.documents = { [weak self] in self?.directory.pendingDocuments() ?? [] }
         library.$pages.dropFirst().debounce(for: .milliseconds(250), scheduler: RunLoop.main)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.refreshBacklinks() } }
             .store(in: &subscriptions)
@@ -191,6 +194,8 @@ final class WindowNavigation: ObservableObject {
             controller.navigation.revealHeading(title)
         case .range(let range):
             controller.reveal(location: range.location, length: range.length)
+        case .text(let phrase, let terms):
+            controller.revealText(phrase, terms: terms)
         }
     }
 
@@ -213,8 +218,16 @@ final class WindowNavigation: ObservableObject {
 
     /// Opens the highlighted Open Quickly row (in a new window with ⌘).
     func openQuickItem(_ item: QuickItem, newWindow: Bool) {
-        let reveal: Target.Reveal? = item.heading.map { _ in .range(NSRange(location: item.location, length: 0)) }
-        let target = Target(url: item.page.url, reveal: item.heading.map { .heading($0) } ?? reveal)
+        let reveal: Target.Reveal?
+        if let heading = item.heading {
+            reveal = .heading(heading)
+        } else if let found = item.found {
+            // A page found by its text opens at the match.
+            reveal = .text(phrase: found.phrase, terms: found.terms)
+        } else {
+            reveal = nil
+        }
+        let target = Target(url: item.page.url, reveal: reveal)
         quick.close()
         if newWindow { Self.openInNewWindow(target) } else { open(target) }
     }

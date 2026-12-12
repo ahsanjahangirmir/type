@@ -18,6 +18,65 @@ struct LibraryItem: Codable, Transferable {
     }
 }
 
+/// The page being dragged from a sidebar, noted as its drag starts (a drag's data only arrives
+/// later), so the page list can open a gap for it at once.
+enum LibraryDrag {
+    nonisolated(unsafe) static var page: URL?
+
+    /// A page row's drag data. Called when the drag starts.
+    static func item(forPage url: URL) -> LibraryItem {
+        page = url.standardizedFileURL
+        Task { @MainActor in SidebarHover.shared.dragStarted() }
+        return LibraryItem(path: url.path)
+    }
+
+    /// A notebook row's drag data. Called when the drag starts.
+    static func item(forNotebook url: URL) -> LibraryItem {
+        page = nil
+        Task { @MainActor in SidebarHover.shared.dragStarted() }
+        return LibraryItem(path: url.path)
+    }
+}
+
+/// Hover in the sidebars while a page or notebook dragged from one is under way, and just after.
+/// A drag tells views nothing of the pointer, so a row it slid past (or one the list moved under
+/// it) could stay lit, or light up, once it's over. Until the pointer next moves, no row lights up;
+/// by then AppKit has told each row where the pointer really is.
+@MainActor
+final class SidebarHover: ObservableObject {
+    static let shared = SidebarHover()
+
+    /// Rows don't light up on hover.
+    @Published private(set) var held = false
+    private var monitor: Any?
+
+    /// A page or notebook started being dragged from a sidebar.
+    func dragStarted() {
+        if !held { held = true }
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] event in
+            // Not a scroll while the drag still holds a button down.
+            if event.type != .scrollWheel || NSEvent.pressedMouseButtons == 0 {
+                // Once AppKit has handled the event, and so updated the rows' hover.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self?.release() }
+            }
+            return event
+        }
+    }
+
+    /// The pointer moved, clicked or scrolled after the drag: rows light up as usual again.
+    func release() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        if held { held = false }
+    }
+}
+
+extension EnvironmentValues {
+    /// Sidebar rows don't light up on hover (see `SidebarHover`).
+    @Entry var sidebarHoverHeld = false
+}
+
 // MARK: - Sidebar
 
 /// The library sidebar: a collapsible notebook switcher at the top, the current
@@ -27,10 +86,28 @@ struct LibrarySidebar: View {
     @ObservedObject private var search: LibrarySearchModel
     @ObservedObject private var library = LibraryStore.shared
     @ObservedObject private var pageTags = PageTags.shared
+    @ObservedObject private var arrangement = PageArrangement.shared
+    @ObservedObject private var hover = SidebarHover.shared
     @EnvironmentObject private var settings: AppSettings
     @Namespace private var selectionSpace
     /// The page order shown while you stay in a notebook, so a page you edit doesn't jump to the top.
     @State private var order: [URL] = []
+    /// Where the page rows and the pinned hairline are in the list, for dragging pages into order.
+    @State private var rowFrames: [URL: CGRect] = [:]
+    @State private var hairlineFrame: CGRect?
+    /// A page being dragged over the list, and where it would land.
+    @State private var drag: PageListDrag?
+    /// Counts drags entering and leaving the list, so a drag's data arriving late is ignored.
+    @State private var dropSession = 0
+    /// The page list's scroll view: scrolled while a page is dragged near its top or bottom edge.
+    @State private var listScroll = ScrollPosition()
+    @State private var listViewport = ListViewport()
+    /// How tall the page list is at least: down to the bottom of the scroll view.
+    @State private var listMinHeight: CGFloat = 0
+    /// The notebook list waits to slide in while the pages go back to the top (see `notebookListOpened`).
+    @State private var notebookPanelWaits = false
+    /// Changed to start the list's scroll view afresh, at the top.
+    @State private var listGeneration = 0
     @State private var springLoad: Task<Void, Never>?
     @FocusState private var listFocused: Bool
     @Environment(\.undoManager) private var undoManager
@@ -45,11 +122,34 @@ struct LibrarySidebar: View {
     private var notebooks: [Notebook] { settings.ordered(library.notebooks) }
     private var current: Notebook? { library.notebooks.first { $0.url == state.notebook } }
 
-    /// The current notebook's pages: in sort order when you arrive, then kept in place.
-    private var pages: [PageInfo] {
-        let sorted = library.pages(in: state.notebook, sort: settings.pageSort)
-        let byURL = Dictionary(sorted.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
-        return Self.stableOrder(previous: order, sorted: sorted.map(\.url), renames: library.renames).compactMap { byURL[$0] }
+    /// How the current notebook's pages are sorted: its own choice, else the default in Settings.
+    private var sort: PageSort { arrangement.sort(for: state.notebook, fallback: settings.pageSort) }
+
+    /// The current notebook's pages, pinned ones first: in sort order when you arrive, then kept in
+    /// place (arranged by hand, they are always in their arranged order).
+    private var groups: PageGroups {
+        let sort = self.sort
+        let arranged = Set(state.notebook.map(arrangement.order(for:)) ?? [])
+        return Self.grouped(library.pages(in: state.notebook, sort: sort), sort: sort, isPinned: arrangement.isPinned,
+                            isArranged: { arranged.contains($0.lastPathComponent) }, previous: order, renames: library.renames)
+    }
+
+    /// `sorted` split into pinned pages and the rest. Sorted by date or name, pages already on
+    /// screen keep their places within their group. Arranged by hand, that's their order, except
+    /// that pages not yet arranged (added from outside), which come first, keep their places too.
+    static func grouped(_ sorted: [PageInfo], sort: PageSort, isPinned: (URL) -> Bool, isArranged: (URL) -> Bool = { _ in true },
+                        previous: [URL], renames: [URL: URL] = [:]) -> PageGroups {
+        let pinned = sorted.filter { isPinned($0.url) }
+        let rest = sorted.filter { !isPinned($0.url) }
+        func stable(_ pages: [PageInfo]) -> [PageInfo] {
+            let byURL = Dictionary(pages.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
+            return stableOrder(previous: previous, sorted: pages.map(\.url), renames: renames).compactMap { byURL[$0] }
+        }
+        guard sort == .manual else { return PageGroups(pinned: stable(pinned), rest: stable(rest)) }
+        func manual(_ pages: [PageInfo]) -> [PageInfo] {
+            stable(pages.filter { !isArranged($0.url) }) + pages.filter { isArranged($0.url) }
+        }
+        return PageGroups(pinned: manual(pinned), rest: manual(rest))
     }
 
     /// The tags the current notebook's pages have (the filter above the bottom bar offers these).
@@ -64,9 +164,10 @@ struct LibrarySidebar: View {
     }
 
     var body: some View {
-        let all = self.pages
-        let pages = filtered(all)
-        let urls = pages.map(\.url)
+        let groups = self.groups
+        let all = groups.all
+        let shown = PageGroups(pinned: filtered(groups.pinned), rest: filtered(groups.rest))
+        let urls = shown.all.map(\.url)
         let inUse = tagsInUse(all)
         VStack(spacing: 0) {
             SidebarSearchField(state: state, search: search)
@@ -76,13 +177,15 @@ struct LibrarySidebar: View {
                 SearchResultsList(state: state, search: search)
                     .transition(.opacity)
             } else {
-                browser(pages)
+                browser(shown, all: groups)
                     .transition(.opacity)
             }
+            // Below the lists, not over them: they end at its hairline, so nothing shows through it.
+            // The dots filter the page list: not while searching, nor while the notebook list covers it.
+            bottomBar(tags: search.isActive || state.notebookListOpen ? [] : inUse)
         }
+        .environment(\.sidebarHoverHeld, hover.held)
         .animation(.easeOut(duration: 0.15), value: search.isActive)
-        // The dots filter the page list: not while searching, nor while the notebook list covers it.
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar(tags: search.isActive || state.notebookListOpen ? [] : inUse) }
         .background {
             // A faint wash of the theme inside the sidebar's glass, so the window reads as one surface.
             if let chrome = settings.theme.palette.chrome {
@@ -116,11 +219,18 @@ struct LibrarySidebar: View {
         .onChange(of: inUse) { _, tags in
             if let tag = state.tagFilter, !tags.contains(tag) { state.tagFilter = nil }
         }
+        .onChange(of: state.notebookListOpen) { _, open in if open { notebookListOpened() } }
         .onChange(of: state.notebook) {
             order = []
+            drag = nil
+            rowFrames = [:]
             state.tagFilter = nil
         }
-        .onChange(of: settings.pageSort) { order = [] }
+        #if DEBUG
+        // Tests draw the list mid-drag (a real drag needs the window server).
+        .onChange(of: state.previewDrag) { _, preview in drag = preview }
+        #endif
+        .onChange(of: sort) { order = [] }
         .confirmationDialog(trashTitle, isPresented: trashPrompt, titleVisibility: .visible, presenting: state.pendingTrash) { url in
             Button("Move to Trash", role: .destructive) { state.confirmTrash(url) }
             Button("Cancel", role: .cancel) { state.pendingTrash = nil }
@@ -130,23 +240,40 @@ struct LibrarySidebar: View {
     }
 
     /// The notebook switcher and the current notebook's pages (shown when not searching).
-    private func browser(_ pages: [PageInfo]) -> some View {
+    private func browser(_ pages: PageGroups, all: PageGroups) -> some View {
         VStack(spacing: 0) {
             header
                 .padding(.horizontal, 8)
                 .padding(.bottom, 4)
             ScrollView {
                 VStack(spacing: 0) {
-                    if state.notebookListOpen {
+                    if state.notebookListOpen && !notebookPanelWaits {
                         notebookPanel
                             .transition(Motion.transition(.asymmetric(
                                 insertion: .opacity.combined(with: .offset(y: -8)),
                                 removal: .opacity.combined(with: .offset(y: -4)))))
                     }
-                    pageList(pages)
+                    pageList(pages, all: all)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.contentSpace)).minY } action: {
+                            listViewport.listTop = $0
+                            fitListToViewport()
+                        }
                 }
                 .padding(.horizontal, 8)
-                .padding(.bottom, 8)
+                .coordinateSpace(.named(Self.contentSpace))
+            }
+            .id(listGeneration)
+            .fadingIntoSidebarBar()
+            .scrollPosition($listScroll)
+            .onScrollGeometryChange(for: ListViewport.Scroll.self) { geometry in
+                // Only the band between the scroll view's insets (if it ever has any) shows the list.
+                ListViewport.Scroll(offset: geometry.contentOffset.y, visibleTop: geometry.contentOffset.y + geometry.contentInsets.top,
+                                    visibleHeight: geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom,
+                                    minOffset: -geometry.contentInsets.top,
+                                    maxOffset: geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height)
+            } action: { _, scroll in
+                listViewport.scroll = scroll
+                fitListToViewport()
             }
             .scrollIndicators(.never)
             .focusable()
@@ -182,6 +309,27 @@ struct LibrarySidebar: View {
                 // After the editor that opens has taken the keyboard (it does so a turn later).
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { listFocused = true }
             }
+        }
+    }
+
+    /// The notebook list opened. With the pages scrolled down, the notebooks would sit above what
+    /// shows, so the pages start over at the top, at once, and the notebooks slide in a moment
+    /// later. At the top already, the list just opens.
+    ///
+    /// The scroll view starts afresh rather than scrolling up: a long list scrolled far draws the
+    /// rows it lands on late, sliding them into place, where a new one draws them as it first did.
+    private func notebookListOpened() {
+        guard let scroll = listViewport.scroll, scroll.offset > scroll.minOffset + 0.5 else { return }
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) {
+            notebookPanelWaits = true
+            listScroll = ScrollPosition(edge: .top)
+            listViewport.scroll = nil
+            listGeneration += 1
+        }
+        DispatchQueue.main.async {
+            withAnimation(Self.spring) { notebookPanelWaits = false }
         }
     }
 
@@ -274,10 +422,14 @@ struct LibrarySidebar: View {
 
     // MARK: Pages
 
+    static let listSpace = "pageList"
+    static let contentSpace = "sidebarContent"
+
     @ViewBuilder
-    private func pageList(_ pages: [PageInfo]) -> some View {
+    private func pageList(_ pages: PageGroups, all: PageGroups) -> some View {
         if state.notebook == nil {
-            EmptyView()
+            // Room for the fade at the foot of the list, under the notebooks.
+            Color.clear.frame(height: SidebarListEdge.fade)
         } else if pages.isEmpty {
             VStack(spacing: 4) {
                 Text("No pages yet").foregroundStyle(.secondary)
@@ -287,26 +439,88 @@ struct LibrarySidebar: View {
             .padding(.top, 28)
             .transition(.opacity)
         } else {
+            let layout = PageReorder.Layout(pinned: pages.pinned.map(\.url), rest: pages.rest.map(\.url),
+                                            frames: rowFrames, hairline: hairlineFrame)
+            let moving = drag?.target != nil ? drag?.page : nil
+            let offsets = drag.map { PageReorder.offsets(for: $0.page, target: $0.target, in: layout) } ?? ([:], 0)
             // Ticks once a minute so the "5m", "2h" dates stay current.
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 LazyVStack(spacing: 1) {
-                    ForEach(pages) { page in
-                        PageRow(page: page, now: context.date, state: state,
-                                live: page.url == state.page ? state.model : nil, tags: pageTags.tags(for: page.url),
-                                tint: settings.theme.tint, selectionSpace: selectionSpace) {
-                            let editorOpens = state.model == nil
-                            state.page = page.url
-                            listFocused = true
-                            // A page opening where none was builds the editor, which takes the keyboard.
-                            if editorOpens { state.pageListFocusRequest += 1 }
+                    ForEach(pages.items(hairline: layout.hasHairline)) { item in
+                        switch item {
+                        case .hairline:
+                            PinnedHairline()
+                                .offset(y: offsets.1)
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.listSpace)) } action: { frame in
+                                    if drag == nil { hairlineFrame = frame }
+                                }
+                                .transition(.opacity)
+                        case .page(let page, let pinned):
+                            PageRow(page: page, now: context.date, state: state,
+                                    live: page.url == state.page ? state.model : nil, tags: pageTags.tags(for: page.url),
+                                    pinned: pinned, dragging: drag != nil, tint: settings.theme.tint, selectionSpace: selectionSpace) {
+                                let editorOpens = state.model == nil
+                                state.page = page.url
+                                listFocused = true
+                                // A page opening where none was builds the editor, which takes the keyboard.
+                                if editorOpens { state.pageListFocusRequest += 1 }
+                            }
+                            // The dragged page leaves its place; the rows part where it will land.
+                            .opacity(moving == page.url ? 0 : 1)
+                            .offset(y: offsets.0[page.url] ?? 0)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.listSpace)) } action: { frame in
+                                if drag == nil { rowFrames[page.url] = frame }
+                            }
+                            .transition(Motion.transition(.opacity.combined(with: .offset(y: -6))))
                         }
-                        .transition(Motion.transition(.opacity.combined(with: .offset(y: -6))))
                     }
                 }
+                .coordinateSpace(.named(Self.listSpace))
+                // Down to the bottom of what shows, so a page let go below the last row goes last.
+                .frame(minHeight: listMinHeight, alignment: .top)
+                // Scrolled to the end, the last row sits clear of the fade at the foot of the list.
+                .padding(.bottom, SidebarListEdge.fade)
+                .contentShape(.rect)
+                .onDrop(of: [.typeLibraryItem], delegate: PageReorderDropDelegate(
+                    layout: layout, drag: $drag, session: $dropSession,
+                    commit: { page, target in dropPage(page, at: target, shown: pages, all: all) },
+                    autoscroll: autoscroll(near:)))
             }
             .animation(Motion.animation(.spring(response: 0.3, dampingFraction: 0.86)), value: state.page)
-            .animation(Motion.animation(.snappy(duration: 0.25)), value: pages.map(\.url))
+            .animation(Motion.animation(.snappy(duration: 0.25)), value: pages.all.map(\.url))
+            .animation(Motion.animation(.spring(response: 0.3, dampingFraction: 0.84)), value: drag)
         }
+    }
+
+    /// Scrolls the list a little when a page is dragged near the top or bottom of what shows of it
+    /// (`y` in the list's coordinates), so a page can be taken anywhere in a long notebook.
+    private func autoscroll(near y: CGFloat) {
+        let viewport = listViewport
+        guard let scroll = viewport.scroll,
+              let to = PageReorder.autoscroll(pointer: viewport.listTop + y - scroll.visibleTop, height: scroll.visibleHeight,
+                                               offset: scroll.offset, minOffset: scroll.minOffset, maxOffset: scroll.maxOffset) else { return }
+        listScroll.scrollTo(y: to)
+    }
+
+    /// Stretches the page list (not its rows) down to the bottom of what shows of the scroll view.
+    private func fitListToViewport() {
+        guard let scroll = listViewport.scroll else { return }
+        // Less the room kept for the fade below it, so a short list never scrolls.
+        let fit = max(0, (scroll.visibleHeight - listViewport.listTop - SidebarListEdge.fade).rounded(.down))
+        if abs(fit - listMinHeight) >= 1 { listMinHeight = fit }
+    }
+
+    /// Puts a dragged page where it was dropped: the notebook is arranged by hand from then on,
+    /// starting from the order shown. Dropped among the pinned pages it is pinned, below them not.
+    private func dropPage(_ page: URL, at target: PageReorder.Target, shown: PageGroups, all: PageGroups) {
+        guard let notebook = state.notebook else { return }
+        let before = all.all.map(\.url)
+        let result = PageReorder.drop(page, at: target, shownPinned: shown.pinned.map(\.url), shownRest: shown.rest.map(\.url),
+                                      allPinned: all.pinned.map(\.url), allRest: all.rest.map(\.url))
+        // Dropped where it was: nothing changes, and the sort stays as it is.
+        guard result.order != before || result.pinned != arrangement.isPinned(page) else { return }
+        arrangement.setPinned(result.pinned, page)
+        arrangement.arrange(result.order, in: notebook)
     }
 
     /// Whether the keyboard is in a text field (a rename, a new notebook's name) or a page, where
@@ -378,8 +592,9 @@ struct LibrarySidebar: View {
             .help("New Page (⌘N)")
 
             Button {
-                PopUpMenu.show(title: "Sort Pages By", PageSort.allCases.map { sort in
-                    PopUpMenu.Choice(title: sort.label, isOn: settings.pageSort == sort) { settings.pageSort = sort }
+                let current = sort
+                PopUpMenu.show(title: "Sort Pages By", [PageSort.manual, .modified, .name].map { choice in
+                    PopUpMenu.Choice(title: choice.label, isOn: current == choice) { setSort(choice) }
                 })
             } label: {
                 Image(systemName: "arrow.up.arrow.down")
@@ -388,12 +603,26 @@ struct LibrarySidebar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(SidebarRowButtonStyle(tint: settings.theme.tint))
+            .disabled(state.notebook == nil)
             .help("Sort Pages")
             .accessibilityLabel("Sort Pages")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(alignment: .top) { Divider().padding(.horizontal, 8) }
+    }
+
+    /// Sorts the current notebook's pages. Manual keeps the notebook's earlier arrangement, or
+    /// starts one from the order shown.
+    private func setSort(_ choice: PageSort) {
+        guard let notebook = state.notebook else { return }
+        withAnimation(Motion.animation(.snappy(duration: 0.25))) {
+            if choice == .manual, arrangement.order(for: notebook).isEmpty {
+                arrangement.arrange(groups.all.map(\.url), in: notebook)
+            } else {
+                arrangement.setSort(choice, for: notebook)
+            }
+        }
     }
 
     // MARK: Drag and drop
@@ -455,6 +684,165 @@ struct LibrarySidebar: View {
     }
 }
 
+// MARK: - The foot of the sidebar's lists
+
+/// Where the sidebar's lists meet the bar at its foot (New Page, Sort, the tag dots): they end at
+/// its hairline, fading out over the last few points above it.
+enum SidebarListEdge {
+    static let fade: CGFloat = 16
+}
+
+extension View {
+    /// Fades the lowest `SidebarListEdge.fade` points of a sidebar list out, down to the bar below it.
+    func fadingIntoSidebarBar() -> some View {
+        mask {
+            VStack(spacing: 0) {
+                Rectangle()
+                LinearGradient(colors: [.black, .black.opacity(0)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: SidebarListEdge.fade)
+            }
+        }
+    }
+}
+
+// MARK: - Page groups and dragging
+
+/// A notebook's pages as the sidebar lists them: the pinned ones, then the rest.
+struct PageGroups {
+    var pinned: [PageInfo]
+    var rest: [PageInfo]
+
+    var all: [PageInfo] { pinned + rest }
+    var isEmpty: Bool { pinned.isEmpty && rest.isEmpty }
+
+    enum Item: Identifiable {
+        case page(PageInfo, pinned: Bool)
+        case hairline
+
+        var id: String {
+            switch self {
+            case .page(let page, _): page.url.path
+            case .hairline: "pinned-hairline"
+            }
+        }
+    }
+
+    /// The rows in order, with the hairline between the groups when asked for.
+    func items(hairline: Bool) -> [Item] {
+        pinned.map { .page($0, pinned: true) } + (hairline ? [.hairline] : []) + rest.map { .page($0, pinned: false) }
+    }
+}
+
+/// Where the page list sits in its scroll view, kept without redrawing the sidebar as it scrolls.
+final class ListViewport {
+    struct Scroll: Equatable {
+        var offset: CGFloat
+        /// The part of the content that shows (between the scroll view's insets), in its coordinates.
+        var visibleTop: CGFloat
+        var visibleHeight: CGFloat
+        var minOffset: CGFloat
+        var maxOffset: CGFloat
+    }
+    var scroll: Scroll?
+    /// The list's top in the scrolled content (below the notebook list when that's open).
+    var listTop: CGFloat = 0
+}
+
+/// A page dragged over the page list, and where it would land (nil until that's known).
+struct PageListDrag: Equatable {
+    var page: URL
+    var target: PageReorder.Target?
+}
+
+/// The faint line between pinned pages and the rest.
+private struct PinnedHairline: View {
+    var body: some View {
+        Divider()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Dragging a page within its notebook's list: the rows part to show where it will land, and
+/// dropping it there arranges the notebook by hand. Other drags (a notebook, a page from another
+/// window's notebook) pass over without effect.
+private struct PageReorderDropDelegate: DropDelegate {
+    let layout: PageReorder.Layout
+    @Binding var drag: PageListDrag?
+    @Binding var session: Int
+    let commit: (URL, PageReorder.Target) -> Void
+    let autoscroll: (CGFloat) -> Void
+
+    private var listed: Set<URL> { Set(layout.pinned + layout.rest) }
+
+    func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.typeLibraryItem]) }
+
+    func dropEntered(info: DropInfo) {
+        session += 1
+        let entered = session
+        // The page noted as the drag started opens the gap at once; the drag's own data confirms it.
+        if let page = LibraryDrag.page, listed.contains(page) {
+            move(page, to: info.location.y)
+        }
+        let y = info.location.y
+        for provider in info.itemProviders(for: [.typeLibraryItem]).prefix(1) {
+            _ = provider.loadTransferable(type: LibraryItem.self) { result in
+                let url = try? result.get().url
+                DispatchQueue.main.async {
+                    // Only while the same drag is still over the list.
+                    guard session == entered else { return }
+                    confirm(url, at: y)
+                }
+            }
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        // Anything else dragged over the list (a notebook, say) has nowhere to go here.
+        guard let page = drag?.page else { return DropProposal(operation: .cancel) }
+        autoscroll(info.location.y)
+        move(page, to: info.location.y)
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        session += 1
+        withAnimation(Motion.animation(.spring(response: 0.3, dampingFraction: 0.84))) { drag = nil }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        session += 1
+        guard let current = drag else { return false }
+        let target = PageReorder.target(for: current.page, at: info.location.y, in: layout)
+        withAnimation(Motion.animation(.spring(response: 0.3, dampingFraction: 0.84))) {
+            commit(current.page, target)
+            drag = nil
+        }
+        return true
+    }
+
+    private func move(_ page: URL, to y: CGFloat) {
+        let target = PageReorder.target(for: page, at: y, in: layout)
+        guard drag?.page != page || drag?.target != target else { return }
+        withAnimation(Motion.animation(.spring(response: 0.3, dampingFraction: 0.84))) {
+            drag = PageListDrag(page: page, target: target)
+        }
+    }
+
+    /// The drag's data arrived: the page it carries is the one being dragged (or, when it isn't
+    /// one of this list's pages, nothing here is). Data that couldn't be read leaves the page
+    /// noted as the drag started.
+    private func confirm(_ url: URL?, at y: CGFloat) {
+        guard let url else { return }
+        guard listed.contains(url) else {
+            if drag != nil { withAnimation(Motion.animation(.spring(response: 0.3, dampingFraction: 0.84))) { drag = nil } }
+            return
+        }
+        if drag?.page != url { move(url, to: y) }
+    }
+}
+
 // MARK: - Rows
 
 private struct NotebookRow: View {
@@ -464,6 +852,7 @@ private struct NotebookRow: View {
     let onDrop: (LibraryItem) -> Bool
     @State private var hovering = false
     @State private var targeted = false
+    @Environment(\.sidebarHoverHeld) private var hoverHeld
 
     private var isCurrent: Bool { state.notebook == notebook.url }
     private var isRenaming: Bool { state.renaming == notebook.url }
@@ -502,7 +891,7 @@ private struct NotebookRow: View {
         .frame(minHeight: 30)
         .background {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(tint.opacity(targeted ? 0.16 : hovering && !isRenaming ? 0.06 : 0))
+                .fill(tint.opacity(targeted ? 0.16 : hovering && !hoverHeld && !isRenaming ? 0.06 : 0))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -513,7 +902,7 @@ private struct NotebookRow: View {
         .onTapGesture { choose() }
         .pointerStyle(.link)
         .simultaneousGesture(TapGesture(count: 2).onEnded { state.renaming = notebook.url })
-        .draggable(LibraryItem(path: notebook.url.path)) {
+        .draggable(LibraryDrag.item(forNotebook: notebook.url)) {
             Label(notebook.name, systemImage: "book.closed").padding(6)
         }
         .dropDestination(for: LibraryItem.self) { items, _ in
@@ -550,10 +939,15 @@ private struct PageRow: View {
     /// The open page's model, so its name follows the heading as you type.
     let live: PageModel?
     let tags: [PageTag]
+    /// Pinned to the top of its notebook: a pin shows where the date would be.
+    let pinned: Bool
+    /// A page is being dragged over the list: rows slide under the pointer, so none lights up.
+    var dragging = false
     let tint: Color
     let selectionSpace: Namespace.ID
     let select: () -> Void
     @State private var hovering = false
+    @Environment(\.sidebarHoverHeld) private var hoverHeld
 
     private var isSelected: Bool { state.page == page.url }
     private var isRenaming: Bool { state.renaming == page.url }
@@ -577,13 +971,23 @@ private struct PageRow: View {
                         .alignmentGuide(.firstTextBaseline) { $0.height }
                 }
                 Spacer(minLength: 6)
-                Text(CompactDate.string(for: page.modified, now: now))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .fixedSize()
-                    .help(page.modified.formatted(date: .complete, time: .shortened))
+                if pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .help("Pinned · " + page.modified.formatted(date: .complete, time: .shortened))
+                        .accessibilityLabel("Pinned")
+                        .transition(Motion.transition(.opacity.combined(with: .scale(scale: 0.6))))
+                } else {
+                    Text(CompactDate.string(for: page.modified, now: now))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize()
+                        .help(page.modified.formatted(date: .complete, time: .shortened))
+                        .transition(.opacity)
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -592,7 +996,7 @@ private struct PageRow: View {
         .background {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(tint.opacity(hovering && !isSelected && !isRenaming ? 0.06 : 0))
+                    .fill(tint.opacity(hovering && !dragging && !hoverHeld && !isSelected && !isRenaming ? 0.06 : 0))
                 if isSelected {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(tint.opacity(0.11))
@@ -605,7 +1009,7 @@ private struct PageRow: View {
         .onTapGesture { if !isRenaming { select() } }
         .pointerStyle(isRenaming ? nil : .link)
         .simultaneousGesture(TapGesture(count: 2).onEnded { state.renaming = page.url })
-        .draggable(LibraryItem(path: page.url.path)) {
+        .draggable(LibraryDrag.item(forPage: page.url)) {
             Label(page.title, systemImage: "doc.text").padding(6)
         }
         .contextMenu { PageMenu(url: page.url, state: state) }
@@ -618,9 +1022,14 @@ private struct PageMenu: View {
     let url: URL
     @ObservedObject var state: LibraryWindowState
     @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var arrangement = PageArrangement.shared
     @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
+        Button(arrangement.isPinned(url) ? "Unpin Page" : "Pin Page") {
+            withAnimation(Motion.animation(.snappy(duration: 0.25))) { arrangement.togglePin(url) }
+        }
+        Divider()
         Button("Rename") { state.renaming = url }
         Menu("Move To") {
             ForEach(settings.ordered(library.notebooks).filter { $0.url != url.deletingLastPathComponent().standardizedFileURL }) { nb in
@@ -730,12 +1139,13 @@ struct SidebarRowButtonStyle: ButtonStyle {
         let pressScale: CGFloat
         @State private var hovering = false
         @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.sidebarHoverHeld) private var hoverHeld
 
         var body: some View {
             configuration.label
                 .background {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(tint.opacity(configuration.isPressed ? 0.12 : hovering && isEnabled ? 0.06 : 0))
+                        .fill(tint.opacity(configuration.isPressed ? 0.12 : hovering && isEnabled && !hoverHeld ? 0.06 : 0))
                 }
                 .opacity(isEnabled ? 1 : 0.45)
                 .scaleEffect(configuration.isPressed && !Motion.reduced ? pressScale : 1)

@@ -32,6 +32,10 @@ final class LibraryWindowState: ObservableObject {
     var pageOrder: [URL] = []
     /// The page list shows only pages with this tag (picked in the sidebar's bottom bar).
     @Published var tagFilter: PageTag?
+    #if DEBUG
+    /// Shows the page list as if a page were being dragged over it (for tests' snapshots).
+    @Published var previewDrag: PageListDrag?
+    #endif
 
     /// Bumped to give the keyboard back to the sidebar's page list (after a page opens from it, or
     /// ⌘⌫ there), once the editor that opens has taken it.
