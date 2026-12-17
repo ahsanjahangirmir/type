@@ -443,7 +443,12 @@ extension TypeTextView {
             guard let storage = note.object as? NSTextStorage, storage.editedMask.contains(.editedCharacters) else { return }
             let edited = storage.editedRange, delta = storage.changeInLength
             MainActor.assumeIsolated {
-                self?.outlining.version += 1
+                guard let outline = self?.outlining else { return }
+                outline.version += 1
+                if let cached = outline.cachedMap {
+                    let updated = cached.map.updating(to: storage.string as NSString, range: edited, delta: delta)
+                    outline.cachedMap = updated.map { (outline.version, $0) }
+                }
                 self?.listZoomTextChanged(edited: edited, delta: delta)
                 self?.outlineTextChanged(edited: edited, delta: delta)
             }

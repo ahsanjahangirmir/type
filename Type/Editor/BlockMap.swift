@@ -226,6 +226,28 @@ struct BlockMap {
         self.blocks = blocks
     }
 
+    /// Reuse the structure only when the line still has the same role and nesting.
+    func updating(to new: NSString, range: NSRange, delta: Int) -> BlockMap? {
+        guard let edit = BlockRanges.LocalEdit(from: text, to: new, range: range, delta: delta),
+              Self.kind(of: edit.before) == Self.kind(of: edit.after),
+              edit.before.prefix(while: { $0 == " " || $0 == "\t" }) ==
+                edit.after.prefix(while: { $0 == " " || $0 == "\t" }) else { return nil }
+        return BlockMap(self, text: new, edit: edit)
+    }
+
+    private init(_ old: BlockMap, text: NSString, edit: BlockRanges.LocalEdit) {
+        self.text = text
+        lines = old.lines.map(edit.shift)
+        sections = old.sections.map {
+            Section(heading: edit.shift($0.heading), level: $0.level, range: edit.shift($0.range), body: edit.shift($0.body))
+        }
+        items = old.items.map {
+            Item(line: edit.shift($0.line), range: edit.shift($0.range), indent: $0.indent, parent: $0.parent, list: $0.list)
+        }
+        itemAtLine = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.line.location, $0) })
+        blocks = old.blocks.map { Block(range: edit.shift($0.range), kind: $0.kind) }
+    }
+
     private static func kind(of line: String) -> LineKind {
         let ns = line as NSString
         let all = NSRange(location: 0, length: ns.length)

@@ -134,6 +134,50 @@ struct BlockRanges: Equatable {
     /// Pipe tables (header, divider, rows), each a run of whole lines without the final newline.
     var tables: [NSRange] = []
 
+    /// A single line whose edit cannot create, remove or move a fence, comment or table
+    /// delimiter. Inspect both versions so deleting a delimiter also forces a rescan.
+    struct LocalEdit {
+        let before: String
+        let after: String
+        let start: Int
+        let delta: Int
+
+        init?(from old: NSString, to new: NSString, range: NSRange, delta: Int) {
+            guard old.length + delta == new.length, range.length >= delta,
+                  NSMaxRange(range) <= new.length else { return nil }
+            func line(_ text: NSString, length: Int) -> (Int, String)? {
+                var start = 0, end = 0
+                text.getLineStart(&start, end: nil, contentsEnd: &end,
+                                  for: NSRange(location: range.location, length: 0))
+                guard range.location + length <= end, start < end,
+                      start == 0 || text.character(at: start - 1) == 10,
+                      end == text.length || text.character(at: end) == 10 else { return nil }
+                let content = text.substring(with: NSRange(location: start, length: end - start))
+                guard content.rangeOfCharacter(from: Self.delimiters) == nil else { return nil }
+                return (start, content)
+            }
+            guard let (start, before) = line(old, length: range.length - delta),
+                  let (_, after) = line(new, length: range.length) else { return nil }
+            self.start = start
+            self.before = before
+            self.after = after
+            self.delta = delta
+        }
+
+        private static let delimiters = CharacterSet(charactersIn: "`~<>|")
+
+        // All structural ranges start and end on line boundaries or on delimiters.
+        func shift(_ range: NSRange) -> NSRange {
+            if range.location > start { return range.offset(by: delta) }
+            if NSMaxRange(range) > start { return NSRange(location: range.location, length: range.length + delta) }
+            return range
+        }
+    }
+
+    func updating(_ edit: LocalEdit) -> BlockRanges {
+        BlockRanges(code: code.map(edit.shift), comments: comments.map(edit.shift), tables: tables.map(edit.shift))
+    }
+
     func intersects(_ range: NSRange) -> Bool {
         let probe = NSRange(location: max(0, range.location - 1), length: range.length + 2)
         return code.contains { NSIntersectionRange($0, probe).length > 0 }

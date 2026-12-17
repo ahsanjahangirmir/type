@@ -185,6 +185,8 @@ struct EditorTextView: NSViewRepresentable {
         var isEditing = false
         private(set) var hasImages = false
         private var blocks = BlockRanges()
+        private var blockText: NSString = ""
+        private var pendingChanges = 0
         private var pendingEdit: NSRange?
         /// How much the text grew (or shrank) over the pending edit.
         private var pendingDelta = 0
@@ -310,7 +312,16 @@ struct EditorTextView: NSViewRepresentable {
 
         func restyle(_ tv: TypeTextView, range: NSRange?, delta: Int? = nil) {
             guard let storage = tv.textStorage else { return }
-            let newBlocks = MarkdownStyler.scanBlocks(storage.string as NSString)
+            let text = storage.string as NSString
+            let newBlocks: BlockRanges
+            if let range, let delta, pendingChanges == 1,
+               let edit = BlockRanges.LocalEdit(from: blockText, to: text, range: range, delta: delta) {
+                newBlocks = blocks.updating(edit)
+            } else {
+                newBlocks = MarkdownStyler.scanBlocks(text)
+            }
+            blockText = text
+            pendingChanges = 0
             var target = range
             if let r = range, newBlocks.code.count != blocks.code.count || newBlocks.comments.count != blocks.comments.count
                 || newBlocks.intersects(r) || blocks.intersects(r) {
@@ -354,6 +365,7 @@ struct EditorTextView: NSViewRepresentable {
         func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions, range editedRange: NSRange, changeInLength delta: Int) {
             guard editedMask.contains(.editedCharacters) else { return }
             pendingEdit = pendingEdit.map { NSUnionRange($0, editedRange) } ?? editedRange
+            pendingChanges += 1
             pendingDelta += delta
         }
 
