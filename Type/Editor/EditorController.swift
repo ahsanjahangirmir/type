@@ -48,6 +48,8 @@ final class EditorController: ObservableObject {
     weak var textView: TypeTextView?
 
     @Published var stats = DocumentStats()
+    private(set) var rollsWordCount = false
+    private var awaitingInitialCount = true
     @Published var outline: [OutlineItem] = []
     @Published var slash: SlashState?
     @Published var chromeVisible = true
@@ -107,6 +109,11 @@ final class EditorController: ObservableObject {
 
     // MARK: Analysis
 
+    func documentWillLoad() {
+        analysisTask?.cancel()
+        awaitingInitialCount = true
+    }
+
     func scheduleAnalysis(_ text: String) {
         analysisTask?.cancel()
         analysisTask = Task { [weak self] in
@@ -115,6 +122,9 @@ final class EditorController: ObservableObject {
             let zoom = self?.textView?.zoomedRange
             let result = await Task.detached(priority: .utility) { EditorController.analyze(text, zoom: zoom) }.value
             guard !Task.isCancelled, let self else { return }
+            // Only a completed analysis consumes the first count, even if typing cancelled the load's analysis.
+            self.rollsWordCount = !self.awaitingInitialCount
+            self.awaitingInitialCount = false
             if self.stats != result.0 { self.stats = result.0 }
             if self.outline != result.1 { self.outline = result.1 }
             self.rail.setHeadings(self.outline)

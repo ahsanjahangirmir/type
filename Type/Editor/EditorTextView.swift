@@ -295,7 +295,10 @@ struct EditorTextView: NSViewRepresentable {
         func load(_ text: String, into tv: TypeTextView, resetSelection: Bool = false) {
             let selection = resetSelection ? NSRange(location: 0, length: 0) : tv.selectedRange()
             tv.resetTypingEffects()
-            MainActor.assumeIsolated { tv.resetOutline() }
+            MainActor.assumeIsolated {
+                parent.controller.documentWillLoad()
+                tv.resetOutline()
+            }
             tv.string = text
             tv.bodyAttributes = styler.baseAttributes
             restyle(tv, range: nil)
