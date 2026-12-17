@@ -655,6 +655,7 @@ final class SidebarOrderSnapshotTests: XCTestCase {
             state.page = urls[2]
             let view = LibrarySidebar(state: state).environmentObject(settings).background(Color(nsColor: .windowBackgroundColor))
             try snapshot(view, size: CGSize(width: 270, height: 380), dark: dark, to: dir.appendingPathComponent("order-pinned-\(name).png"))
+            #if DEBUG
             // "Notes on Caching" dragged up between the two pinned pages; "Interview Prep" down a row.
             try snapshot(view, size: CGSize(width: 270, height: 380), dark: dark, to: dir.appendingPathComponent("order-drag-pin-\(name).png")) {
                 state.previewDrag = PageListDrag(page: urls[3], target: .init(pinned: true, index: 1))
@@ -662,6 +663,7 @@ final class SidebarOrderSnapshotTests: XCTestCase {
             try snapshot(view, size: CGSize(width: 270, height: 380), dark: dark, to: dir.appendingPathComponent("order-drag-rest-\(name).png")) {
                 state.previewDrag = PageListDrag(page: urls[2], target: .init(pinned: false, index: 1))
             }
+            #endif
         }
     }
 

@@ -363,17 +363,159 @@ final class LibraryFixTests: XCTestCase {
         XCTAssertTrue(store.pages[nb.standardizedFileURL]?.contains { $0.title == "Other" } == true)
     }
 
+    private func findSubview<T: NSView>(ofType type: T.Type, in root: NSView) -> T? {
+        if let match = root as? T { return match }
+        for child in root.subviews {
+            if let match = findSubview(ofType: type, in: child) { return match }
+        }
+        return nil
+    }
+
+    private func waitUntil(timeout: TimeInterval = 3.0, step: TimeInterval = 0.05, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            spin(step)
+        }
+        return condition()
+    }
+
     func testOutsideEditToOpenPageStillReloads() throws {
-        let root = tmp()
-        let store = makeStore(root, watch: true)
-        let nb = try store.createNotebook(named: "NB")
-        let url = try store.createPage(in: nb, title: "P", text: "# P\n")
-        let page = store.page(for: url)
-        spin(1.5)
-        try "# P renamed outside\n".write(to: url, atomically: true, encoding: .utf8)
-        spin(2)
-        XCTAssertEqual(page.text, "# P renamed outside\n")
-        XCTAssertEqual(store.pages[nb.standardizedFileURL]?.first?.title, "P renamed outside")
+        let lib = LibraryStore.shared
+        XCTAssertFalse(lib.rootURL.path.contains("/Documents/"), "never touch the real library")
+        guard !lib.rootURL.path.contains("/Documents/") else { return }
+
+        let root = tmp().resolvingSymlinksInPath()
+        let bin = tmp()
+        let suite = "type-libfix-\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+
+        let savedRoot = lib.rootURL
+        let savedTags = lib.tags
+        let savedArrangement = lib.arrangement
+        let savedTrash = lib.trash
+        let savedGoalDefaults = GoalStore.defaults
+        let settings = AppSettings.shared
+        let savedTyping = (settings.smartQuotes, settings.smartDashes, settings.smartEllipses,
+                           settings.smartArrows, settings.autoCapitalize, settings.typingSounds,
+                           settings.smoothTyping)
+
+        settings.smartQuotes = false
+        settings.smartDashes = false
+        settings.smartEllipses = false
+        settings.smartArrows = false
+        settings.autoCapitalize = false
+        settings.typingSounds = false
+        settings.smoothTyping = false
+
+        lib.tags = PageTags(defaults: isolatedDefaults)
+        lib.arrangement = PageArrangement(defaults: isolatedDefaults)
+        lib.trash = { url in
+            let dst = bin.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: dst)
+            return dst
+        }
+        GoalStore.defaults = isolatedDefaults
+        lib.setRoot(root)
+
+        var window: NSWindow?
+        defer {
+            window?.contentView = nil
+            window?.close()
+            window = nil
+            spin(0.1)
+            lib.tags = savedTags
+            lib.arrangement = savedArrangement
+            lib.trash = savedTrash
+            GoalStore.defaults = savedGoalDefaults
+            (settings.smartQuotes, settings.smartDashes, settings.smartEllipses,
+             settings.smartArrows, settings.autoCapitalize, settings.typingSounds,
+             settings.smoothTyping) = savedTyping
+            lib.setRoot(savedRoot)
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+
+        let nb = try lib.createNotebook(named: "NB")
+        let url = try lib.createPage(in: nb, title: "One", text: "# One\n\nfirst\n")
+        _ = try lib.createPage(in: nb, title: "Two", text: "# Two\n\nsecond\n")
+
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
+                           styleMask: [.titled], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.alphaValue = 0.01
+        win.ignoresMouseEvents = true
+        win.contentView = NSHostingView(rootView: LibraryWindow().environmentObject(settings))
+        win.layoutIfNeeded()
+        window = win
+
+        var liveTextView: TypeTextView?
+        XCTAssertTrue(waitUntil(timeout: 3.0) {
+            if let rootView = win.contentView, let tv = self.findSubview(ofType: TypeTextView.self, in: rootView) {
+                liveTextView = tv
+                return true
+            }
+            return false
+        }, "LibraryWindow should mount a live TypeTextView")
+
+        let tv = try XCTUnwrap(liveTextView)
+        let coordinator = try XCTUnwrap(tv.delegate as? EditorTextView.Coordinator)
+        let controller = coordinator.parent.controller
+        let state = try XCTUnwrap(controller.navigation.window?.state)
+        XCTAssertTrue(controller.textView === tv)
+
+        state.notebook = nb
+        state.page = url
+        XCTAssertTrue(waitUntil(timeout: 2.0) { tv.string == "# One\n\nfirst\n" },
+                      "open editor should show initial page content, got: \(tv.string)")
+
+        func typeAtEnd(_ text: String) {
+            tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
+            for ch in text {
+                tv.insertText(String(ch), replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
+        }
+        func diskText() -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "<missing>" }
+
+        // (a) Typing in the live editor autosaves to disk.
+        typeAtEnd("typed here")
+        XCTAssertTrue(waitUntil(timeout: 3.0) { diskText() == "# One\n\nfirst\ntyped here" },
+                      "typing should autosave to disk, got: \(diskText())")
+
+        // (b) An outside edit reaches the live TypeTextView.string, PageModel, and library heading.
+        let outsideText = "# One renamed outside\n\nfrom another Mac\n"
+        try outsideText.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: url.path)
+        lib.externalChange([url.path])
+        XCTAssertTrue(waitUntil(timeout: 3.5) {
+            tv.string == outsideText &&
+            lib.page(for: url).text == outsideText &&
+            lib.pages[nb.standardizedFileURL]?.first(where: { $0.url == url })?.title == "One renamed outside"
+        }, "outside edit must reach live TypeTextView (\(tv.string)), PageModel (\(lib.page(for: url).text)), and library listing")
+
+        // (c) Subsequent typing in the editor preserves the outside edit rather than overwriting it.
+        typeAtEnd("local edit")
+        lib.saveAll()
+        let afterLocal = outsideText + "local edit"
+        XCTAssertEqual(tv.string, afterLocal)
+        XCTAssertEqual(diskText(), afterLocal, "subsequent typing must preserve the outside edit")
+
+        // (d) An outside edit while unsaved edits exist creates a conflict copy while preserving the user's version.
+        typeAtEnd(" and unsaved")
+        XCTAssertTrue(lib.page(for: url).isDirty, "page should have unsaved edits before conflict")
+        let conflictingOutside = "# One\n\nconflicting outside edit\n"
+        try conflictingOutside.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(10)], ofItemAtPath: url.path)
+        lib.saveAll()
+        spin(0.2)
+
+        let expectedUserText = afterLocal + " and unsaved"
+        XCTAssertEqual(diskText(), expectedUserText, "user's unsaved version must be preserved on disk")
+        XCTAssertEqual(tv.string, expectedUserText, "editor must keep the user's version")
+        let conflictCopy = try XCTUnwrap(lib.page(for: url).conflict?.copy, "conflict copy must be recorded on the model")
+        let conflicts = try FileManager.default.contentsOfDirectory(atPath: nb.path).filter { $0.contains("conflict") }
+        XCTAssertEqual(conflicts.count, 1, "exactly one conflict copy should be created, found: \(conflicts)")
+        XCTAssertEqual(try String(contentsOf: conflictCopy, encoding: .utf8), conflictingOutside,
+                       "conflict copy must preserve the outside edit verbatim")
     }
 
     // MARK: 16 – headings
