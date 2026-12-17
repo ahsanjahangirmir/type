@@ -7,7 +7,10 @@ An out-of-tree live performance harness for measuring Type in a real Release win
 Every script and `PerfDriver.swift` itself refuses to run if any safety rule is violated:
 
 - **Isolated bundle ID:** always `com.ajm.type.perf.<name>`, with `CFBundleDocumentTypes` stripped from `Info.plist`. Refuses `com.ajm.type` and `/Applications/Type.app`.
-- **Explicit scratch library:** `-libraryPath <scratch>` is ALWAYS passed on the command line, and both `run-live.sh` and `PerfDriver.swift` refuse missing `-libraryPath` or any path resolving under `~/Documents` (including symlinks).
+- **Explicit scratch library:** `-libraryPath <scratch>` is ALWAYS passed on the command line, and both `run-live.sh` and `PerfDriver.swift` refuse missing `-libraryPath` or any path resolving under `~/Documents` (including symlinks). A library holding a symlink that leads out of it is refused too.
+- **Guards on every launch:** the perf binary checks all of this on each launch and exits 2, even with no arguments at all.
+- **Contained page and notebook names:** absolute paths, `..`, and links that escape the library are refused.
+- **Clean exit:** on success, failure, Ctrl-C or TERM, `run-live.sh` stops only the app it started and removes its library copy, preferences and LaunchServices entry.
 - **Non-intrusive window:** opacity (`-TypePerfAlpha` / `LIVE_ALPHA`) defaults to `0.02` and is refused above `0.05`. The window sets `ignoresMouseEvents = true`, runs as an accessory app, overrides `canBecomeKey`/`canBecomeMain` to `false`, and never steals system focus.
 - **No checkout mutation:** `build-perf-app.sh` copies or exports the target source into `/tmp/type-perf-build/<name>` and builds into `/tmp/type-perf-dd/<name>` (never `build/` or `build-release/`).
 - **Serialized timing:** `lock.py` takes a shared lock for builds and an exclusive lock for timed runs so timings never overlap builds or other timings.
@@ -76,7 +79,7 @@ scripts/perf/run-live.sh \
 
 `run-live.sh` prints a summary via `table.py` (or re-print any saved JSON with `python3 scripts/perf/table.py <out.json>`):
 
-- **Header:** confirms `visible=True`, `frontmost=False`, `covered=0`, `done=True`, refresh rate (`120.0 Hz`), and window frame. Discard runs with `visible=False` or non-zero `covered`.
+- **Header:** confirms `visible=True`, `frontmost=False`, `covered=0`, `done=True`, refresh rate (`120.0 Hz`), and window frame. `table.py` (and so `run-live.sh`) exits non-zero when the run did not finish, was covered, or has hidden samples; `--allow-incomplete` prints such a file for debugging.
 - **first p50 / p95 / max:** time in ms from the action (or due key event) until the first Core Animation commit (or first presentation-layer movement for `motion` actions).
 - **first 300 ms %** (`motion` actions): share of 120 Hz refreshes showing visible movement in the first 300 ms after motion begins (the primary smoothness metric for notebook list toggle).
 - **frames delivered/expected %** (`motion` actions): refreshes showing visible movement across the whole animation (primary metric for drag reorder).

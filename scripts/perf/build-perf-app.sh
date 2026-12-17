@@ -1,12 +1,12 @@
 #!/bin/zsh
 # build-perf-app.sh <name> [--source <dir>] [--ref <git-ref>] [--derived-data <dir>]
 #
-# Exports or copies a Type worktree / git ref into a scratch build directory under
-# /tmp/type-perf-build/<name> (NEVER mutating the caller's checkout or /Users/ajm/Code/type),
+# Exports or copies a Type worktree / git ref into a fresh per-invocation staging
+# directory under /tmp/type-perf-build (NEVER mutating the caller's checkout),
 # injects PerfDriver.swift + its two hooks, rewrites the bundle ID to
 # com.ajm.type.perf.<name>, strips CFBundleDocumentTypes, builds Release into
-# /tmp/type-perf-dd/<name> under the shared lock, verifies Info.plist, and prints
-# the built .app path on stdout.
+# /tmp/type-perf-dd/<name> under the shared lock, verifies Info.plist and the
+# executable, and prints the built .app path on stdout.
 
 set -euo pipefail
 
@@ -49,16 +49,33 @@ if [[ -z "$NAME" ]]; then
   exit 2
 fi
 
-NAME="$(python3 "$HERE/safety.py" name "$NAME")"
-BID="$(python3 "$HERE/safety.py" bundle-id "com.ajm.type.perf.$NAME")"
+NAME="$(python3 "$HERE/safety.py" name -- "$NAME")"
+BID="$(python3 "$HERE/safety.py" bundle-id -- "com.ajm.type.perf.$NAME")"
 DD="${DD:-/tmp/type-perf-dd/$NAME}"
-DD="$(python3 "$HERE/safety.py" derived-data "$DD")"
+DD="$(python3 "$HERE/safety.py" derived-data -- "$DD")"
 
-STAGING="/tmp/type-perf-build/$NAME"
-STAGING="$(python3 "$HERE/safety.py" scratch-path "$STAGING" --require-tmp --label "build staging dir")"
+BUILD_ROOT="/tmp/type-perf-build"
+mkdir -p "$BUILD_ROOT" "${DD:h}"
+# Everything below is written or removed by this script, so it must be ours and not a link elsewhere.
+for owned in "$BUILD_ROOT" "$DD"; do
+  if [[ -L "$owned" || ( -e "$owned" && ( ! -d "$owned" || ! -O "$owned" ) ) ]]; then
+    echo "SAFETY REFUSAL: $owned is a symlink, not a directory, or not owned by you" >&2
+    exit 2
+  fi
+done
+STAGING="$(mktemp -d "$BUILD_ROOT/${NAME}.XXXXXX")"
+STAGING="$(python3 "$HERE/safety.py" removable-scratch-dir "$STAGING" --label "build staging dir")"
 
-rm -rf "$STAGING"
-mkdir -p "$STAGING" "${DD:h}"
+CLEANED_STAGING=0
+cleanup_staging() {
+  if [[ "$CLEANED_STAGING" -eq 0 && -n "${STAGING:-}" && -d "$STAGING" && ! -L "$STAGING" ]]; then
+    CLEANED_STAGING=1
+    rm -rf "$STAGING"
+  fi
+}
+trap cleanup_staging EXIT
+trap "trap '' INT TERM HUP; cleanup_staging; exit 130" INT
+trap "trap '' INT TERM HUP; cleanup_staging; exit 143" TERM HUP
 
 if [[ -n "$GIT_REF" ]]; then
   echo "Exporting git ref $GIT_REF from $SOURCE into $STAGING..." >&2
@@ -99,20 +116,12 @@ if ! (
 fi
 
 APP="$DD/Build/Products/Release/Type.app"
-PLIST="$APP/Contents/Info.plist"
-if [[ ! -f "$PLIST" ]]; then
-  echo "error: built app Info.plist not found at $PLIST" >&2
-  exit 1
-fi
+APP="$(python3 "$HERE/safety.py" app-path "$APP" --verify-executable)"
 
+PLIST="$APP/Contents/Info.plist"
 BUILT_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
 if [[ "$BUILT_BID" != "$BID" ]]; then
   echo "SAFETY REFUSAL: built CFBundleIdentifier is '$BUILT_BID', expected '$BID'" >&2
-  exit 2
-fi
-
-if /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes' "$PLIST" >/dev/null 2>&1; then
-  echo "SAFETY REFUSAL: CFBundleDocumentTypes still present in $PLIST" >&2
   exit 2
 fi
 

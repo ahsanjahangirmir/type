@@ -18,7 +18,12 @@ import json
 import os
 import sys
 
-from safety import SafetyError, validate_scratch_path
+from safety import (
+    SafetyError,
+    validate_notebook_name,
+    validate_relative_page_path,
+    validate_scratch_path,
+)
 
 
 def _list_notebooks(lib_dir: str) -> list[tuple[str, list[str]]]:
@@ -29,7 +34,7 @@ def _list_notebooks(lib_dir: str) -> list[tuple[str, list[str]]]:
         if entry.startswith("."):
             continue
         full = os.path.join(lib_dir, entry)
-        if not os.path.isdir(full):
+        if os.path.islink(full) or not os.path.isdir(full):
             continue
         pages = sorted(f for f in os.listdir(full) if f.endswith(".md"))
         books.append((entry, pages))
@@ -37,8 +42,9 @@ def _list_notebooks(lib_dir: str) -> list[tuple[str, list[str]]]:
 
 
 def _first_page(lib_dir: str, notebook: str) -> str:
+    validate_notebook_name(notebook, label="notebook")
     nb_dir = os.path.join(lib_dir, notebook)
-    if os.path.isdir(nb_dir):
+    if os.path.isdir(nb_dir) and not os.path.islink(nb_dir):
         pages = sorted(f for f in os.listdir(nb_dir) if f.endswith(".md"))
         if pages:
             return f"{notebook}/{pages[0]}"
@@ -66,6 +72,7 @@ def resolve_mapping(
             large = max(non_empty, key=lambda x: len(x[1]))[0]
         else:
             large = "Large"
+    large = validate_notebook_name(large, label="--large")
 
     if not small:
         if "Small" in by_name:
@@ -73,6 +80,7 @@ def resolve_mapping(
         else:
             others = [x for x in non_empty if x[0] != large]
             small = min(others, key=lambda x: len(x[1]))[0] if others else large
+    small = validate_notebook_name(small, label="--small")
 
     if not extra:
         if "Extra" in by_name:
@@ -80,13 +88,19 @@ def resolve_mapping(
         else:
             others = [n for n, _ in books if n not in (large, small)]
             extra = others[0] if others else small
+    extra = validate_notebook_name(extra, label="--extra")
 
     if not page_small:
         page_small = _first_page(lib_dir, small)
+    page_small, _ = validate_relative_page_path(page_small, lib_dir, label="--page-small")
+
     if not page_large:
         page_large = _first_page(lib_dir, large)
+    page_large, _ = validate_relative_page_path(page_large, lib_dir, label="--page-large")
+
     if not page_200kb:
         page_200kb = f"{extra}/Perf 200 KB.md"
+    page_200kb, _ = validate_relative_page_path(page_200kb, lib_dir, label="--page-200kb")
 
     return {
         "{{SMALL_NB}}": small,
@@ -111,6 +125,25 @@ def _subst(obj, mapping: dict[str, str]):
     return obj
 
 
+def _validate_rendered_steps(steps, lib_dir: str) -> None:
+    if not isinstance(steps, list):
+        raise SafetyError("Rendered benchmark script must be a JSON array of steps")
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise SafetyError(f"Step {idx} must be a JSON object")
+        if "page" in step and step["page"] is not None:
+            validate_relative_page_path(step["page"], lib_dir, label=f"step[{idx}].page")
+        for field in ("notebook", "to", "endNotebook"):
+            if field in step and step[field] is not None:
+                validate_notebook_name(step[field], label=f"step[{idx}].{field}")
+        for list_field in ("between", "notebooks"):
+            if list_field in step and step[list_field] is not None:
+                if not isinstance(step[list_field], list):
+                    raise SafetyError(f"step[{idx}].{list_field} must be a list")
+                for nb in step[list_field]:
+                    validate_notebook_name(nb, label=f"step[{idx}].{list_field}")
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Render a parameterized perf script JSON.")
     parser.add_argument("template", help="Path to benchmark script JSON.")
@@ -128,23 +161,24 @@ def main(argv: list[str]) -> int:
     try:
         lib_dir = validate_scratch_path(args.library_dir, label="library_dir", require_tmp=False)
         out_json = validate_scratch_path(args.out_json, label="rendered script", require_tmp=True)
+
+        with open(args.template, encoding="utf-8") as fh:
+            raw = json.load(fh)
+
+        mapping = resolve_mapping(
+            lib_dir,
+            small=args.small,
+            large=args.large,
+            extra=args.extra,
+            page_small=args.page_small,
+            page_large=args.page_large,
+            page_200kb=args.page_200kb,
+        )
+        rendered = _subst(raw, mapping)
+        _validate_rendered_steps(rendered, lib_dir)
     except SafetyError as exc:
         print(f"SAFETY REFUSAL: {exc}", file=sys.stderr)
         return 2
-
-    with open(args.template, encoding="utf-8") as fh:
-        raw = json.load(fh)
-
-    mapping = resolve_mapping(
-        lib_dir,
-        small=args.small,
-        large=args.large,
-        extra=args.extra,
-        page_small=args.page_small,
-        page_large=args.page_large,
-        page_200kb=args.page_200kb,
-    )
-    rendered = _subst(raw, mapping)
 
     os.makedirs(os.path.dirname(out_json), exist_ok=True)
     with open(out_json, "w", encoding="utf-8") as fh:

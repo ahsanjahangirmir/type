@@ -118,7 +118,6 @@ final class RunLoopMeter {
 @MainActor
 final class PerfDriver: NSObject {
     static let shared = PerfDriver()
-    private static var arguments: LaunchArguments { LaunchArguments() }
 
     private static let perfBundlePrefix = "com.ajm.type.perf."
     private static let maxAllowedAlpha: Double = 0.05
@@ -134,6 +133,23 @@ final class PerfDriver: NSObject {
     private var period = 1.0 / 120
     private var validatedAlpha: Double = PerfDriver.defaultAlpha
     private var validatedLibraryPath: String = ""
+    private var validatedScriptPath: String = ""
+    private var validatedOutPath: String = ""
+    private var validatedTrashPath: String?
+    private var simulatedKeyEnabled: Bool = true
+    private var guardsVerified: Bool = false
+    private var firstOrderRecord: [String: Any]?
+    private var swizzledWindowClasses: Set<ObjectIdentifier> = []
+    private static var preOrderInstalled = false
+    private static var origOrder: (@convention(c) (AnyObject, Selector, NSWindow.OrderingMode, Int) -> Void)?
+    private static var origOrderFront: (@convention(c) (AnyObject, Selector, AnyObject?) -> Void)?
+    private static var origOrderFrontRegardless: (@convention(c) (AnyObject, Selector) -> Void)?
+    private static var origSetAlphaValue: (@convention(c) (AnyObject, Selector, CGFloat) -> Void)?
+    private static var origSetIgnoresMouseEvents: (@convention(c) (AnyObject, Selector, Bool) -> Void)?
+    private static var origSetLevel: (@convention(c) (AnyObject, Selector, NSWindow.Level) -> Void)?
+    private static var origSetCollectionBehavior: (@convention(c) (AnyObject, Selector, NSWindow.CollectionBehavior) -> Void)?
+    private static var origIsKeyWindow: (@convention(c) (AnyObject, Selector) -> Bool)?
+    private static let requiredCollectionBehavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
     private var results: [[String: Any]] = []
     private var meta: [String: Any] = [:]
     private var launch: [String: Any] = [:]
@@ -157,7 +173,7 @@ final class PerfDriver: NSObject {
     /// Optional lightweight counter hook for diagnosing hot paths during investigations.
     nonisolated(unsafe) private(set) static var counts: [String: Int] = [:]
     nonisolated static func hit(_ name: String) { if on { counts[name, default: 0] += 1 } }
-    private nonisolated static let on = LaunchArguments().string(forKey: "TypePerfScript") != nil
+    private nonisolated static let on = ProcessInfo.processInfo.arguments.contains("-TypePerfScript")
     private static func since(_ before: [String: Int]) -> [String: Int] {
         counts.mapValues { $0 }.reduce(into: [:]) {
             let n = $1.value - (before[$1.key] ?? 0)
@@ -169,6 +185,8 @@ final class PerfDriver: NSObject {
     nonisolated(unsafe) static var pointer = NSPoint(x: -1000, y: -1000)
 
     // MARK: Fail-Closed Safety Guards
+
+    private static let bundleSuffixPattern = #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#
 
     private static func refuse(_ message: String) -> Never {
         fputs("PERF SAFETY REFUSAL: \(message)\n", stderr)
@@ -183,9 +201,82 @@ final class PerfDriver: NSObject {
         return c == r || c.hasPrefix(r + "/")
     }
 
+    private static func isStrictlyUnder(_ candidate: String, root: String) -> Bool {
+        let c = (candidate as NSString).standardizingPath.lowercased()
+        let r = (root as NSString).standardizingPath.lowercased()
+        if r == "/" { return c != "/" && c.hasPrefix("/") }
+        return c.hasPrefix(r + "/")
+    }
+
+    private static func forbiddenTempRoots() -> [String] {
+        var roots = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]
+        let nsTmp = NSTemporaryDirectory()
+        if !nsTmp.isEmpty {
+            roots.append(URL(fileURLWithPath: nsTmp).standardizedFileURL.path)
+            roots.append(URL(fileURLWithPath: nsTmp).resolvingSymlinksInPath().standardizedFileURL.path)
+        }
+        if let envTmp = ProcessInfo.processInfo.environment["TMPDIR"], !envTmp.isEmpty {
+            roots.append(URL(fileURLWithPath: envTmp).standardizedFileURL.path)
+            roots.append(URL(fileURLWithPath: envTmp).resolvingSymlinksInPath().standardizedFileURL.path)
+        }
+        return roots.map { ($0 as NSString).standardizingPath.lowercased() }
+    }
+
+    /// Strict raw argv lookup that does not rely on UserDefaults.argumentDomain
+    /// (which drops negative numbers like `-0.1` as separate flags).
+    private static func rawFlagValue(_ flag: String) -> (present: Bool, value: String?) {
+        let argv = Array(ProcessInfo.processInfo.arguments.dropFirst())
+        var matches: [String?] = []
+        for i in argv.indices {
+            let arg = argv[i]
+            if arg == flag {
+                let next = (i + 1 < argv.count) ? argv[i + 1] : nil
+                matches.append(next)
+            } else if arg.hasPrefix(flag + "=") || arg == "-" + flag || arg.hasPrefix("-" + flag + "=") {
+                refuse("malformed flag '\(arg)'; use '\(flag) <value>'")
+            }
+        }
+        if matches.count > 1 {
+            refuse("duplicate \(flag) flag is not allowed")
+        }
+        guard let first = matches.first else { return (false, nil) }
+        return (true, first)
+    }
+
+    private static func parseStrictAlpha() -> Double {
+        let lookup = rawFlagValue("-TypePerfAlpha")
+        guard lookup.present else { return defaultAlpha }
+        guard let raw = lookup.value else {
+            refuse("-TypePerfAlpha requires a numeric value in 0.0...\(maxAllowedAlpha)")
+        }
+        if raw.isEmpty || raw.trimmingCharacters(in: .whitespacesAndNewlines) != raw || raw.hasPrefix("-") {
+            refuse("-TypePerfAlpha '\(raw)' must be a non-negative finite number in 0.0...\(maxAllowedAlpha)")
+        }
+        guard let parsed = Double(raw), parsed.isFinite, parsed >= 0.0, parsed <= maxAllowedAlpha else {
+            refuse("-TypePerfAlpha '\(raw)' must be a finite number in 0.0...\(maxAllowedAlpha)")
+        }
+        return parsed
+    }
+
+    private static func parseStrictBoolFlag(_ flag: String, defaultValue: Bool) -> Bool {
+        let lookup = rawFlagValue(flag)
+        guard lookup.present else { return defaultValue }
+        guard let raw = lookup.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            refuse("\(flag) requires a boolean value (YES/NO)")
+        }
+        switch raw {
+        case "yes", "true", "1": return true
+        case "no", "false", "0": return false
+        default: refuse("\(flag) '\(raw)' must be YES or NO")
+        }
+    }
+
     private static func validateLibraryPath(_ rawPath: String?, label: String) -> String {
         guard let rawPath, !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            refuse("\(label) is required on the command line (pass -libraryPath <scratch>)")
+            refuse("\(label) is required on the command line")
+        }
+        if rawPath.contains("\0") {
+            refuse("\(label) contains invalid NUL character")
         }
         let expanded = (rawPath as NSString).expandingTildeInPath
         let stdPath = URL(fileURLWithPath: expanded).standardizedFileURL.path
@@ -195,66 +286,172 @@ final class PerfDriver: NSObject {
         let homeReal = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL.path
         let docs = URL(fileURLWithPath: home).appendingPathComponent("Documents").standardizedFileURL.path
         let docsReal = URL(fileURLWithPath: home).appendingPathComponent("Documents").resolvingSymlinksInPath().standardizedFileURL.path
+        let tmpRoots = Set(forbiddenTempRoots())
 
         for candidate in [stdPath, realPath] {
-            if candidate == "/" || candidate == home || candidate == homeReal {
-                refuse("\(label) '\(rawPath)' cannot be root or home directory")
+            let lowered = (candidate as NSString).standardizingPath.lowercased()
+            if candidate == "/" || candidate == home || candidate == homeReal || tmpRoots.contains(lowered) {
+                refuse("\(label) '\(rawPath)' cannot be root, home, or a temp root directory")
             }
             if isSameOrUnder(candidate, root: docs) || isSameOrUnder(candidate, root: docsReal) {
                 refuse("\(label) '\(rawPath)' resolves inside ~/Documents, which is strictly forbidden")
+            }
+            if isSameOrUnder(candidate, root: "/Applications/Type.app") {
+                refuse("\(label) '\(rawPath)' resolves inside /Applications/Type.app, which is strictly forbidden")
             }
         }
         return realPath
     }
 
-    private static func enforceSafetyGuards() -> (alpha: Double, libraryPath: String) {
-        // 1. Isolated perf bundle identifier only.
+    private static func validateNotebookName(_ name: String, label: String = "notebook") -> String {
+        if name.isEmpty || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\0") || name.hasPrefix(".") {
+            refuse("invalid \(label) name '\(name)'")
+        }
+        return name
+    }
+
+    private static func validateRelativePageURL(_ relativePath: String, rootURL: URL) -> URL {
+        if relativePath.isEmpty || relativePath.contains("\0") || relativePath.contains("\\") || relativePath.hasPrefix("/") || relativePath.hasPrefix("~") {
+            refuse("invalid relative page path '\(relativePath)'")
+        }
+        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2 else {
+            refuse("page path '\(relativePath)' must be '<notebook>/<file>.md'")
+        }
+        for part in parts {
+            if part.isEmpty || part == "." || part == ".." {
+                refuse("page path '\(relativePath)' contains forbidden traversal component")
+            }
+        }
+        _ = validateNotebookName(parts[0], label: "page notebook")
+
+        let rootReal = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+        if rootReal.lowercased() != shared.validatedLibraryPath.lowercased() {
+            refuse("LibraryStore.rootURL '\(rootReal)' no longer matches validated library '\(shared.validatedLibraryPath)'")
+        }
+
+        // Reject symlinks escaping root along the target path.
+        var cursor = URL(fileURLWithPath: rootReal, isDirectory: true)
+        for part in parts {
+            cursor.appendPathComponent(part)
+            let resolved = cursor.resolvingSymlinksInPath().standardizedFileURL.path
+            if !isStrictlyUnder(resolved, root: rootReal) {
+                refuse("page path '\(relativePath)' escapes scratch library root")
+            }
+        }
+
+        let targetURL = rootURL.appendingPathComponent(relativePath).standardizedFileURL
+        let targetReal = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
+        if !isStrictlyUnder(targetReal, root: rootReal) {
+            refuse("page path '\(relativePath)' resolves outside scratch library root")
+        }
+        _ = validateLibraryPath(targetReal, label: "step page")
+        return targetURL
+    }
+
+    private static func enforceSafetyGuards() -> (alpha: Double, libraryPath: String, scriptPath: String, outPath: String, trashPath: String?, simulateKey: Bool) {
+        // 1. Isolated perf bundle identifier only, and CFBundleDocumentTypes must be stripped.
         guard let bundleID = Bundle.main.bundleIdentifier,
-              bundleID.hasPrefix(perfBundlePrefix),
-              bundleID.count > perfBundlePrefix.count
+              bundleID.hasPrefix(perfBundlePrefix)
         else {
             refuse("bundle identifier must start with '\(perfBundlePrefix)' (got '\(Bundle.main.bundleIdentifier ?? "nil")')")
         }
-
-        // 2. Opacity strictly <= 0.05 (refuse, never silently clamp above 0.05).
-        let alpha: Double
-        if let rawAlpha = arguments.string(forKey: "TypePerfAlpha") {
-            guard let parsed = Double(rawAlpha), parsed.isFinite, parsed >= 0.0, parsed <= maxAllowedAlpha else {
-                refuse("-TypePerfAlpha '\(rawAlpha)' must be a finite number in 0.0...\(maxAllowedAlpha)")
-            }
-            alpha = parsed
-        } else if arguments.object(forKey: "TypePerfAlpha") != nil {
-            let parsed = arguments.double(forKey: "TypePerfAlpha")
-            guard parsed.isFinite, parsed >= 0.0, parsed <= maxAllowedAlpha else {
-                refuse("-TypePerfAlpha \(parsed) must be in 0.0...\(maxAllowedAlpha)")
-            }
-            alpha = parsed
-        } else {
-            alpha = defaultAlpha
+        let suffix = String(bundleID.dropFirst(perfBundlePrefix.count))
+        guard suffix.range(of: bundleSuffixPattern, options: .regularExpression) != nil else {
+            refuse("invalid perf bundle identifier '\(bundleID)'")
+        }
+        if Bundle.main.object(forInfoDictionaryKey: "CFBundleDocumentTypes") != nil {
+            refuse("CFBundleDocumentTypes must be stripped from perf app Info.plist")
         }
 
-        // 3. Explicit -libraryPath required on command line and strictly outside ~/Documents.
-        let libPath = validateLibraryPath(arguments.string(forKey: "libraryPath"), label: "-libraryPath")
+        // 2. -TypePerfScript must ALWAYS be present and valid (never fall through to normal startup).
+        let scriptFlag = rawFlagValue("-TypePerfScript")
+        guard scriptFlag.present, let rawScript = scriptFlag.value, !rawScript.isEmpty, !rawScript.hasPrefix("-") else {
+            refuse("-TypePerfScript <script.json> is required on every perf build launch")
+        }
+        let scriptPath = validateLibraryPath(rawScript, label: "-TypePerfScript")
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: scriptPath, isDirectory: &isDir), !isDir.boolValue else {
+            refuse("-TypePerfScript '\(rawScript)' does not point to an existing script file")
+        }
 
-        // 4. Output path must also be specified and outside ~/Documents.
-        _ = validateLibraryPath(arguments.string(forKey: "TypePerfOut"), label: "-TypePerfOut")
+        // 3. Explicit -libraryPath required in raw argv and strictly outside ~/Documents.
+        let libFlag = rawFlagValue("-libraryPath")
+        guard libFlag.present, let rawLib = libFlag.value, !rawLib.isEmpty, !rawLib.hasPrefix("-") else {
+            refuse("-libraryPath <scratch> is required on the command line")
+        }
+        let libPath = validateLibraryPath(rawLib, label: "-libraryPath")
+        guard rawLib.hasPrefix("/"), FileManager.default.fileExists(atPath: libPath, isDirectory: &isDir), isDir.boolValue else {
+            refuse("-libraryPath '\(rawLib)' must be the absolute path of an existing directory")
+        }
+        // The app reads this through UserDefaults, which can drop a value it parses as something else
+        // and would then fall back to ~/Documents/Type.
+        guard UserDefaults.standard.string(forKey: "libraryPath") == rawLib else {
+            refuse("-libraryPath '\(rawLib)' is not the library path the app would open")
+        }
+        // A notebook that is a link out of the library would be edited where it leads.
+        for entry in (try? FileManager.default.contentsOfDirectory(atPath: libPath)) ?? [] {
+            let full = (libPath as NSString).appendingPathComponent(entry)
+            guard (try? FileManager.default.destinationOfSymbolicLink(atPath: full)) != nil else { continue }
+            if !isStrictlyUnder(URL(fileURLWithPath: full).resolvingSymlinksInPath().standardizedFileURL.path, root: libPath) {
+                refuse("-libraryPath '\(rawLib)' holds a symlink that leads outside it: \(entry)")
+            }
+        }
 
-        return (alpha, libPath)
+        // 4. Opacity strictly parsed from raw argv (rejects -0.1, NaN, Inf, non-numeric, > 0.05).
+        let alpha = parseStrictAlpha()
+
+        // 5. Output path must be specified in raw argv and outside ~/Documents.
+        let outFlag = rawFlagValue("-TypePerfOut")
+        guard outFlag.present, let rawOut = outFlag.value, !rawOut.isEmpty, !rawOut.hasPrefix("-") else {
+            refuse("-TypePerfOut <out.json> is required on the command line")
+        }
+        let outPath = validateLibraryPath(rawOut, label: "-TypePerfOut")
+
+        // 6. Optional explicit trash dir (validated outside ~/Documents).
+        let trashFlag = rawFlagValue("-TypePerfTrash")
+        let trashPath: String?
+        if trashFlag.present {
+            guard let rawTrash = trashFlag.value, !rawTrash.isEmpty, !rawTrash.hasPrefix("-") else {
+                refuse("-TypePerfTrash requires a valid scratch directory path")
+            }
+            trashPath = validateLibraryPath(rawTrash, label: "-TypePerfTrash")
+        } else {
+            trashPath = nil
+        }
+
+        let simulateKey = parseStrictBoolFlag("-TypePerfKey", defaultValue: true)
+
+        return (alpha, libPath, scriptPath, outPath, trashPath, simulateKey)
     }
 
     // MARK: Start
 
     static func startIfRequested() {
-        guard arguments.string(forKey: "TypePerfScript") != nil else { return }
+        // PerfDriver is only injected into throwaway com.ajm.type.perf.* builds, so
+        // unconditionally enforce all startup guards on EVERY launch (even with 0 args).
         let checked = enforceSafetyGuards()
         shared.validatedAlpha = checked.alpha
         shared.validatedLibraryPath = checked.libraryPath
+        shared.validatedScriptPath = checked.scriptPath
+        shared.validatedOutPath = checked.outPath
+        shared.validatedTrashPath = checked.trashPath
+        shared.simulatedKeyEnabled = checked.simulateKey
+        shared.guardsVerified = true
+        // Install NSWindow pre-order protections BEFORE NSApplication creates or shows any window.
+        installPreOrderWindowProtections()
         shared.begin()
     }
 
     static func attach(state: LibraryWindowState, controller: EditorController) {
-        guard arguments.string(forKey: "TypePerfScript") != nil, shared.state == nil else { return }
-        _ = validateLibraryPath(LibraryStore.shared.rootURL.path, label: "LibraryStore.rootURL")
+        guard shared.guardsVerified else {
+            refuse("PerfDriver.attach called before startup guards were verified")
+        }
+        guard shared.state == nil else { return }
+        let liveRoot = validateLibraryPath(LibraryStore.shared.rootURL.path, label: "LibraryStore.rootURL")
+        if liveRoot.lowercased() != shared.validatedLibraryPath.lowercased() {
+            refuse("LibraryStore.rootURL '\(liveRoot)' does not match validated -libraryPath '\(shared.validatedLibraryPath)'")
+        }
         shared.state = state
         shared.controller = controller
         shared.launch["listingReady"] = shared.sinceStart()
@@ -270,28 +467,174 @@ final class PerfDriver: NSObject {
     }()
     private func sinceStart(_ t: Double = CACurrentMediaTime()) -> Double { (t - Self.processStart) * 1000 }
 
+    /// Installs class-level NSWindow protections before any window can ever order on screen.
+    private static func installPreOrderWindowProtections() {
+        guard !preOrderInstalled else { return }
+        preOrderInstalled = true
+
+        NSApplication.shared.setActivationPolicy(.accessory)
+
+        let cls: AnyClass = NSWindow.self
+
+        // Capture the genuine AppKit isKeyWindow IMP before any in-process simulation swizzles subclasses.
+        if let m = class_getInstanceMethod(cls, #selector(getter: NSWindow.isKeyWindow)) {
+            origIsKeyWindow = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector) -> Bool).self)
+        }
+
+        // Never allow any window in the perf process to become system key or main.
+        let no: @convention(block) (AnyObject) -> Bool = { _ in false }
+        for s in [#selector(getter: NSWindow.canBecomeKey), #selector(getter: NSWindow.canBecomeMain)] {
+            class_replaceMethod(cls, s, imp_implementationWithBlock(no), "B@:")
+        }
+        let noop: @convention(block) (AnyObject) -> Void = { _ in }
+        for s in [#selector(NSWindow.makeKey), #selector(NSWindow.makeMain)] {
+            class_replaceMethod(cls, s, imp_implementationWithBlock(noop), "v@:")
+        }
+
+        // Clamp setAlphaValue: so nothing can ever raise window opacity above validatedAlpha.
+        if let m = class_getInstanceMethod(cls, #selector(setter: NSWindow.alphaValue)) {
+            let orig = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector, CGFloat) -> Void).self)
+            origSetAlphaValue = orig
+            let block: @convention(block) (AnyObject, CGFloat) -> Void = { obj, value in
+                let maxA = CGFloat(PerfDriver.shared.validatedAlpha)
+                let clamped = min(max(value, 0.0), maxA)
+                orig(obj, #selector(setter: NSWindow.alphaValue), clamped)
+            }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+        }
+
+        // Keep click-through, window level, and non-activating space behavior locked against SwiftUI resets.
+        if let m = class_getInstanceMethod(cls, #selector(setter: NSWindow.ignoresMouseEvents)) {
+            let orig = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector, Bool) -> Void).self)
+            origSetIgnoresMouseEvents = orig
+            let block: @convention(block) (AnyObject, Bool) -> Void = { obj, _ in
+                orig(obj, #selector(setter: NSWindow.ignoresMouseEvents), true)
+            }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+        }
+
+        if let m = class_getInstanceMethod(cls, #selector(setter: NSWindow.level)) {
+            let orig = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector, NSWindow.Level) -> Void).self)
+            origSetLevel = orig
+            let block: @convention(block) (AnyObject, NSWindow.Level) -> Void = { obj, _ in
+                orig(obj, #selector(setter: NSWindow.level), .statusBar)
+            }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+        }
+
+        if let m = class_getInstanceMethod(cls, #selector(setter: NSWindow.collectionBehavior)) {
+            let orig = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector, NSWindow.CollectionBehavior) -> Void).self)
+            origSetCollectionBehavior = orig
+            let block: @convention(block) (AnyObject, NSWindow.CollectionBehavior) -> Void = { obj, _ in
+                orig(obj, #selector(setter: NSWindow.collectionBehavior), PerfDriver.requiredCollectionBehavior)
+            }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+        }
+
+        // Swizzle order(_:relativeTo:) so protections are applied BEFORE any window ever enters WindowServer visibility.
+        if let m = class_getInstanceMethod(cls, #selector(NSWindow.order(_:relativeTo:))) {
+            let orig = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector, NSWindow.OrderingMode, Int) -> Void).self)
+            origOrder = orig
+            let block: @convention(block) (AnyObject, NSWindow.OrderingMode, Int) -> Void = { obj, place, otherWin in
+                if place != .out, let w = obj as? NSWindow {
+                    MainActor.assumeIsolated { PerfDriver.shared.applyPreOrderProtections(w) }
+                }
+                orig(obj, #selector(NSWindow.order(_:relativeTo:)), place, otherWin)
+            }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+        }
+
+        if let m = class_getInstanceMethod(cls, #selector(NSWindow.orderFront(_:))) {
+            let orig = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector, AnyObject?) -> Void).self)
+            origOrderFront = orig
+            let block: @convention(block) (AnyObject, AnyObject?) -> Void = { obj, sender in
+                if let w = obj as? NSWindow {
+                    MainActor.assumeIsolated { PerfDriver.shared.applyPreOrderProtections(w) }
+                }
+                orig(obj, #selector(NSWindow.orderFront(_:)), sender)
+            }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+        }
+
+        if let m = class_getInstanceMethod(cls, #selector(NSWindow.orderFrontRegardless)) {
+            let orig = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector) -> Void).self)
+            origOrderFrontRegardless = orig
+            let block: @convention(block) (AnyObject) -> Void = { obj in
+                if let w = obj as? NSWindow {
+                    MainActor.assumeIsolated { PerfDriver.shared.applyPreOrderProtections(w) }
+                }
+                orig(obj, #selector(NSWindow.orderFrontRegardless))
+            }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+        }
+
+        // Redirect makeKeyAndOrderFront: to non-activating orderFrontRegardless after applying protections.
+        if let m = class_getInstanceMethod(cls, #selector(NSWindow.makeKeyAndOrderFront(_:))) {
+            let block: @convention(block) (AnyObject, AnyObject?) -> Void = { obj, _ in
+                if let w = obj as? NSWindow {
+                    MainActor.assumeIsolated { PerfDriver.shared.applyPreOrderProtections(w) }
+                }
+                if let origOFR = PerfDriver.origOrderFrontRegardless {
+                    origOFR(obj, #selector(NSWindow.orderFrontRegardless))
+                } else if let origOrd = PerfDriver.origOrder {
+                    origOrd(obj, #selector(NSWindow.order(_:relativeTo:)), .above, 0)
+                }
+            }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+        }
+    }
+
+    /// Applies non-key, click-through, low-opacity protections BEFORE the window ever becomes visible.
+    private func applyPreOrderProtections(_ w: NSWindow) {
+        preventSystemFocus(w)
+        if let origSetAlpha = Self.origSetAlphaValue {
+            origSetAlpha(w, #selector(setter: NSWindow.alphaValue), CGFloat(validatedAlpha))
+        } else {
+            w.alphaValue = CGFloat(validatedAlpha)
+        }
+        if let origIgnore = Self.origSetIgnoresMouseEvents {
+            origIgnore(w, #selector(setter: NSWindow.ignoresMouseEvents), true)
+        } else {
+            w.ignoresMouseEvents = true
+        }
+        if let origLvl = Self.origSetLevel {
+            origLvl(w, #selector(setter: NSWindow.level), .statusBar)
+        } else {
+            w.level = .statusBar
+        }
+        if let origBehav = Self.origSetCollectionBehavior {
+            origBehav(w, #selector(setter: NSWindow.collectionBehavior), Self.requiredCollectionBehavior)
+        } else {
+            w.collectionBehavior = Self.requiredCollectionBehavior
+        }
+        if NSApplication.shared.activationPolicy() != .accessory {
+            NSApplication.shared.setActivationPolicy(.accessory)
+        }
+
+        if firstOrderRecord == nil, !(w is NSPanel), w.contentView != nil, w.className != "TUINSWindow" {
+            firstOrderRecord = [
+                "wasVisible": w.isVisible,
+                "alpha": Double(w.alphaValue),
+                "ignoresMouseEvents": w.ignoresMouseEvents,
+                "canBecomeKey": w.canBecomeKey,
+                "canBecomeMain": w.canBecomeMain,
+            ]
+        }
+    }
+
     private func begin() {
         initTime = CACurrentMediaTime()
         launch["appInit"] = sinceStart()
         // A window nobody is using would otherwise have its timers slowed.
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "perf")
         meter.install()
-        let alpha = validatedAlpha
         meter.onSleep = { [unowned self] in
             MainActor.assumeIsolated {
                 if window == nil, let w = NSApp.windows.first(where: { $0.isVisible && !($0 is NSPanel) && $0.contentView != nil && $0.frame.width > 400 }) {
                     window = w
                     launch["firstFrame"] = sinceStart()
-                    // Prevent WindowServer from ever making this window the system key or main window.
-                    preventSystemFocus(w)
-                    // In front so macOS composites it, but almost invisible and click-through.
-                    w.level = .statusBar
-                    w.ignoresMouseEvents = true
-                    w.alphaValue = alpha
-                    // Accessory policy keeps the app out of the foreground, Dock, and Cmd-Tab.
-                    NSApp.setActivationPolicy(.accessory)
-                    w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-                    w.orderFrontRegardless()
+                    // Re-assert protections (already applied pre-order) and attach occlusion observer.
+                    applyPreOrderProtections(w)
                     NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in
                         MainActor.assumeIsolated { self?.occlusion.append((CACurrentMediaTime(), w.occlusionState.contains(.visible))) }
                     }
@@ -309,7 +652,10 @@ final class PerfDriver: NSObject {
         guard let window, state != nil else { NSLog("PERF: no window"); exit(3) }
 
         // Double-check live library path before touching any pages.
-        _ = Self.validateLibraryPath(LibraryStore.shared.rootURL.path, label: "LibraryStore.rootURL")
+        let liveRoot = Self.validateLibraryPath(LibraryStore.shared.rootURL.path, label: "LibraryStore.rootURL")
+        if liveRoot.lowercased() != validatedLibraryPath.lowercased() {
+            Self.refuse("LibraryStore.rootURL '\(liveRoot)' does not match validated -libraryPath '\(validatedLibraryPath)'")
+        }
 
         await quiet(for: 0.5, cap: 20)
         let settled = max(meter.lastBusy(over: 4), Self.processStart)
@@ -318,15 +664,15 @@ final class PerfDriver: NSObject {
         launch["footprint"] = footprint()
 
         // Pages go to a folder of their own, never the user's Trash.
-        let bin = URL(fileURLWithPath: Self.arguments.string(forKey: "TypePerfOut")! + ".trash", isDirectory: true)
+        let binPath = validatedTrashPath ?? (validatedOutPath + ".trash")
+        let bin = URL(fileURLWithPath: binPath, isDirectory: true)
         try? FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         LibraryStore.shared.trash = { url in
             let dest = bin.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
             try FileManager.default.moveItem(at: url, to: dest)
             return dest
         }
-        let key = Self.arguments.object(forKey: "TypePerfKey") == nil || Self.arguments.bool(forKey: "TypePerfKey")
-        if key { actKey(window) }
+        if simulatedKeyEnabled { actKey(window) }
         period = 1.0 / Double(max(60, window.screen?.maximumFramesPerSecond ?? 120))
         let link = window.displayLink(target: self, selector: #selector(tick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(1 / period), maximum: Float(1 / period), preferred: Float(1 / period))
@@ -336,9 +682,10 @@ final class PerfDriver: NSObject {
         for _ in 0..<20 where !window.occlusionState.contains(.visible) { window.orderFrontRegardless(); try? await Task.sleep(for: .milliseconds(100)) }
 
         meta = ["library": LibraryStore.shared.rootURL.path, "hz": 1 / period, "bundle": Bundle.main.bundleIdentifier ?? "",
-                "window": NSStringFromRect(window.frame), "screen": NSStringFromRect(window.screen?.frame ?? .zero), "alpha": window.alphaValue, "key": key,
+                "window": NSStringFromRect(window.frame), "screen": NSStringFromRect(window.screen?.frame ?? .zero), "alpha": window.alphaValue,
+                "simulatedKey": simulatedKeyEnabled,
                 "pages": LibraryStore.shared.pages.mapValues(\.count).reduce(into: [String: Int]()) { $0[$1.key.lastPathComponent] = $1.value }]
-        let script = URL(fileURLWithPath: Self.arguments.string(forKey: "TypePerfScript")!)
+        let script = URL(fileURLWithPath: validatedScriptPath)
         guard let data = try? Data(contentsOf: script), let steps = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { NSLog("PERF: bad script"); exit(4) }
         for step in steps {
             await perform(step)
@@ -350,16 +697,23 @@ final class PerfDriver: NSObject {
 
     /// Ensures macOS will never grant this window system key/main status or steal user focus.
     private func preventSystemFocus(_ w: NSWindow) {
+        guard let windowClass: AnyClass = object_getClass(w) else { return }
+        let classID = ObjectIdentifier(windowClass)
+        guard !swizzledWindowClasses.contains(classID) else { return }
+        swizzledWindowClasses.insert(classID)
         let no: @convention(block) (AnyObject) -> Bool = { _ in false }
-        let windowClass: AnyClass = object_getClass(w)!
         for s in [#selector(getter: NSWindow.canBecomeKey), #selector(getter: NSWindow.canBecomeMain)] {
             class_replaceMethod(windowClass, s, imp_implementationWithBlock(no), "B@:")
+        }
+        let noop: @convention(block) (AnyObject) -> Void = { _ in }
+        for s in [#selector(NSWindow.makeKey), #selector(NSWindow.makeMain)] {
+            class_replaceMethod(windowClass, s, imp_implementationWithBlock(noop), "v@:")
         }
     }
 
     /// Simulates key/active state inside this process only (so SwiftUI/AppKit renders active
     /// selections, carets, and accepts synthetic NSEvents) while leaving real system focus
-    /// untouched on whatever app the user is working in.
+    /// untouched on whatever app the user is working in (never calling becomeMain/becomeKey).
     private func actKey(_ w: NSWindow) {
         let yes: @convention(block) (AnyObject) -> Bool = { _ in true }
         let key: @convention(block) (AnyObject) -> NSWindow? = { [weak w] _ in w }
@@ -374,10 +728,14 @@ final class PerfDriver: NSObject {
         class_replaceMethod(windowClass, #selector(getter: NSWindow.mouseLocationOutsideOfEventStream), imp_implementationWithBlock(pointer), "{CGPoint=dd}@:")
         class_replaceMethod(appClass, #selector(getter: NSApplication.isActive), imp_implementationWithBlock(yes), "B@:")
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
-        w.becomeMain()
-        w.becomeKey()
         NotificationCenter.default.post(name: NSWindow.didBecomeMainNotification, object: w)
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: w)
+    }
+
+    /// True system key window status (queries AppKit's real un-swizzled NSWindow.isKeyWindow).
+    private var isSystemKeyWindow: Bool {
+        guard let window, let orig = Self.origIsKeyWindow else { return false }
+        return orig(window, #selector(getter: NSWindow.isKeyWindow))
     }
 
     /// Whether the menu bar follows this window (Go ▸ Open Quickly… is off without one).
@@ -393,11 +751,17 @@ final class PerfDriver: NSObject {
         var m = meta
         m["menusFollow"] = menusFollow
         m["frontmost"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
+        m["key"] = isSystemKeyWindow
+        m["canBecomeKey"] = window.canBecomeKey
+        m["canBecomeMain"] = window.canBecomeMain
+        m["ignoresMouseEvents"] = window.ignoresMouseEvents
+        m["alpha"] = window.alphaValue
+        if let firstOrderRecord { m["firstOrder"] = firstOrderRecord }
         m["visibleAtEnd"] = window.occlusionState.contains(.visible)
         m["coveredTimes"] = occlusion.filter { !$0.visible }.count
         m["done"] = done
         let out: [String: Any] = ["meta": m, "launch": launch, "results": results]
-        let url = URL(fileURLWithPath: Self.arguments.string(forKey: "TypePerfOut")!)
+        let url = URL(fileURLWithPath: validatedOutPath)
         try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys, .prettyPrinted]).write(to: url, options: .atomic)
     }
 
@@ -737,12 +1101,18 @@ final class PerfDriver: NSObject {
     private func go(_ notebook: String?, page: String?) async {
         guard let state else { return }
         if let page {
-            let root = library.rootURL.standardizedFileURL
-            let url = root.appendingPathComponent(page).standardizedFileURL
+            let url = Self.validateRelativePageURL(page, rootURL: library.rootURL)
             state.page = url
             state.notebook = url.deletingLastPathComponent().standardizedFileURL
-        } else if let notebook, let url = notebookURL(notebook), state.notebook != url {
-            state.notebook = url
+        } else if let notebook {
+            let validName = Self.validateNotebookName(notebook)
+            if let url = notebookURL(validName) {
+                let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+                if !Self.isStrictlyUnder(resolved, root: validatedLibraryPath) {
+                    Self.refuse("notebook '\(notebook)' resolves outside scratch library root")
+                }
+                if state.notebook != url { state.notebook = url }
+            }
         }
         try? await Task.sleep(for: .milliseconds(500))
         await quiet(for: 0.4, cap: 10)
@@ -769,7 +1139,7 @@ final class PerfDriver: NSObject {
                 MainActor.assumeIsolated {
                     guard let e = Self.keyEvent(String(text[i]), code: Self.codes[text[i]] ?? 49, window: number) else { return }
                     let start = CACurrentMediaTime()
-                    NSApp.sendEvent(e)
+                    self.window.sendEvent(e)
                     log.marks.append((i, start, CACurrentMediaTime()))
                 }
             }
@@ -795,6 +1165,10 @@ final class PerfDriver: NSObject {
     }
 
     private func externalRewrite(_ directory: URL, count: Int, round: Int) {
+        let resolvedDir = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        if !Self.isStrictlyUnder(resolvedDir, root: validatedLibraryPath) {
+            Self.refuse("externalRewrite target '\(directory.path)' is outside scratch library root")
+        }
         let code = """
         import os,sys
         d,n,r=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
@@ -804,7 +1178,7 @@ final class PerfDriver: NSObject {
         """
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = ["-c", code, directory.path, String(count), String(round)]
+        p.arguments = ["-c", code, resolvedDir, String(count), String(round)]
         try? p.run()
     }
 
@@ -834,6 +1208,7 @@ final class PerfDriver: NSObject {
             try? await Task.sleep(for: .seconds(seconds))
             var r = meter.report(from: from, to: CACurrentMediaTime(), period: period)
             r["process"] = (RunLoopMeter.processCPU() - cpu) * 1000
+            r["visible"] = seen(since: from) ? 1 : 0
             link?.isPaused = false
             add(label, "idle", [r])
 
@@ -880,7 +1255,7 @@ final class PerfDriver: NSObject {
             let down = step["up"] as? Bool != true
             let log = KeyLog(), number = window.windowNumber
             let start = state.page
-            if let e = Self.keyEvent("\u{F701}", code: 125, window: number, flags: [.function, .numericPad]) { NSApp.sendEvent(e) }
+            if let e = Self.keyEvent("\u{F701}", code: 125, window: number, flags: [.function, .numericPad]) { window.sendEvent(e) }
             try? await Task.sleep(for: .milliseconds(500))
             let keys = state.page != start && step["via"] as? String != "state"
             let r = await stream(count: count, hz: hz) { i in
@@ -888,7 +1263,7 @@ final class PerfDriver: NSObject {
                     MainActor.assumeIsolated {
                         let t = CACurrentMediaTime()
                         if keys, let e = Self.keyEvent(down ? "\u{F701}" : "\u{F700}", code: down ? 125 : 126, window: number, flags: [.function, .numericPad], repeats: i > 0) {
-                            NSApp.sendEvent(e)
+                            self.window.sendEvent(e)
                         } else {
                             let urls = state.pageOrder, at = state.page.flatMap { urls.firstIndex(of: $0) } ?? 0
                             state.page = urls[min(max(at + (down ? 1 : -1), 0), urls.count - 1)]
@@ -1190,7 +1565,7 @@ final class PerfDriver: NSObject {
             add(label, "dump", [], ["views": lines, "count": lines.count, "layers": sidebarColumn?.layer.map(layers) ?? 0])
 
         case "session": await session(step, count: count, seed: seed, label: label)
-        default: NSLog("PERF: unknown step \(action)")
+        default: NSLog("PERF: unknown step \(action)"); exit(5)  // never report done for a script that did not run
         }
     }
 
@@ -1223,7 +1598,7 @@ final class PerfDriver: NSObject {
                 if let tv = controller.textView, state.page != nil {
                     window.makeFirstResponder(tv)
                     for c in Self.prose.prefix(15) {
-                        if let e = Self.keyEvent(String(c), code: Self.codes[c] ?? 49, window: window.windowNumber) { NSApp.sendEvent(e) }
+                        if let e = Self.keyEvent(String(c), code: Self.codes[c] ?? 49, window: window.windowNumber) { window.sendEvent(e) }
                         try? await Task.sleep(for: .milliseconds(25))
                     }
                 }
@@ -1248,6 +1623,7 @@ final class PerfDriver: NSObject {
         prints.append(footprint())
         var r: [String: Any] = meter.report(from: from, to: CACurrentMediaTime(), period: period)
         r["footprints"] = prints; r["tally"] = tally
+        r["visible"] = seen(since: from) ? 1 : 0
         add(label, "session", [r])
     }
 }

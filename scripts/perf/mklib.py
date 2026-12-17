@@ -12,7 +12,8 @@ Modes:
      suffixes and staggered modification times.
 
 Safety:
-  Refuses ~/Documents, /Users/ajm/Code/type, and any non-temp destination.
+  Refuses ~/Documents, the repository checkout, overlapping source/destination
+  paths, traversal notebook names, and any non-temp or unowned destination.
 """
 
 from __future__ import annotations
@@ -26,7 +27,16 @@ import subprocess
 import sys
 import time
 
-from safety import SafetyError, validate_scratch_path
+from safety import (
+    SCRATCH_MARKER,
+    SafetyError,
+    validate_contained_path,
+    validate_library_tree,
+    validate_non_overlapping_paths,
+    validate_notebook_name,
+    validate_removable_scratch_dir,
+    validate_scratch_path,
+)
 
 
 TOPICS = [
@@ -84,8 +94,19 @@ def _make_markdown_page(title: str, rng: random.Random, sections: int, link_targ
     return "\n".join(lines).rstrip() + "\n"
 
 
-def write_200kb_page(path: str, title: str = "Perf 200 KB", target_bytes: int = 200_000) -> int:
+def write_200kb_page(
+    path: str,
+    title: str = "Perf 200 KB",
+    target_bytes: int = 200_000,
+    *,
+    root: str | None = None,
+) -> int:
     """Create a deterministic ~200 KB Markdown document suitable for typing benchmarks."""
+    if root is not None:
+        validate_contained_path(path, root, label="200KB page", reject_symlinks=True)
+    else:
+        validate_scratch_path(path, label="200KB page", require_tmp=True)
+
     chunks = [f"# {title}\n"]
     size = len(chunks[0].encode("utf-8"))
     section = 1
@@ -106,10 +127,25 @@ def write_200kb_page(path: str, title: str = "Perf 200 KB", target_bytes: int = 
     text = "".join(chunks)
     if len(text) > target_bytes:
         text = text[:target_bytes].rstrip() + "\n"
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if root is not None:
+        validate_contained_path(parent, root, label="200KB parent dir", reject_symlinks=True)
+    os.makedirs(parent, exist_ok=True)
+    if root is not None:
+        validate_contained_path(path, root, label="200KB page", reject_symlinks=True)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
     return len(text.encode("utf-8"))
+
+
+def _recreate_scratch_dir(dst: str) -> str:
+    validated = validate_removable_scratch_dir(dst, label="destination library")
+    if os.path.exists(validated):
+        shutil.rmtree(validated)
+    os.makedirs(validated, exist_ok=True)
+    with open(os.path.join(validated, SCRATCH_MARKER), "w", encoding="utf-8") as fh:
+        fh.write("type-perf-library\n")
+    return validated
 
 
 def generate_synthetic(
@@ -122,22 +158,26 @@ def generate_synthetic(
     extra_name: str,
     seed: int,
 ) -> dict[str, int]:
-    if os.path.exists(dst):
-        shutil.rmtree(dst)
-    os.makedirs(dst, exist_ok=True)
+    small_name = validate_notebook_name(small_name, label="--small-name")
+    large_name = validate_notebook_name(large_name, label="--large-name")
+    extra_name = validate_notebook_name(extra_name, label="--extra-name")
+    if len({small_name.casefold(), large_name.casefold(), extra_name.casefold()}) != 3:
+        raise SafetyError("Refusing duplicate notebook names for --small-name/--large-name/--extra-name")
+
+    dst = _recreate_scratch_dir(dst)
 
     rng = random.Random(seed)
     now = time.time()
 
-    small_dir = os.path.join(dst, small_name)
-    large_dir = os.path.join(dst, large_name)
-    extra_dir = os.path.join(dst, extra_name)
+    small_dir = validate_contained_path(os.path.join(dst, small_name), dst, label="small notebook", reject_symlinks=True)
+    large_dir = validate_contained_path(os.path.join(dst, large_name), dst, label="large notebook", reject_symlinks=True)
+    extra_dir = validate_contained_path(os.path.join(dst, extra_name), dst, label="extra notebook", reject_symlinks=True)
     for d in (small_dir, large_dir, extra_dir):
         os.makedirs(d, exist_ok=True)
 
     small_titles = [f"Note {i:03d} - {TOPICS[(i - 1) % len(TOPICS)]}" for i in range(1, small_count + 1)]
     for idx, title in enumerate(small_titles):
-        path = os.path.join(small_dir, f"{title}.md")
+        path = validate_contained_path(os.path.join(small_dir, f"{title}.md"), dst, label="page", reject_symlinks=True)
         content = _make_markdown_page(title, rng, sections=rng.randint(2, 5), link_targets=small_titles[:5])
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(content)
@@ -148,7 +188,7 @@ def generate_synthetic(
         f"Page {i:04d} - {TOPICS[(i - 1) % len(TOPICS)]}" for i in range(1, count + 1)
     ]
     for idx, title in enumerate(large_titles):
-        path = os.path.join(large_dir, f"{title}.md")
+        path = validate_contained_path(os.path.join(large_dir, f"{title}.md"), dst, label="page", reject_symlinks=True)
         sections = 18 if idx == 1 else rng.randint(2, 6)
         content = _make_markdown_page(title, rng, sections=sections, link_targets=large_titles[:10])
         with open(path, "w", encoding="utf-8") as fh:
@@ -158,14 +198,14 @@ def generate_synthetic(
 
     for idx in range(1, 6):
         title = f"Reference {idx:02d}"
-        path = os.path.join(extra_dir, f"{title}.md")
+        path = validate_contained_path(os.path.join(extra_dir, f"{title}.md"), dst, label="page", reject_symlinks=True)
         content = _make_markdown_page(title, rng, sections=3, link_targets=[])
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(content)
         mtime = now - 3600 * idx
         os.utime(path, (mtime, mtime))
 
-    write_200kb_page(os.path.join(extra_dir, "Perf 200 KB.md"))
+    write_200kb_page(os.path.join(extra_dir, "Perf 200 KB.md"), root=dst)
 
     return {
         small_name: len([f for f in os.listdir(small_dir) if f.endswith(".md")]),
@@ -175,34 +215,45 @@ def generate_synthetic(
 
 
 def scale_library(src: str, dst: str, *, notebook: str, count: int) -> dict[str, int]:
-    src_nb = os.path.join(src, notebook)
+    src = validate_scratch_path(src, label="source library", require_tmp=False)
+    dst_checked = validate_removable_scratch_dir(dst, label="destination library")
+    validate_non_overlapping_paths(src, dst_checked, label_a="source library", label_b="destination library")
+    notebook = validate_notebook_name(notebook, label="--notebook")
+
+    src_nb = validate_contained_path(os.path.join(src, notebook), src, label="source notebook")
     if not os.path.isdir(src_nb):
         raise FileNotFoundError(f"Notebook {notebook!r} not found under {src!r}")
-
-    if os.path.exists(dst):
-        shutil.rmtree(dst)
-    os.makedirs(dst, exist_ok=True)
-
-    counts: dict[str, int] = {}
-    for entry in sorted(os.listdir(src)):
-        full = os.path.join(src, entry)
-        if entry == notebook or not os.path.isdir(full):
-            continue
-        target = os.path.join(dst, entry)
-        subprocess.check_call(["cp", "-Rc", full, target])
-        counts[entry] = len([f for f in os.listdir(target) if f.endswith(".md")])
-
-    out_nb = os.path.join(dst, notebook)
-    os.makedirs(out_nb, exist_ok=True)
     files = sorted(f for f in os.listdir(src_nb) if f.endswith(".md"))
     if not files:
         raise ValueError(f"Notebook {notebook!r} has no .md files to scale")
+
+    validate_library_tree(src, label="source library")
+
+    # All validations passed before deleting/recreating destination.
+    dst = _recreate_scratch_dir(dst_checked)
+
+    counts: dict[str, int] = {}
+    for entry in sorted(os.listdir(src)):
+        if entry.startswith("."):
+            continue
+        full = os.path.join(src, entry)
+        if entry == notebook or os.path.islink(full) or not os.path.isdir(full):
+            continue
+        validate_notebook_name(entry, label="source notebook")
+        validate_contained_path(full, src, label="source notebook")
+        target = validate_contained_path(os.path.join(dst, entry), dst, label="copied notebook", reject_symlinks=True)
+        subprocess.check_call(["cp", "-Rc", full, target])
+        counts[entry] = len([f for f in os.listdir(target) if f.endswith(".md")])
+
+    out_nb = validate_contained_path(os.path.join(dst, notebook), dst, label="scaled notebook", reject_symlinks=True)
+    os.makedirs(out_nb, exist_ok=True)
 
     now = time.time()
     for i in range(count):
         fname = files[i % len(files)]
         round_idx = i // len(files)
-        with open(os.path.join(src_nb, fname), encoding="utf-8") as fh:
+        src_file = validate_contained_path(os.path.join(src_nb, fname), src, label="source page")
+        with open(src_file, encoding="utf-8") as fh:
             text = fh.read()
         stem = fname[:-3]
         if round_idx:
@@ -213,7 +264,7 @@ def scale_library(src: str, dst: str, *, notebook: str, count: int) -> dict[str,
                 text,
                 count=1,
             )
-        out_path = os.path.join(out_nb, stem + ".md")
+        out_path = validate_contained_path(os.path.join(out_nb, stem + ".md"), dst, label="scaled page", reject_symlinks=True)
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(text)
         mtime = now - 3600 * i
@@ -225,7 +276,7 @@ def scale_library(src: str, dst: str, *, notebook: str, count: int) -> dict[str,
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Create synthetic or scaled scratch Type libraries.")
-    parser.add_argument("--dst", required=True, help="Destination scratch library directory (must be under /tmp or $TMPDIR).")
+    parser.add_argument("--dst", required=True, help="Destination scratch library directory (must be strictly under /tmp or $TMPDIR).")
     parser.add_argument("--source", help="Optional read-only scratch library to copy and scale.")
     parser.add_argument("--notebook", default="Large", help="Notebook name to scale when --source is set.")
     parser.add_argument("--count", type=int, default=219, help="Target page count for the large/scaled notebook (default: 219).")
@@ -237,28 +288,27 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     try:
-        dst = validate_scratch_path(args.dst, label="destination library", require_tmp=True)
+        dst = validate_removable_scratch_dir(args.dst, label="destination library")
         src = (
             validate_scratch_path(args.source, label="source library", require_tmp=False)
             if args.source
             else None
         )
+        if src:
+            counts = scale_library(src, dst, notebook=args.notebook, count=args.count)
+        else:
+            counts = generate_synthetic(
+                dst,
+                count=args.count,
+                small_count=args.small_count,
+                large_name=args.large_name,
+                small_name=args.small_name,
+                extra_name=args.extra_name,
+                seed=args.seed,
+            )
     except SafetyError as exc:
         print(f"SAFETY REFUSAL: {exc}", file=sys.stderr)
         return 2
-
-    if src:
-        counts = scale_library(src, dst, notebook=args.notebook, count=args.count)
-    else:
-        counts = generate_synthetic(
-            dst,
-            count=args.count,
-            small_count=args.small_count,
-            large_name=args.large_name,
-            small_name=args.small_name,
-            extra_name=args.extra_name,
-            seed=args.seed,
-        )
 
     summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
     print(f"{dst} ({summary})")

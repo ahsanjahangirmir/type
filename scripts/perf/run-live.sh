@@ -23,6 +23,7 @@
 set -euo pipefail
 
 HERE="${0:A:h}"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 if [[ $# -lt 3 ]]; then
   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -73,15 +74,22 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Fail-closed safety checks before taking the lock or touching any files.
-ALPHA="$(python3 "$HERE/safety.py" alpha "$ALPHA")"
-LIB="$(python3 "$HERE/safety.py" scratch-path "$LIB_ARG" --label "library")"
-OUT="$(python3 "$HERE/safety.py" scratch-path "$OUT_ARG" --label "output json")"
+ALPHA="$(python3 "$HERE/safety.py" alpha -- "$ALPHA")"
+LIB="$(python3 "$HERE/safety.py" scratch-path --label "library" -- "$LIB_ARG")"
 SCRIPT="${SCRIPT_ARG:A}"
+OUT="$(python3 "$HERE/safety.py" output-json --library "$LIB" --input "$SCRIPT" --input "$PREFS" -- "$OUT_ARG")"
+for pair in "runs=$RUNS" "limit=$LIMIT" "profile seconds=${LIVE_PROFILE_SECONDS:-60}" "sample seconds=${LIVE_SAMPLE_SECONDS:-20}"; do
+  if [[ ! "${pair#*=}" =~ '^[1-9][0-9]{0,4}$' ]]; then
+    echo "error: ${pair%%=*} must be a whole number from 1 to 99999" >&2
+    exit 2
+  fi
+done
 
 if [[ ! -d "$LIB" ]]; then
   echo "error: library directory not found: $LIB" >&2
   exit 1
 fi
+python3 "$HERE/safety.py" library-tree -- "$LIB" >/dev/null
 if [[ ! -f "$SCRIPT" ]]; then
   echo "error: script not found: $SCRIPT" >&2
   exit 1
@@ -90,21 +98,28 @@ if [[ -z "$APP" ]]; then
   echo "error: --app or LIVE_APP is required" >&2
   exit 2
 fi
-APP="$(python3 "$HERE/safety.py" app-path "$APP")"
-if [[ ! -f "$APP/Contents/Info.plist" ]]; then
-  echo "error: perf app Info.plist not found: $APP/Contents/Info.plist" >&2
-  exit 1
-fi
-
+APP="$(python3 "$HERE/safety.py" app-path --verify-executable -- "$APP")"
 BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
-BID="$(python3 "$HERE/safety.py" bundle-id "$BID")"
-if /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes' "$APP/Contents/Info.plist" >/dev/null 2>&1; then
-  echo "SAFETY REFUSAL: $APP still declares CFBundleDocumentTypes" >&2
-  exit 2
-fi
+BID="$(python3 "$HERE/safety.py" bundle-id -- "$BID")"
+APP_BIN="$APP/Contents/MacOS/Type"
 
 if [[ -n "$PREFS" ]]; then
-  PREFS="$(python3 "$HERE/safety.py" scratch-path "$PREFS" --label "prefs plist")"
+  PREFS="$(python3 "$HERE/safety.py" scratch-path --label "prefs plist" -- "$PREFS")"
+fi
+
+[[ -n "$SMALL_NB" ]] && SMALL_NB="$(python3 "$HERE/safety.py" notebook-name --label "small notebook" -- "$SMALL_NB")"
+[[ -n "$LARGE_NB" ]] && LARGE_NB="$(python3 "$HERE/safety.py" notebook-name --label "large notebook" -- "$LARGE_NB")"
+[[ -n "$EXTRA_NB" ]] && EXTRA_NB="$(python3 "$HERE/safety.py" notebook-name --label "extra notebook" -- "$EXTRA_NB")"
+[[ -n "$FROM_200KB" ]] && FROM_200KB="$(python3 "$HERE/safety.py" notebook-name --label "200kb-from notebook" -- "$FROM_200KB")"
+[[ -n "$PAGE_SMALL" ]] && PAGE_SMALL="$(python3 "$HERE/safety.py" relative-page --root "$LIB" --label "page-small" -- "$PAGE_SMALL")"
+[[ -n "$PAGE_LARGE" ]] && PAGE_LARGE="$(python3 "$HERE/safety.py" relative-page --root "$LIB" --label "page-large" -- "$PAGE_LARGE")"
+[[ -n "$PAGE_200KB" ]] && PAGE_200KB="$(python3 "$HERE/safety.py" relative-page --root "$LIB" --label "page-200kb" -- "$PAGE_200KB")"
+
+if [[ -n "${LIVE_PROFILE:-}" ]]; then
+  LIVE_PROFILE="$(python3 "$HERE/safety.py" removable-scratch-dir --label "LIVE_PROFILE" -- "$LIVE_PROFILE")"
+fi
+if [[ -n "${LIVE_SAMPLE:-}" ]]; then
+  LIVE_SAMPLE="$(python3 "$HERE/safety.py" scratch-path --require-tmp --label "LIVE_SAMPLE" -- "$LIVE_SAMPLE")"
 fi
 
 if [[ -z "${LIVE_INNER:-}" ]]; then
@@ -114,17 +129,82 @@ if [[ -z "${LIVE_INNER:-}" ]]; then
   LIVE_INNER=1 exec python3 "$HERE/lock.py" "${LIVE_LOCK:-exclusive}" --timeout 7200 -- "$0" "${RAW_ARGS[@]}"
 fi
 
-RUN="/tmp/type-perf-run/${BID##*.}.$$"
+mkdir -p /tmp/type-perf-run "${OUT:h}"
+RUN="$(mktemp -d "/tmp/type-perf-run/${BID##*.}.XXXXXX")"
 RUN="$(python3 "$HERE/safety.py" scratch-path "$RUN" --require-tmp --label "run dir")"
 
-cleanup_run() {
-  setopt localoptions nonomatch
-  rm -rf "$RUN" "$OUT.trash" "${OUT:r}".run*.json.trash 2>/dev/null || true
-}
-trap cleanup_run EXIT
+APP_PID=""
+GUARD_PID=""
+PROFILER_PID=""
+CLEANED_UP=0
+typeset -a CREATED_TRASH_DIRS
+CREATED_TRASH_DIRS=()
 
-rm -rf "$RUN"
-mkdir -p "$RUN" "${OUT:h}"
+# Stops one tracked child: TERM, up to 2 s to leave, then KILL.
+stop_child() {
+  local pid="$1"
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
+cleanup_run() {
+  # A second Ctrl-C must not cut the cleanup short.
+  trap '' INT TERM HUP
+  if [[ "$CLEANED_UP" -ne 0 ]]; then
+    return
+  fi
+  CLEANED_UP=1
+  setopt localoptions nullglob
+
+  if [[ -n "${GUARD_PID:-}" ]]; then
+    kill -TERM "$GUARD_PID" 2>/dev/null || true
+    wait "$GUARD_PID" 2>/dev/null || true
+    GUARD_PID=""
+  fi
+
+  if [[ -n "${APP_PID:-}" ]]; then
+    stop_child "$APP_PID"
+    APP_PID=""
+  fi
+  if [[ -n "${PROFILER_PID:-}" ]]; then
+    stop_child "$PROFILER_PID"
+    PROFILER_PID=""
+  fi
+
+  for tdir in "${CREATED_TRASH_DIRS[@]}"; do
+    if [[ -n "$tdir" && -d "$tdir" && ! -L "$tdir" ]]; then
+      rm -rf "$tdir" 2>/dev/null || true
+    fi
+  done
+
+  if [[ -n "${RUN:-}" && -d "$RUN" && ! -L "$RUN" ]]; then
+    rm -rf "$RUN" 2>/dev/null || true
+  fi
+
+  # Clean isolated perf preferences domain + empty leftover plist + LaunchServices entry.
+  if [[ "${BID:-}" == com.ajm.type.perf.* ]]; then
+    defaults delete "$BID" >/dev/null 2>&1 || true
+    rm -f "$HOME/Library/Preferences/$BID.plist" 2>/dev/null || true
+    local byhost=("$HOME/Library/Preferences/ByHost/$BID."*.plist)
+    if (( ${#byhost[@]} > 0 )); then
+      rm -f "${byhost[@]}" 2>/dev/null || true
+    fi
+  fi
+
+  if [[ -n "${APP:-}" && -d "$APP" && -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
+  fi
+}
+
+trap cleanup_run EXIT
+trap 'cleanup_run; exit 130' INT
+trap 'cleanup_run; exit 143' TERM HUP
+
 cp -Rc "$LIB" "$RUN/lib"
 chmod -R u+w "$RUN/lib"
 
@@ -145,29 +225,41 @@ import os, sys
 here, root, rel_target, from_nb = sys.argv[1:5]
 sys.path.insert(0, here)
 import mklib
+from safety import SafetyError, validate_contained_path, validate_notebook_name, validate_relative_page_path
 
-target = os.path.join(root, rel_target)
+try:
+    _, target = validate_relative_page_path(rel_target, root, label="PAGE_200KB", reject_symlinks=True)
+    if from_nb:
+        from_nb = validate_notebook_name(from_nb, label="--200kb-from")
+except SafetyError as exc:
+    print(f"SAFETY REFUSAL: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+
 os.makedirs(os.path.dirname(target), exist_ok=True)
-if from_nb and os.path.isdir(os.path.join(root, from_nb)):
-    src = os.path.join(root, from_nb)
-    parts, total = [], 0
-    for fname in sorted(os.listdir(src)):
-        if fname.endswith(".md") and total < 200_000:
-            with open(os.path.join(src, fname), encoding="utf-8") as fh:
-                lines = [l for l in fh.read().split("\n") if "![" not in l]
-            chunk = "\n".join(lines)
-            parts.append(chunk)
-            total += len(chunk)
-    if total >= 50_000:
-        with open(target, "w", encoding="utf-8") as fh:
-            fh.write("# Perf 200 KB\n\n" + "\n\n".join(parts)[:200_000])
-        raise SystemExit(0)
-mklib.write_200kb_page(target)
+validate_contained_path(target, root, label="PAGE_200KB", reject_symlinks=True)
+if from_nb:
+    src = validate_contained_path(os.path.join(root, from_nb), root, label="--200kb-from", reject_symlinks=True)
+    if os.path.isdir(src):
+        parts, total = [], 0
+        for fname in sorted(os.listdir(src)):
+            if fname.endswith(".md") and total < 200_000:
+                fpath = validate_contained_path(os.path.join(src, fname), root, label="source page", reject_symlinks=True)
+                with open(fpath, encoding="utf-8") as fh:
+                    lines = [l for l in fh.read().split("\n") if "![" not in l]
+                chunk = "\n".join(lines)
+                parts.append(chunk)
+                total += len(chunk)
+        if total >= 50_000:
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("# Perf 200 KB\n\n" + "\n\n".join(parts)[:200_000])
+            raise SystemExit(0)
+mklib.write_200kb_page(target, root=root)
 PY
 fi
 
 # Configure isolated preference domain (verified com.ajm.type.perf.* above).
 defaults delete "$BID" >/dev/null 2>&1 || true
+rm -f "$HOME/Library/Preferences/$BID.plist" 2>/dev/null || true
 if [[ -n "$PREFS" ]]; then
   python3 "$HERE/mkprefs.py" "$BID" "$RUN/lib" --prefs "$PREFS" >/dev/null
   python3 "$HERE/windowprefs.py" "$BID" --prefs "$PREFS"
@@ -185,59 +277,95 @@ for run in $(seq "$RUNS"); do
   [[ "$RUNS" -gt 1 ]] && o="${OUT:r}.run$run.json"
   rm -f "$o" "${o:r}.err"
 
+  RUN_TRASH="$RUN/trash-$run"
+  mkdir -p "$RUN_TRASH"
+  CREATED_TRASH_DIRS+=("$RUN_TRASH")
+
   load="$(date +%T) yes=$(pgrep -x yes | wc -l | tr -d ' ') load=$(sysctl -n vm.loadavg | tr -d '{}')"
   echo "$load" > "${o:r}.load"
   echo "before: $load"
 
-  # ALWAYS pass -libraryPath "$RUN/lib" explicitly on the command line.
-  open -g -n -W --stderr "${o:r}.err" "$APP" --args \
+  # Launch the verified perf binary directly so we track its exact PID (never stealing focus).
+  "$APP_BIN" \
     -ApplePersistenceIgnoreState YES \
     -libraryPath "$RUN/lib" \
     -TypePerfScript "$RUN/script.json" \
     -TypePerfOut "$o" \
+    -TypePerfTrash "$RUN_TRASH" \
     -TypePerfAlpha "$ALPHA" \
-    -TypePerfKey "${LIVE_KEY:-YES}" &
-  waiter=$!
+    -TypePerfKey "${LIVE_KEY:-YES}" \
+    >/dev/null 2>"${o:r}.err" &
+  APP_PID=$!
 
-  # Hang guard: kill ONLY this exact perf binary, never /Applications/Type.app.
+  # Hang guard: terminate ONLY the exact tracked child PID (and never hold pipes open).
   (
-    sleep "$LIMIT"
-    echo "stopped after ${LIMIT} s" >&2
-    pkill -f "^$APP/Contents/MacOS/Type" 2>/dev/null || true
-  ) &
-  guard=$!
+    sleep "$LIMIT" </dev/null >/dev/null 2>&1 &
+    SLEEP_PID=$!
+    trap 'kill "$SLEEP_PID" 2>/dev/null || true; exit 0' TERM INT
+    wait "$SLEEP_PID" 2>/dev/null || exit 0
+    if kill -0 "$APP_PID" 2>/dev/null; then
+      echo "stopped pid $APP_PID after ${LIMIT} s" >&2
+      kill -TERM "$APP_PID" 2>/dev/null || true
+      sleep 1
+      kill -KILL "$APP_PID" 2>/dev/null || true
+    fi
+  ) </dev/null >/dev/null &
+  GUARD_PID=$!
 
   if [[ -n "${LIVE_PROFILE:-}" || -n "${LIVE_SAMPLE:-}" ]]; then
-    pid=""
-    while [[ -z "$pid" ]]; do
-      sleep 0.1
-      pid="$(pgrep -f "^$APP/Contents/MacOS/Type" | head -1 || true)"
-    done
-    while [[ ! -f "$o" ]]; do
-      kill -0 "$pid" 2>/dev/null || break
+    waited=0
+    while [[ ! -f "$o" && "$waited" -lt $((LIMIT * 5)) ]]; do
+      kill -0 "$APP_PID" 2>/dev/null || break
       sleep 0.2
+      waited=$((waited + 1))
     done
-    if [[ -n "${LIVE_PROFILE:-}" ]]; then
-      rm -rf "$LIVE_PROFILE"
-      xcrun xctrace record --template 'Time Profiler' --attach "$pid" --output "$LIVE_PROFILE" --time-limit "${LIVE_PROFILE_SECONDS:-60}s" >/dev/null 2>&1 || true
-    else
-      sample "$pid" "${LIVE_SAMPLE_SECONDS:-20}" 1 -mayDie -file "$LIVE_SAMPLE" >/dev/null 2>&1 || true
+    if kill -0 "$APP_PID" 2>/dev/null; then
+      if [[ -n "${LIVE_PROFILE:-}" ]]; then
+        rm -rf "$LIVE_PROFILE"
+        xcrun xctrace record --template 'Time Profiler' --attach "$APP_PID" --output "$LIVE_PROFILE" --time-limit "${LIVE_PROFILE_SECONDS:-60}s" >/dev/null 2>&1 &
+        profiler_limit=$((${LIVE_PROFILE_SECONDS:-60} + 60))
+      else
+        sample "$APP_PID" "${LIVE_SAMPLE_SECONDS:-20}" 1 -mayDie -file "$LIVE_SAMPLE" >/dev/null 2>&1 &
+        profiler_limit=$((${LIVE_SAMPLE_SECONDS:-20} + 60))
+      fi
+      PROFILER_PID=$!
+      # In the background and bounded: a stuck profiler can neither hang the run nor delay a signal.
+      waited=0
+      while kill -0 "$PROFILER_PID" 2>/dev/null && [[ "$waited" -lt $((profiler_limit * 5)) ]]; do
+        sleep 0.2
+        waited=$((waited + 1))
+      done
+      stop_child "$PROFILER_PID"
+      PROFILER_PID=""
     fi
   fi
 
-  wait "$waiter" || true
-  pkill -P "$guard" 2>/dev/null || true
-  kill "$guard" 2>/dev/null || true
+  APP_RC=0
+  wait "$APP_PID" || APP_RC=$?
+  APP_PID=""
+
+  if [[ -n "$GUARD_PID" ]]; then
+    kill -TERM "$GUARD_PID" 2>/dev/null || true
+    wait "$GUARD_PID" 2>/dev/null || true
+    GUARD_PID=""
+  fi
 
   load="$(date +%T) yes=$(pgrep -x yes | wc -l | tr -d ' ') load=$(sysctl -n vm.loadavg | tr -d '{}')"
   echo "$load" >> "${o:r}.load"
   echo "after: $load"
 
-  if [[ -f "$o" ]]; then
-    python3 "$HERE/table.py" "$o"
-  else
+  if [[ "$APP_RC" -ne 0 ]]; then
+    echo "error: perf app exited with code $APP_RC (stderr: ${o:r}.err)" >&2
+    [[ -f "${o:r}.err" ]] && tail -n 20 "${o:r}.err" >&2
+    exit "$APP_RC"
+  fi
+
+  if [[ ! -f "$o" ]]; then
     echo "error: perf driver produced no output at $o (stderr: ${o:r}.err)" >&2
     [[ -f "${o:r}.err" ]] && tail -n 20 "${o:r}.err" >&2
     exit 1
   fi
+
+  # Strict validation via table.py: fails non-zero if malformed, done!=true, covered>0, or hidden samples.
+  python3 "$HERE/table.py" "$o"
 done

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -28,6 +29,26 @@ def _take(fh, mode: int, started: float, timeout: float) -> None:
                 print("lock timeout", file=sys.stderr)
                 raise SystemExit(75)
             time.sleep(0.3)
+
+
+def _run_forwarding_signals(cmd: list[str]) -> int:
+    """Run `cmd` holding the lock; INT/TERM/HUP go to it, and the lock is kept until it has cleaned up."""
+    child: subprocess.Popen | None = None
+    pending: list[int] = []
+
+    def forward(signum, _frame) -> None:
+        if child is None:
+            pending.append(signum)
+        elif child.poll() is None:
+            child.send_signal(signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, forward)
+    child = subprocess.Popen(cmd)
+    for signum in pending:
+        child.send_signal(signum)
+    rc = child.wait()
+    return 128 - rc if rc < 0 else rc
 
 
 def main(argv: list[str]) -> int:
@@ -84,7 +105,7 @@ def main(argv: list[str]) -> int:
             f"[lock {mode} after {time.time() - started:.1f}s, load {os.getloadavg()[0]:.1f}]",
             file=sys.stderr,
         )
-        return subprocess.call(cmd)
+        return _run_forwarding_signals(cmd)
 
 
 if __name__ == "__main__":

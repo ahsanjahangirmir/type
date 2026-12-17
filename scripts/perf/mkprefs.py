@@ -10,7 +10,7 @@ Supports two modes:
 
 Safety:
   Refuses com.ajm.type (requires com.ajm.type.perf.*) and refuses any library
-  path under ~/Documents or /Users/ajm/Code/type.
+  path under ~/Documents or the repository checkout.
 """
 
 from __future__ import annotations
