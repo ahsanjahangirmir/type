@@ -162,6 +162,6 @@ final class PageModel: ObservableObject, Identifiable {
 
     /// The file's modification date, read fresh (a `URL`'s resource values are cached).
     nonisolated static func modificationDate(_ url: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        FolderListing.date(of: url.path)
     }
 }

@@ -317,7 +317,7 @@ struct LibraryWindow: View {
                 library.page(for: old).saveNow()
                 state.syncFileName(old)
                 // The list keeps its order while you type; re-sort it now that you've moved on.
-                library.refresh()
+                library.refresh(changed: [old])
             }
             storedPage = state.page?.path ?? ""
         }
