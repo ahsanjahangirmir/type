@@ -400,6 +400,25 @@ final class LibraryFixTests: XCTestCase {
                            settings.smartArrows, settings.autoCapitalize, settings.typingSounds,
                            settings.smoothTyping)
 
+        var window: NSWindow?
+        defer {
+            window?.contentView = nil
+            window?.close()
+            window = nil
+            spin(0.1)
+            lib.saveAll()
+            lib.setRoot(savedRoot)
+            (settings.smartQuotes, settings.smartDashes, settings.smartEllipses,
+             settings.smartArrows, settings.autoCapitalize, settings.typingSounds,
+             settings.smoothTyping) = savedTyping
+            spin(0.3)
+            GoalStore.defaults = savedGoalDefaults
+            lib.tags = savedTags
+            lib.arrangement = savedArrangement
+            lib.trash = savedTrash
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+
         settings.smartQuotes = false
         settings.smartDashes = false
         settings.smartEllipses = false
@@ -417,23 +436,6 @@ final class LibraryFixTests: XCTestCase {
         }
         GoalStore.defaults = isolatedDefaults
         lib.setRoot(root)
-
-        var window: NSWindow?
-        defer {
-            window?.contentView = nil
-            window?.close()
-            window = nil
-            spin(0.1)
-            lib.tags = savedTags
-            lib.arrangement = savedArrangement
-            lib.trash = savedTrash
-            GoalStore.defaults = savedGoalDefaults
-            (settings.smartQuotes, settings.smartDashes, settings.smartEllipses,
-             settings.smartArrows, settings.autoCapitalize, settings.typingSounds,
-             settings.smoothTyping) = savedTyping
-            lib.setRoot(savedRoot)
-            UserDefaults().removePersistentDomain(forName: suite)
-        }
 
         let nb = try lib.createNotebook(named: "NB")
         let url = try lib.createPage(in: nb, title: "One", text: "# One\n\nfirst\n")

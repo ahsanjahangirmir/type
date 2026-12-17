@@ -99,30 +99,43 @@ final class SafetyCheckTests: XCTestCase {
         let modified: Date
     }
 
-    private func snapshotFiles(under root: URL) throws -> [String: FileFingerprint] {
+    private struct FilesystemSnapshot: Equatable {
+        let files: [String: FileFingerprint]
+        let directories: [String]
+    }
+
+    private func snapshotFilesystem(under root: URL) throws -> FilesystemSnapshot {
         let fm = FileManager.default
         let base = root.resolvingSymlinksInPath().standardizedFileURL
         let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
         guard let enumerator = fm.enumerator(
             at: base,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .contentModificationDateKey],
             options: []
         ) else {
-            return [:]
+            return FilesystemSnapshot(files: [:], directories: [])
         }
-        var out: [String: FileFingerprint] = [:]
+        var files: [String: FileFingerprint] = [:]
+        var directories: [String] = []
         for case let item as URL in enumerator {
             let resolved = item.resolvingSymlinksInPath().standardizedFileURL
-            let values = try resolved.resourceValues(forKeys: [.isRegularFileKey])
-            guard values.isRegularFile == true else { continue }
+            let values = try resolved.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
             guard resolved.path.hasPrefix(prefix) else { continue }
             let rel = String(resolved.path.dropFirst(prefix.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !rel.isEmpty else { continue }
+            if values.isDirectory == true {
+                directories.append(rel)
+                continue
+            }
+            guard values.isRegularFile == true else { continue }
             let data = try Data(contentsOf: resolved)
             let attrs = try fm.attributesOfItem(atPath: resolved.path)
             let mtime = (attrs[.modificationDate] as? Date) ?? .distantPast
-            out[rel] = FileFingerprint(sha256: Self.sha256Hex(data), modified: mtime)
+            files[rel] = FileFingerprint(sha256: Self.sha256Hex(data), modified: mtime)
         }
-        return out
+        directories.sort()
+        return FilesystemSnapshot(files: files, directories: directories)
     }
 
     /// Populates a deterministic synthetic library with multiple notebooks, rich Markdown,
@@ -151,7 +164,8 @@ final class SafetyCheckTests: XCTestCase {
         let alpha = root.appendingPathComponent("Alpha", isDirectory: true).standardizedFileURL
         let beta = root.appendingPathComponent("Beta", isDirectory: true).standardizedFileURL
         let archive = root.appendingPathComponent("Archive", isDirectory: true).standardizedFileURL
-        for dir in [alpha, beta, archive, alpha.appendingPathComponent(".assets", isDirectory: true)] {
+        let emptyNotebook = root.appendingPathComponent("Empty Notebook", isDirectory: true).standardizedFileURL
+        for dir in [alpha, beta, archive, emptyNotebook, alpha.appendingPathComponent(".assets", isDirectory: true)] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
 
@@ -323,6 +337,32 @@ final class SafetyCheckTests: XCTestCase {
             settings.pageSort
         )
 
+        defer {
+            // Test windows created inside `body` close via their own `defer` before this runs.
+            // Restore the library root and let any open host window settle BEFORE switching
+            // `GoalStore.defaults` / `lib.tags` / `lib.arrangement` / `lib.trash` back so
+            // SwiftUI `.onChange` handlers can never write to `UserDefaults.standard`.
+            lib.saveAll()
+            lib.setRoot(savedRoot)
+            (
+                settings.smartQuotes,
+                settings.smartDashes,
+                settings.smartEllipses,
+                settings.smartArrows,
+                settings.autoCapitalize,
+                settings.typingSounds,
+                settings.smoothTyping,
+                settings.notebookOrder,
+                settings.pageSort
+            ) = savedSettings
+            spin(0.3)
+            GoalStore.defaults = savedGoalDefaults
+            lib.tags = savedTags
+            lib.arrangement = savedArrangement
+            lib.trash = savedTrash
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+
         settings.smartQuotes = false
         settings.smartDashes = false
         settings.smartEllipses = false
@@ -345,26 +385,6 @@ final class SafetyCheckTests: XCTestCase {
         }
         GoalStore.defaults = defaults
         lib.setRoot(root)
-
-        defer {
-            lib.saveAll()
-            lib.tags = savedTags
-            lib.arrangement = savedArrangement
-            lib.trash = savedTrash
-            GoalStore.defaults = savedGoalDefaults
-            (
-                settings.smartQuotes,
-                settings.smartDashes,
-                settings.smartEllipses,
-                settings.smartArrows,
-                settings.autoCapitalize,
-                settings.typingSounds,
-                settings.smoothTyping,
-                settings.notebookOrder,
-                settings.pageSort
-            ) = savedSettings
-            lib.setRoot(savedRoot)
-        }
 
         return try body(lib, root, bin, suite, defaults, settings)
     }
@@ -401,13 +421,23 @@ final class SafetyCheckTests: XCTestCase {
     // MARK: - Canonical Manifest
 
     private struct SafetyManifest {
+        let version: Int
         let files: [String: String]
+        let directories: [String]
         let settings: [String: Any]
+
+        init(version: Int = 1, files: [String: String], directories: [String], settings: [String: Any]) {
+            self.version = version
+            self.files = files
+            self.directories = directories.sorted()
+            self.settings = settings
+        }
 
         func jsonData() throws -> Data {
             let payload: [String: Any] = [
-                "version": 1,
+                "version": version,
                 "files": files,
+                "directories": directories,
                 "settings": settings,
             ]
             return try JSONSerialization.data(
@@ -447,8 +477,8 @@ final class SafetyCheckTests: XCTestCase {
         suite: String,
         defaults: UserDefaults
     ) throws -> SafetyManifest {
-        let snapshots = try snapshotFiles(under: root)
-        let files = snapshots.mapValues(\.sha256)
+        let snapshot = try snapshotFilesystem(under: root)
+        let files = snapshot.files.mapValues(\.sha256)
 
         let rawDomain = defaults.persistentDomain(forName: suite) ?? [:]
         var replacements: [(String, String)] = []
@@ -466,7 +496,7 @@ final class SafetyCheckTests: XCTestCase {
         replacements.sort { $0.0.count > $1.0.count }
 
         let normalized = (normalize(rawDomain, replacements: replacements) as? [String: Any]) ?? [:]
-        return SafetyManifest(files: files, settings: normalized)
+        return SafetyManifest(files: files, directories: snapshot.directories, settings: normalized)
     }
 
     /// Runs the full deterministic scripted session and returns its canonical manifest.
@@ -593,12 +623,21 @@ final class SafetyCheckTests: XCTestCase {
     // MARK: - Tests
 
     func testOpeningEveryPageNeverModifiesFiles() throws {
+        let savedOuterGoalDefaults = GoalStore.defaults
+        let (sentinelSuite, sentinelDefaults) = try makeIsolatedDefaults("safety-readonly-sentinel")
+        GoalStore.defaults = sentinelDefaults
+        defer {
+            GoalStore.defaults = savedOuterGoalDefaults
+            UserDefaults().removePersistentDomain(forName: sentinelSuite)
+        }
+
         try withIsolatedLibrary("safety-readonly") { lib, root, _, _, _, settings in
             let fixture = try buildSyntheticLibrary(at: root, tags: lib.tags, arrangement: lib.arrangement)
             lib.refresh()
 
-            let before = try snapshotFiles(under: root)
-            XCTAssertEqual(before.count, fixture.allPages.count + 1, "should include all synthetic pages plus image asset")
+            let before = try snapshotFilesystem(under: root)
+            XCTAssertEqual(before.files.count, fixture.allPages.count + 1, "should include all synthetic pages plus image asset")
+            XCTAssertEqual(before.directories, ["Alpha", "Alpha/.assets", "Archive", "Beta", "Empty Notebook"])
 
             let (win, state, _, tv) = try openLibraryWindow(settings: settings)
             defer {
@@ -627,18 +666,36 @@ final class SafetyCheckTests: XCTestCase {
             win.close()
             spin(0.15)
 
-            let after = try snapshotFiles(under: root)
-            XCTAssertEqual(Set(after.keys), Set(before.keys), "opening pages must never add or remove files")
-            for (relPath, beforeFP) in before.sorted(by: { $0.key < $1.key }) {
-                let afterFP = try XCTUnwrap(after[relPath], "missing file after read-only tour: \(relPath)")
+            let after = try snapshotFilesystem(under: root)
+            XCTAssertEqual(after.directories, before.directories, "opening pages must never create or remove directories")
+            XCTAssertEqual(Set(after.files.keys), Set(before.files.keys), "opening pages must never add or remove files")
+            for (relPath, beforeFP) in before.files.sorted(by: { $0.key < $1.key }) {
+                let afterFP = try XCTUnwrap(after.files[relPath], "missing file after read-only tour: \(relPath)")
                 XCTAssertEqual(afterFP.sha256, beforeFP.sha256, "bytes changed for \(relPath)")
                 XCTAssertEqual(afterFP.modified, beforeFP.modified, "modification time changed for \(relPath)")
             }
         }
+
+        spin(0.2)
+        let leakedDomain = sentinelDefaults.persistentDomain(forName: sentinelSuite) ?? [:]
+        XCTAssertTrue(leakedDomain.isEmpty, "teardown must not write to outer GoalStore.defaults, found: \(leakedDomain)")
     }
 
     func testScriptedSessionProducesDeterministicFilesAndSettings() throws {
+        let savedOuterGoalDefaults = GoalStore.defaults
+        let (sentinelSuite, sentinelDefaults) = try makeIsolatedDefaults("safety-session-sentinel")
+        GoalStore.defaults = sentinelDefaults
+        defer {
+            GoalStore.defaults = savedOuterGoalDefaults
+            UserDefaults().removePersistentDomain(forName: sentinelSuite)
+        }
+
         let (manifestA, _) = try runScriptedSession()
+        spin(0.2)
+        let leakedAfterA = sentinelDefaults.persistentDomain(forName: sentinelSuite) ?? [:]
+        XCTAssertTrue(leakedAfterA.isEmpty, "scripted session teardown must not write to outer GoalStore.defaults, found: \(leakedAfterA)")
+        XCTAssertNil(sentinelDefaults.object(forKey: GoalStore.key), "writingGoals must never leak into outer GoalStore.defaults")
+
         let dataA = try manifestA.jsonData()
 
         // Core invariants on the resulting library & settings.
@@ -650,6 +707,9 @@ final class SafetyCheckTests: XCTestCase {
         XCTAssertNotNil(manifestA.files["Scratchpad/Final Draft copy.md"])
         XCTAssertNotNil(manifestA.files["Scratchpad/Meeting Notes.md"])
         XCTAssertNil(manifestA.files["Scratchpad/Draft Note.md"])
+        XCTAssertTrue(manifestA.directories.contains("Empty Notebook"))
+        XCTAssertTrue(manifestA.directories.contains("Scratchpad"))
+        XCTAssertTrue(manifestA.directories.contains("Beta/.assets"))
         XCTAssertNotNil(manifestA.settings["pageTags"])
         XCTAssertNotNil(manifestA.settings["pinnedPages"])
         XCTAssertNotNil(manifestA.settings["notebookPageOrders"])
@@ -666,6 +726,9 @@ final class SafetyCheckTests: XCTestCase {
         } else {
             // Prove two independent sessions on separate temp paths produce byte-identical manifests.
             let (manifestB, _) = try runScriptedSession()
+            spin(0.2)
+            let leakedAfterB = sentinelDefaults.persistentDomain(forName: sentinelSuite) ?? [:]
+            XCTAssertTrue(leakedAfterB.isEmpty, "second scripted session teardown must not write to outer GoalStore.defaults, found: \(leakedAfterB)")
             let dataB = try manifestB.jsonData()
             XCTAssertEqual(dataA, dataB, "two runs on different temp roots must yield byte-identical manifest.json")
         }
@@ -683,6 +746,7 @@ final class SafetyCheckTests: XCTestCase {
             "Alpha/Architecture Overview.md": Self.sha256Hex(Data("# Architecture Overview\n\nBody.\n".utf8)),
             "Alpha/API Specification.md": Self.sha256Hex(Data("# API Specification\n\nDetails.\n".utf8)),
         ]
+        let baseDirs = ["Alpha", "Empty Notebook"]
         let baseSettings: [String: Any] = [
             "notebookPageOrders": ["<LIB>/Alpha": ["Architecture Overview.md", "API Specification.md"]],
             "notebookPageSorts": ["<LIB>/Alpha": "manual"],
@@ -691,9 +755,23 @@ final class SafetyCheckTests: XCTestCase {
             "writingGoals": ["<LIB>/Alpha/Architecture Overview.md": 500],
         ]
 
-        func writeManifest(_ name: String, files: [String: String], settings: [String: Any]) throws -> URL {
+        func writeManifest(
+            _ name: String,
+            version: Int = 1,
+            files: [String: String],
+            directories: [String] = baseDirs,
+            settings: [String: Any]
+        ) throws -> URL {
             let url = dir.appendingPathComponent(name)
-            try SafetyManifest(files: files, settings: settings).jsonData().write(to: url, options: .atomic)
+            try SafetyManifest(version: version, files: files, directories: directories, settings: settings)
+                .jsonData()
+                .write(to: url, options: .atomic)
+            return url
+        }
+
+        func writeRawManifest(_ name: String, json: String) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            try Data(json.utf8).write(to: url, options: .atomic)
             return url
         }
 
@@ -723,7 +801,7 @@ final class SafetyCheckTests: XCTestCase {
         oneByteFiles["Alpha/Architecture Overview.md"] = Self.sha256Hex(Data("# Architecture Overview\n\nBody!\n".utf8))
         let corrupted = try writeManifest("corrupted.json", files: oneByteFiles, settings: baseSettings)
         let (corruptCode, corruptOut) = try runComparator(baseline, corrupted)
-        XCTAssertNotEqual(corruptCode, 0, "1-byte file corruption must fail")
+        XCTAssertEqual(corruptCode, 1, "1-byte file corruption must fail")
         XCTAssertTrue(corruptOut.contains("Modified files"), corruptOut)
         XCTAssertTrue(corruptOut.contains("Alpha/Architecture Overview.md"), corruptOut)
 
@@ -732,7 +810,7 @@ final class SafetyCheckTests: XCTestCase {
         extraFiles["Alpha/Unexpected.md"] = Self.sha256Hex(Data("# Unexpected\n".utf8))
         let withExtra = try writeManifest("extra.json", files: extraFiles, settings: baseSettings)
         let (extraCode, extraOut) = try runComparator(baseline, withExtra)
-        XCTAssertNotEqual(extraCode, 0, "extra file must fail")
+        XCTAssertEqual(extraCode, 1, "extra file must fail")
         XCTAssertTrue(extraOut.contains("Extra files"), extraOut)
         XCTAssertTrue(extraOut.contains("Alpha/Unexpected.md"), extraOut)
 
@@ -741,17 +819,88 @@ final class SafetyCheckTests: XCTestCase {
         missingFiles.removeValue(forKey: "Alpha/API Specification.md")
         let withMissing = try writeManifest("missing.json", files: missingFiles, settings: baseSettings)
         let (missingCode, missingOut) = try runComparator(baseline, withMissing)
-        XCTAssertNotEqual(missingCode, 0, "missing file must fail")
+        XCTAssertEqual(missingCode, 1, "missing file must fail")
         XCTAssertTrue(missingOut.contains("Missing files"), missingOut)
         XCTAssertTrue(missingOut.contains("Alpha/API Specification.md"), missingOut)
 
-        // 5. Settings drift is caught.
+        // 5. Extra and missing empty directories are caught.
+        let withExtraDir = try writeManifest(
+            "extra-dir.json",
+            files: baseFiles,
+            directories: baseDirs + ["Unexpected Empty"],
+            settings: baseSettings
+        )
+        let (extraDirCode, extraDirOut) = try runComparator(baseline, withExtraDir)
+        XCTAssertEqual(extraDirCode, 1, "extra empty directory must fail")
+        XCTAssertTrue(extraDirOut.contains("Extra directories"), extraDirOut)
+        XCTAssertTrue(extraDirOut.contains("Unexpected Empty"), extraDirOut)
+
+        let withMissingDir = try writeManifest(
+            "missing-dir.json",
+            files: baseFiles,
+            directories: ["Alpha"],
+            settings: baseSettings
+        )
+        let (missingDirCode, missingDirOut) = try runComparator(baseline, withMissingDir)
+        XCTAssertEqual(missingDirCode, 1, "missing empty directory must fail")
+        XCTAssertTrue(missingDirOut.contains("Missing directories"), missingDirOut)
+        XCTAssertTrue(missingDirOut.contains("Empty Notebook"), missingDirOut)
+
+        // 6. Settings drift is caught.
         var driftedSettings = baseSettings
         driftedSettings["pageTags"] = ["<LIB>/Alpha/Architecture Overview.md": ["blue", "red"]]
         let withDrift = try writeManifest("drift.json", files: baseFiles, settings: driftedSettings)
         let (driftCode, driftOut) = try runComparator(baseline, withDrift)
-        XCTAssertNotEqual(driftCode, 0, "settings drift must fail")
+        XCTAssertEqual(driftCode, 1, "settings drift must fail")
         XCTAssertTrue(driftOut.contains("Settings drift"), driftOut)
         XCTAssertTrue(driftOut.contains("pageTags"), driftOut)
+
+        // 7. Type changes (int vs bool vs float) plain, in lists, in dicts inside lists, and nested lists.
+        let sampleHash = Self.sha256Hex(Data("sample\n".utf8))
+        func rawManifestJSON(settingsJSON: String, versionJSON: String = "1", filesJSON: String? = nil) -> String {
+            let files = filesJSON ?? "{\"Alpha/Note.md\": \"\(sampleHash)\"}"
+            return """
+            {
+              "version": \(versionJSON),
+              "files": \(files),
+              "directories": ["Alpha"],
+              "settings": \(settingsJSON)
+            }
+            """
+        }
+
+        let typeCases: [(String, String, String)] = [
+            ("plain-int-vs-bool", "{\"flag\": 1}", "{\"flag\": true}"),
+            ("list-int-vs-bool", "{\"flags\": [1, 0]}", "{\"flags\": [true, false]}"),
+            ("dict-in-list-int-vs-bool", "{\"items\": [{\"k\": 1}]}", "{\"items\": [{\"k\": true}]}"),
+            ("nested-list-int-vs-bool", "{\"matrix\": [[1]]}", "{\"matrix\": [[true]]}"),
+            ("list-int-vs-float", "{\"nums\": [1, 0]}", "{\"nums\": [1.0, 0]}"),
+        ]
+        for (name, jsonA, jsonB) in typeCases {
+            let fileA = try writeRawManifest("\(name)-a.json", json: rawManifestJSON(settingsJSON: jsonA))
+            let fileB = try writeRawManifest("\(name)-b.json", json: rawManifestJSON(settingsJSON: jsonB))
+            let (code, output) = try runComparator(fileA, fileB)
+            XCTAssertEqual(code, 1, "\(name) must fail with exit 1, output: \(output)")
+            XCTAssertTrue(output.contains("type mismatch"), "\(name) must report type mismatch, output: \(output)")
+        }
+
+        // 8. Empty `files` is rejected with exit 2 (two empty manifests must never report OK).
+        let emptyA = try writeRawManifest("empty-a.json", json: rawManifestJSON(settingsJSON: "{}", filesJSON: "{}"))
+        let emptyB = try writeRawManifest("empty-b.json", json: rawManifestJSON(settingsJSON: "{}", filesJSON: "{}"))
+        let (emptyCode, emptyOut) = try runComparator(emptyA, emptyB)
+        XCTAssertEqual(emptyCode, 2, "empty files manifests must fail with exit 2, output: \(emptyOut)")
+        XCTAssertTrue(emptyOut.contains("empty 'files'"), emptyOut)
+
+        // 9. Unsupported / mismatched manifest version is rejected with exit 2.
+        let v1 = try writeManifest("v1.json", version: 1, files: baseFiles, settings: baseSettings)
+        let v2 = try writeManifest("v2.json", version: 2, files: baseFiles, settings: baseSettings)
+        let (verCode, verOut) = try runComparator(v1, v2)
+        XCTAssertEqual(verCode, 2, "version mismatch must fail with exit 2, output: \(verOut)")
+        XCTAssertTrue(verOut.contains("version"), verOut)
+
+        let vBool = try writeRawManifest("vbool.json", json: rawManifestJSON(settingsJSON: "{}", versionJSON: "true"))
+        let (vBoolCode, vBoolOut) = try runComparator(v1, vBool)
+        XCTAssertEqual(vBoolCode, 2, "boolean version must fail with exit 2, output: \(vBoolOut)")
+        XCTAssertTrue(vBoolOut.contains("version"), vBoolOut)
     }
 }

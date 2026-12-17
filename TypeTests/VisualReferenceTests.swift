@@ -4,8 +4,9 @@ import AppKit
 @testable import TypeApp
 
 /// Deterministic reference screenshots and strict pixel-comparison checks for Type's main screens
-/// (standalone editor view and full `LibraryWindow` with sidebar + editor) across Light & Dark
-/// appearances and every `PaperTheme`.
+/// (standalone editor view and library snapshot hosting the real `LibrarySidebar` + `EditorPane`
+/// side-by-side; split view, toolbar, and Liquid Glass window chrome are checked separately)
+/// across Light & Dark appearances and every `PaperTheme`.
 ///
 /// - Normal `xcodebuild test` always runs `testVisualComparatorSelfTest` (fast, temp dir only),
 ///   proving identical renders pass and both 1-pixel edits and theme swaps fail the comparator.
@@ -19,7 +20,7 @@ final class VisualReferenceTests: XCTestCase {
     private var suites: [String] = []
 
     /// Strict channel tolerance (0...255). Verified at 0 (bit-exact) across repeat runs.
-    static let defaultMaxChannelTolerance = 0
+    nonisolated static let defaultMaxChannelTolerance = 0
 
     override func tearDown() {
         for dir in tempDirs { try? FileManager.default.removeItem(at: dir) }
@@ -295,20 +296,42 @@ final class VisualReferenceTests: XCTestCase {
         return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
     }
 
+    private static func pinnedEditorConfig(theme: PaperTheme) -> EditorConfig {
+        EditorConfig(
+            fontChoice: .serif,
+            customFontFamily: "Charter",
+            fontSize: 17,
+            lineHeight: 1.45,
+            paragraphSpacing: true,
+            textWidth: .medium,
+            direction: .natural,
+            caretColor: .theme,
+            hideCaret: true,
+            selectionColor: .theme,
+            selectionCustomHex: "#FF9F0A59",
+            focusMode: false,
+            focusOpacity: 0.25,
+            typewriterScrolling: false,
+            smartQuotes: false,
+            smartDashes: false,
+            smartEllipses: false,
+            smartArrows: false,
+            autoCapitalize: false,
+            continueLists: true,
+            typingSounds: false,
+            commentTint: .green,
+            smoothTyping: false,
+            theme: theme,
+            headingFamily: "",
+            codeFamily: "",
+            bodyWeight: .regular,
+            fontCatalogueVersion: 0
+        )
+    }
+
     private func renderEditor(theme: PaperTheme, dark: Bool) throws -> Data {
         Motion.overrideReduced = true
-        var config = AppSettings.shared.editorConfig
-        config.theme = theme
-        config.fontChoice = .serif
-        config.fontSize = 17
-        config.lineHeight = 1.45
-        config.paragraphSpacing = true
-        config.textWidth = .medium
-        config.focusMode = false
-        config.typewriterScrolling = false
-        config.hideCaret = true
-        config.smoothTyping = false
-        config.typingSounds = false
+        let config = Self.pinnedEditorConfig(theme: theme)
 
         let controller = EditorController()
         let size = CGSize(width: 820, height: 960)
@@ -349,11 +372,133 @@ final class VisualReferenceTests: XCTestCase {
         let pinnedPage: URL
     }
 
-    /// Sets up an isolated temporary library for rendering `LibraryWindow`.
+    private struct SavedAppSettings {
+        let theme: PaperTheme
+        let appearance: AppearanceChoice
+        let autoHideChrome: Bool
+        let fontChoice: FontChoice
+        let customFontFamily: String
+        let headingFontFamily: String
+        let codeFontFamily: String
+        let bodyWeight: BodyWeight
+        let fontSize: Double
+        let zoom: Double
+        let lineHeight: Double
+        let paragraphSpacing: Bool
+        let textWidth: TextWidth
+        let direction: WritingDirection
+        let caretColor: CaretColor
+        let hideCaret: Bool
+        let selectionColor: SelectionColor
+        let selectionCustomHex: String
+        let smoothTyping: Bool
+        let commentTint: CommentTint
+        let focusMode: Bool
+        let focusOpacity: Double
+        let typewriterScrolling: Bool
+        let smartQuotes: Bool
+        let smartDashes: Bool
+        let smartEllipses: Bool
+        let smartArrows: Bool
+        let autoCapitalize: Bool
+        let continueLists: Bool
+        let typingSounds: Bool
+        let pageSort: PageSort
+        let notebookOrder: [String]
+        let showStats: Bool
+        let showCharacters: Bool
+        let countSpaces: Bool
+        let showReadingTime: Bool
+        let wordsPerMinute: Double
+        let fontNotice: (name: String, id: Int)?
+
+        init(from settings: AppSettings) {
+            theme = settings.theme
+            appearance = settings.appearance
+            autoHideChrome = settings.autoHideChrome
+            fontChoice = settings.fontChoice
+            customFontFamily = settings.customFontFamily
+            headingFontFamily = settings.headingFontFamily
+            codeFontFamily = settings.codeFontFamily
+            bodyWeight = settings.bodyWeight
+            fontSize = settings.fontSize
+            zoom = settings.zoom
+            lineHeight = settings.lineHeight
+            paragraphSpacing = settings.paragraphSpacing
+            textWidth = settings.textWidth
+            direction = settings.direction
+            caretColor = settings.caretColor
+            hideCaret = settings.hideCaret
+            selectionColor = settings.selectionColor
+            selectionCustomHex = settings.selectionCustomHex
+            smoothTyping = settings.smoothTyping
+            commentTint = settings.commentTint
+            focusMode = settings.focusMode
+            focusOpacity = settings.focusOpacity
+            typewriterScrolling = settings.typewriterScrolling
+            smartQuotes = settings.smartQuotes
+            smartDashes = settings.smartDashes
+            smartEllipses = settings.smartEllipses
+            smartArrows = settings.smartArrows
+            autoCapitalize = settings.autoCapitalize
+            continueLists = settings.continueLists
+            typingSounds = settings.typingSounds
+            pageSort = settings.pageSort
+            notebookOrder = settings.notebookOrder
+            showStats = settings.showStats
+            showCharacters = settings.showCharacters
+            countSpaces = settings.countSpaces
+            showReadingTime = settings.showReadingTime
+            wordsPerMinute = settings.wordsPerMinute
+            fontNotice = settings.fontNotice
+        }
+
+        func restore(to settings: AppSettings) {
+            settings.theme = theme
+            settings.appearance = appearance
+            settings.autoHideChrome = autoHideChrome
+            settings.fontChoice = fontChoice
+            settings.customFontFamily = customFontFamily
+            settings.headingFontFamily = headingFontFamily
+            settings.codeFontFamily = codeFontFamily
+            settings.bodyWeight = bodyWeight
+            settings.fontSize = fontSize
+            settings.zoom = zoom
+            settings.lineHeight = lineHeight
+            settings.paragraphSpacing = paragraphSpacing
+            settings.textWidth = textWidth
+            settings.direction = direction
+            settings.caretColor = caretColor
+            settings.hideCaret = hideCaret
+            settings.selectionColor = selectionColor
+            settings.selectionCustomHex = selectionCustomHex
+            settings.smoothTyping = smoothTyping
+            settings.commentTint = commentTint
+            settings.focusMode = focusMode
+            settings.focusOpacity = focusOpacity
+            settings.typewriterScrolling = typewriterScrolling
+            settings.smartQuotes = smartQuotes
+            settings.smartDashes = smartDashes
+            settings.smartEllipses = smartEllipses
+            settings.smartArrows = smartArrows
+            settings.autoCapitalize = autoCapitalize
+            settings.continueLists = continueLists
+            settings.typingSounds = typingSounds
+            settings.pageSort = pageSort
+            settings.notebookOrder = notebookOrder
+            settings.showStats = showStats
+            settings.showCharacters = showCharacters
+            settings.countSpaces = countSpaces
+            settings.showReadingTime = showReadingTime
+            settings.wordsPerMinute = wordsPerMinute
+            settings.fontNotice = fontNotice
+        }
+    }
+
+    /// Sets up an isolated temporary library for rendering `LibraryScreenHost`.
     /// Note: `PageArrangement.shared` skips `UserDefaults.standard` when `AppSettings.isTestHost`
     /// is true, so pinning pages here never writes to `com.ajm.type`. `PageTags.shared` lacks that
-    /// guard, so we intentionally do NOT mutate `PageTags.shared` (keeping `com.ajm.type` untouched)
-    /// and render tag components in their own pure SwiftUI preview strip instead.
+    /// guard, so we intentionally do NOT mutate `PageTags.shared` (keeping `com.ajm.type` untouched).
     private func withVisualLibrary<T>(_ body: (VisualLibraryContext) throws -> T) throws -> T {
         let lib = LibraryStore.shared
         XCTAssertFalse(lib.rootURL.path.contains("/Documents/"), "never touch the real library")
@@ -364,65 +509,89 @@ final class VisualReferenceTests: XCTestCase {
         suites.append(suite)
         let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
 
+        let alpha = root.appendingPathComponent("Alpha", isDirectory: true).standardizedFileURL
+        let beta = root.appendingPathComponent("Beta", isDirectory: true).standardizedFileURL
+        let archive = root.appendingPathComponent("Archive", isDirectory: true).standardizedFileURL
+        let pinnedPage = alpha.appendingPathComponent("Pinned Summary.md").standardizedFileURL
+        let openPage = alpha.appendingPathComponent("Field Notes.md").standardizedFileURL
+        let thirdPage = alpha.appendingPathComponent("Reading Queue.md").standardizedFileURL
+        let betaPage = beta.appendingPathComponent("Roadmap.md").standardizedFileURL
+        let archivePage = archive.appendingPathComponent("Changelog.md").standardizedFileURL
+
         let savedRoot = lib.rootURL
         let savedTags = lib.tags
+        let savedArrangement = lib.arrangement
         let savedTrash = lib.trash
         let savedGoalDefaults = GoalStore.defaults
         let settings = AppSettings.shared
-        let savedSettings = (
-            settings.theme,
-            settings.appearance,
-            settings.fontChoice,
-            settings.fontSize,
-            settings.zoom,
-            settings.lineHeight,
-            settings.paragraphSpacing,
-            settings.textWidth,
-            settings.focusMode,
-            settings.typewriterScrolling,
-            settings.hideCaret,
-            settings.autoHideChrome,
-            settings.showStats,
-            settings.smoothTyping,
-            settings.typingSounds,
-            settings.pageSort,
-            settings.notebookOrder
-        )
+        let savedSettings = SavedAppSettings(from: settings)
+
+        // Register teardown BEFORE mutating any globals or writing fixtures so an early throw
+        // can never leak state. Restore the root and settle open windows BEFORE restoring
+        // `GoalStore.defaults` / `lib.tags` / `lib.arrangement` / `lib.trash`.
+        defer {
+            lib.saveAll()
+            PageArrangement.shared.setPinned(false, pinnedPage)
+            PageArrangement.shared.forgetNotebook(alpha)
+            PageArrangement.shared.forgetNotebook(beta)
+            PageArrangement.shared.forgetNotebook(archive)
+            lib.setRoot(savedRoot)
+            savedSettings.restore(to: settings)
+            spin(0.3)
+            GoalStore.defaults = savedGoalDefaults
+            lib.tags = savedTags
+            lib.arrangement = savedArrangement
+            lib.trash = savedTrash
+            Motion.overrideReduced = nil
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
 
         Motion.overrideReduced = true
+        settings.autoHideChrome = false
         settings.fontChoice = .serif
+        settings.customFontFamily = "Charter"
+        settings.headingFontFamily = ""
+        settings.codeFontFamily = ""
+        settings.bodyWeight = .regular
         settings.fontSize = 17
         settings.zoom = 1.0
         settings.lineHeight = 1.45
         settings.paragraphSpacing = true
         settings.textWidth = .medium
-        settings.focusMode = false
-        settings.typewriterScrolling = false
+        settings.direction = .natural
+        settings.caretColor = .theme
         settings.hideCaret = true
-        settings.autoHideChrome = false
-        settings.showStats = false
+        settings.selectionColor = .theme
+        settings.selectionCustomHex = "#FF9F0A59"
         settings.smoothTyping = false
+        settings.commentTint = .green
+        settings.focusMode = false
+        settings.focusOpacity = 0.25
+        settings.typewriterScrolling = false
+        settings.smartQuotes = false
+        settings.smartDashes = false
+        settings.smartEllipses = false
+        settings.smartArrows = false
+        settings.autoCapitalize = false
+        settings.continueLists = true
         settings.typingSounds = false
         settings.pageSort = .name
         settings.notebookOrder = ["Alpha", "Beta", "Archive"]
+        settings.showStats = false
+        settings.showCharacters = true
+        settings.countSpaces = false
+        settings.showReadingTime = true
+        settings.wordsPerMinute = 270
+        settings.fontNotice = nil
 
         lib.tags = PageTags(defaults: isolatedDefaults)
         lib.trash = { try FileManager.default.removeItem(at: $0); return nil }
         GoalStore.defaults = isolatedDefaults
 
         let fm = FileManager.default
-        let alpha = root.appendingPathComponent("Alpha", isDirectory: true).standardizedFileURL
-        let beta = root.appendingPathComponent("Beta", isDirectory: true).standardizedFileURL
-        let archive = root.appendingPathComponent("Archive", isDirectory: true).standardizedFileURL
         for dir in [alpha, beta, archive] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-
-        let pinnedPage = alpha.appendingPathComponent("Pinned Summary.md").standardizedFileURL
-        let openPage = alpha.appendingPathComponent("Field Notes.md").standardizedFileURL
-        let thirdPage = alpha.appendingPathComponent("Reading Queue.md").standardizedFileURL
-        let betaPage = beta.appendingPathComponent("Roadmap.md").standardizedFileURL
-        let archivePage = archive.appendingPathComponent("Changelog.md").standardizedFileURL
 
         let fixedDate = Date(timeIntervalSince1970: 1_750_000_000) // 2025-06-15, stable formatted date
         let files: [(URL, String)] = [
@@ -440,43 +609,13 @@ final class VisualReferenceTests: XCTestCase {
         lib.setRoot(root)
         PageArrangement.shared.setPinned(true, pinnedPage)
 
-        defer {
-            PageArrangement.shared.setPinned(false, pinnedPage)
-            PageArrangement.shared.forgetNotebook(alpha)
-            PageArrangement.shared.forgetNotebook(beta)
-            PageArrangement.shared.forgetNotebook(archive)
-            lib.tags = savedTags
-            lib.trash = savedTrash
-            GoalStore.defaults = savedGoalDefaults
-            (
-                settings.theme,
-                settings.appearance,
-                settings.fontChoice,
-                settings.fontSize,
-                settings.zoom,
-                settings.lineHeight,
-                settings.paragraphSpacing,
-                settings.textWidth,
-                settings.focusMode,
-                settings.typewriterScrolling,
-                settings.hideCaret,
-                settings.autoHideChrome,
-                settings.showStats,
-                settings.smoothTyping,
-                settings.typingSounds,
-                settings.pageSort,
-                settings.notebookOrder
-            ) = savedSettings
-            lib.setRoot(savedRoot)
-            Motion.overrideReduced = nil
-        }
-
         return try body(VisualLibraryContext(root: root, alpha: alpha, openPage: openPage, pinnedPage: pinnedPage))
     }
 
-    /// Hosts the full library screen (real `LibrarySidebar` + real `EditorPane` + `PageModel`)
+    /// Hosts the real `LibrarySidebar` + `EditorPane` (with `PageModel`) side-by-side
     /// with a deterministic theme backdrop so macOS Liquid Glass / `NavigationSplitView` never
     /// samples behind-the-window desktop pixels or drops subviews in `cacheDisplay`.
+    /// Split view, toolbar, and Liquid Glass window chrome are checked separately.
     private struct LibraryScreenHost: View {
         @ObservedObject var state: LibraryWindowState
         @ObservedObject var page: PageModel
@@ -621,7 +760,7 @@ final class VisualReferenceTests: XCTestCase {
         }
     }
 
-    /// Full theme x appearance reference matrix (`PaperTheme.allCases` x Light/Dark x Editor/LibraryWindow).
+    /// Full theme x appearance reference matrix (`PaperTheme.allCases` x Light/Dark x Editor/LibraryScreenHost).
     /// Set `TEST_RUNNER_TYPE_REFERENCE_DIR` to run (plus `TEST_RUNNER_TYPE_REFERENCE_RECORD=1` to record).
     func testReferenceScreenshotsAcrossAllThemesAndAppearances() throws {
         guard let dirPath = ProcessInfo.processInfo.environment["TYPE_REFERENCE_DIR"], !dirPath.isEmpty else {

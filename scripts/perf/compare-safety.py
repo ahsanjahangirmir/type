@@ -5,8 +5,9 @@ Usage:
     compare-safety.py <baseline_manifest.json> <candidate_manifest.json>
                       [--label-a BASELINE] [--label-b CANDIDATE]
 
-Exits 0 if and only if every relative file path, raw SHA-256 digest, and normalized
-settings key/value match identically. Exits non-zero with a clear diff on any mismatch.
+Exits 0 if and only if manifest schema version, every relative file path, directory path,
+raw SHA-256 digest, and normalized settings key/value match identically. Exits 1 on any
+content/settings/directory mismatch, and exits 2 on invalid/empty/unsupported manifests.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+
+EXPECTED_VERSION = 1
 
 
 def diff_values(path: str, a: Any, b: Any, out: list[str], label_a: str, label_b: str) -> None:
@@ -38,8 +41,10 @@ def diff_values(path: str, a: Any, b: Any, out: list[str], label_a: str, label_b
         return
 
     if isinstance(a, list):
-        if a != b:
-            out.append(f"  {path}: list mismatch\n    {label_a}: {a!r}\n    {label_b}: {b!r}")
+        if len(a) != len(b):
+            out.append(f"  {path}: list length {len(a)} != {len(b)} ({label_a}={a!r}, {label_b}={b!r})")
+        for i, (x, y) in enumerate(zip(a, b)):
+            diff_values(f"{path}[{i}]", x, y, out, label_a, label_b)
         return
 
     if a != b:
@@ -56,8 +61,25 @@ def load_manifest(path: Path) -> dict[str, Any]:
 
     if not isinstance(data, dict):
         raise ValueError(f"manifest {path} must be a JSON object")
-    if not isinstance(data.get("files"), dict):
+
+    version = data.get("version")
+    if type(version) is not int or version != EXPECTED_VERSION:
+        raise ValueError(
+            f"manifest {path} has unsupported 'version' {version!r} (expected {EXPECTED_VERSION})"
+        )
+
+    files = data.get("files")
+    if not isinstance(files, dict):
         raise ValueError(f"manifest {path} missing 'files' object")
+    if len(files) == 0:
+        raise ValueError(f"manifest {path} has empty 'files' object")
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+        raise ValueError(f"manifest {path} 'files' must map string paths to string hashes")
+
+    directories = data.get("directories")
+    if not isinstance(directories, list) or not all(isinstance(d, str) for d in directories):
+        raise ValueError(f"manifest {path} missing 'directories' string array")
+
     if not isinstance(data.get("settings"), dict):
         raise ValueError(f"manifest {path} missing 'settings' object")
     return data
@@ -70,6 +92,13 @@ def compare_manifests(
     label_b: str = "candidate",
 ) -> list[str]:
     errors: list[str] = []
+
+    ver_a = manifest_a.get("version")
+    ver_b = manifest_b.get("version")
+    if type(ver_a) is not int or type(ver_b) is not int or ver_a != ver_b or ver_a != EXPECTED_VERSION:
+        errors.append(
+            f"Manifest version mismatch ({label_a}={ver_a!r}, {label_b}={ver_b!r}, expected={EXPECTED_VERSION})"
+        )
 
     files_a: dict[str, str] = manifest_a["files"]
     files_b: dict[str, str] = manifest_b["files"]
@@ -96,6 +125,21 @@ def compare_manifests(
             errors.append(f"  ~ {rel}")
             errors.append(f"      {label_a}: {files_a[rel]}")
             errors.append(f"      {label_b}: {files_b[rel]}")
+
+    dirs_a = set(manifest_a["directories"])
+    dirs_b = set(manifest_b["directories"])
+    missing_dirs = sorted(dirs_a - dirs_b)
+    extra_dirs = sorted(dirs_b - dirs_a)
+
+    if missing_dirs:
+        errors.append(f"Missing directories in {label_b} ({len(missing_dirs)}):")
+        for rel in missing_dirs:
+            errors.append(f"  - {rel}/")
+
+    if extra_dirs:
+        errors.append(f"Extra directories in {label_b} ({len(extra_dirs)}):")
+        for rel in extra_dirs:
+            errors.append(f"  + {rel}/")
 
     settings_diffs: list[str] = []
     diff_values("settings", manifest_a["settings"], manifest_b["settings"], settings_diffs, label_a, label_b)
@@ -131,8 +175,8 @@ def main(argv: list[str]) -> int:
         return 1
 
     print(
-        f"OK: {len(manifest_a['files'])} files and {len(manifest_a['settings'])} settings keys "
-        f"match identically ({args.label_a} == {args.label_b})."
+        f"OK: {len(manifest_a['files'])} files, {len(manifest_a['directories'])} directories, "
+        f"and {len(manifest_a['settings'])} settings keys match identically ({args.label_a} == {args.label_b})."
     )
     return 0
 
