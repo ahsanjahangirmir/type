@@ -4,6 +4,8 @@ import AppKit
 /// SwiftUI wrapper around `TypeTextView`.
 struct EditorTextView: NSViewRepresentable {
     @Binding var text: String
+    var page: PageModel? = nil
+    var revision: Int = 0
     var config: EditorConfig
     var controller: EditorController
     /// Folder that relative image paths resolve against.
@@ -103,6 +105,7 @@ struct EditorTextView: NSViewRepresentable {
         scroll.onFindBarChange = { [weak controller] visible in
             MainActor.assumeIsolated { controller?.findBarChanged(visible: visible) }
         }
+        page?.activeEditors.add(tv)
         context.coordinator.documentID = documentID
         context.coordinator.stateKey = resolvedStateKey
         controller.onRelocateViewState = { [weak coordinator] oldPath, newPath in
@@ -139,6 +142,7 @@ struct EditorTextView: NSViewRepresentable {
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         guard let tv = scroll.documentView as? TypeTextView else { return }
+        coordinator.parent.page?.activeEditors.remove(tv)
         coordinator.saveViewState(of: tv)
         guard coordinator.stateKey != nil else { return }
         let controller = coordinator.parent.controller
@@ -150,8 +154,12 @@ struct EditorTextView: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let coordinator = context.coordinator
-        coordinator.parent = self
         guard let tv = scroll.documentView as? TypeTextView else { return }
+        if coordinator.parent.page !== page {
+            coordinator.parent.page?.activeEditors.remove(tv)
+            page?.activeEditors.add(tv)
+        }
+        coordinator.parent = self
         if controller.textView !== tv { controller.textView = tv }
         let nextKey = resolvedStateKey
         if coordinator.documentID != documentID {
@@ -387,9 +395,13 @@ struct EditorTextView: NSViewRepresentable {
                 restyle(tv, range: clamped, delta: delta)
             }
             isEditing = true
-            parent.text = tv.string
-            isEditing = false
             let text = tv.string
+            if let page = parent.page {
+                MainActor.assumeIsolated { page.edited(text, by: tv) }
+            } else {
+                parent.text = text
+            }
+            isEditing = false
             Task { @MainActor in
                 self.parent.controller.scheduleAnalysis(text)
                 self.parent.controller.updateSlash()

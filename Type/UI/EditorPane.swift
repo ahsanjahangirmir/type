@@ -21,6 +21,8 @@ enum GoalStore {
 /// glass toolbar and the floating outline card. Shared by library pages and standalone documents.
 struct EditorPane: View {
     @Binding var text: String
+    var page: PageModel? = nil
+    var revision: Int = 0
     @ObservedObject var controller: EditorController
     let fileURL: URL?
     var undoManager: UndoManager? = nil
@@ -111,7 +113,7 @@ struct EditorPane: View {
 
     /// The text view and everything that floats over it, in its (top-left origin) coordinates.
     private var editor: some View {
-        EditorTextView(text: $text, config: settings.editorConfig, controller: controller,
+        EditorTextView(text: $text, page: page, revision: revision, config: settings.editorConfig, controller: controller,
                        baseURL: fileURL?.deletingLastPathComponent(), undoManager: undoManager,
                        documentID: documentID, stateKey: stateKey)
             // The page runs under the toolbar, as before: the toolbar floats over the text.

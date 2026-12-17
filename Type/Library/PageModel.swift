@@ -6,12 +6,34 @@ import AppKit
 @MainActor
 final class PageModel: ObservableObject, Identifiable {
     @Published private(set) var url: URL
-    @Published var text: String {
-        didSet {
-            guard !isLoading, text != oldValue else { return }
-            isDirty = true
-            scheduleSave()
-        }
+    private var storedText = ""
+    @Published private(set) var revision = 0
+    private(set) var heading: String?
+    // Membership follows the model through a rename. Weak entries cannot keep a window alive.
+    let activeEditors = NSHashTable<TypeTextView>.weakObjects()
+
+    var text: String {
+        get { storedText }
+        set { replaceText(newValue, localTyping: false) }
+    }
+
+    func edited(_ value: String, by editor: TypeTextView) {
+        let local = activeEditors.count == 1 && activeEditors.contains(editor)
+            && !undoManager.isUndoing && !undoManager.isRedoing
+        replaceText(value, localTyping: local)
+    }
+
+    private func replaceText(_ value: String, localTyping: Bool) {
+        let title = LibraryStore.firstHeading(in: value)
+        // A lone editor already has its keystrokes. Publish everything other views need,
+        // including a heading changed through an undoable rename in that editor.
+        if !localTyping || title != heading { revision &+= 1 }
+        let changed = localTyping || storedText != value
+        storedText = value
+        heading = title
+        guard !isLoading, changed else { return }
+        isDirty = true
+        scheduleSave()
     }
     let undoManager = UndoManager()
     private(set) var isDirty = false
@@ -31,8 +53,6 @@ final class PageModel: ObservableObject, Identifiable {
     }
 
     nonisolated var id: ObjectIdentifier { ObjectIdentifier(self) }
-    /// Text of the first heading (the page's name in the library).
-    var heading: String? { LibraryStore.firstHeading(in: text) }
     var title: String { heading ?? url.deletingPathExtension().lastPathComponent }
 
     /// The edit that gives the page the name `newTitle`: rewrites the first heading,
@@ -70,7 +90,6 @@ final class PageModel: ObservableObject, Identifiable {
 
     init(url: URL) {
         self.url = url
-        self.text = ""
         load()
     }
 

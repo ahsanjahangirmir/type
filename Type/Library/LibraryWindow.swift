@@ -280,7 +280,12 @@ final class LibraryWindowState: ObservableObject {
 struct LibraryWindow: View {
     @EnvironmentObject private var settings: AppSettings
     @ObservedObject private var library = LibraryStore.shared
-    @StateObject private var state = LibraryWindowState()
+    @StateObject private var state: LibraryWindowState
+
+    init(state: LibraryWindowState? = nil) {
+        _state = StateObject(wrappedValue: state ?? LibraryWindowState())
+    }
+
     @StateObject private var controller = EditorController()
     @SceneStorage("library.notebook") private var storedNotebook = ""
     @SceneStorage("library.page") private var storedPage = ""
@@ -388,7 +393,7 @@ private struct LibraryPageEditor: View {
     let newPage: () -> Void
 
     var body: some View {
-        EditorPane(text: $page.text, controller: controller, fileURL: page.url,
+        EditorPane(text: $page.text, page: page, revision: page.revision, controller: controller, fileURL: page.url,
                    undoManager: page.undoManager, documentID: ObjectIdentifier(page),
                    stateKey: AnyHashable(page.url.standardizedFileURL),
                    inLibrary: true, showOutline: $showOutline, onNewPage: newPage)
