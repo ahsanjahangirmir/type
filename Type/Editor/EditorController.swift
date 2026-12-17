@@ -236,6 +236,8 @@ final class EditorController: ObservableObject {
     var viewStates: [AnyHashable: EditorViewState] = [:]
     /// Notified when a page or notebook moves so the active editor's `stateKey` follows it.
     var onRelocateViewState: ((_ oldPath: String, _ newPath: String) -> Void)?
+    /// Notified when a page or notebook is forgotten so an open editor will not re-save its state.
+    var onForgetViewState: ((String) -> Void)?
 
     /// Moves saved view state (for a page or every page in a notebook) when its path changes.
     func relocateViewState(from old: URL, to new: URL) {
@@ -255,6 +257,7 @@ final class EditorController: ObservableObject {
     /// Drops saved view state for a page (or every page in a notebook) at `url`.
     func forgetViewState(for url: URL) {
         let target = url.standardizedFileURL.path
+        onForgetViewState?(target)
         for key in Array(viewStates.keys) {
             guard let u = key.base as? URL else { continue }
             let path = u.standardizedFileURL.path

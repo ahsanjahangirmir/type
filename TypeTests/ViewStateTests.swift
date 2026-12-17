@@ -743,4 +743,180 @@ final class ViewStateTests: XCTestCase {
         XCTAssertTrue(controller.finishDiagram(code: savedDraft), "Done must write the restored draft into its own page")
         XCTAssertTrue(controller.textView?.string.contains(savedDraft) == true)
     }
+
+    // MARK: 5. Rapid rebuilds, external deletion, and queued trash+new edge cases
+
+    private func startDiagramDraft(_ controller: EditorController, tag: String) {
+        let len = ((controller.textView?.string ?? "") as NSString).length
+        controller.newDiagram(at: len, code: "graph TD; \(tag)-->X")
+        controller.diagramDraft = "graph TD; \(tag)DRAFT-->X"
+        spin(0.1)
+    }
+
+    /// Pumps `steps` through AppKit's event queue on the main run loop at `interval` spacing.
+    private func pumpEvents(interval: TimeInterval, steps: [() -> Void]) {
+        var done = 0
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .applicationDefined) { event in
+            let idx = event.data1 - 9000
+            if idx >= 0 && idx < steps.count {
+                steps[idx]()
+                done += 1
+                return nil
+            }
+            return event
+        }
+        let count = steps.count
+        DispatchQueue.global(qos: .userInteractive).async {
+            for i in 0..<count {
+                if let event = NSEvent.otherEvent(
+                    with: .applicationDefined, location: .zero, modifierFlags: [],
+                    timestamp: 0, windowNumber: 0, context: nil, subtype: 0,
+                    data1: 9000 + i, data2: 0
+                ) {
+                    NSApp.postEvent(event, atStart: false)
+                }
+                if interval > 0 { Thread.sleep(forTimeInterval: interval) }
+            }
+        }
+        let deadline = Date().addingTimeInterval(interval * Double(count) + 0.6)
+        while Date() < deadline || done < count {
+            if let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.02),
+                                           inMode: .default, dequeue: true) {
+                NSApp.sendEvent(event)
+            }
+        }
+        if let monitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    /// Rapidly switching through `nil` (e.g. `nil -> F1 -> F2` before `makeNSView`'s deferred restore runs)
+    /// must not overwrite F1's parked diagram draft or caret with an un-restored editor state.
+    func testRapidSwitchThroughNilPreservesParkedDiagramDrafts() throws {
+        let lib = LibraryStore.shared
+        let sequences: [([Int], String)] = [
+            ([-1, 1, 2], "nil->F1->F2"),
+            ([-1, 1, -1], "nil->F1->nil"),
+            ([-1, 1, -1, 2], "nil->F1->nil->F2"),
+        ]
+        for (seq, label) in sequences {
+            for interval in [0.0, 0.01, 0.05] {
+                let nb = try makeNotebook(prefix: "00-VS-R2-Nil")
+                var pages: [URL] = []
+                for i in 0..<3 {
+                    pages.append(try lib.createPage(in: nb, title: "F\(i)", text: "# F\(i)\n\nwords here\n"))
+                }
+                let before = pages.map(readFile)
+                let (state, controller) = try openWindow(notebook: nb, page: pages[2])
+                for i in [2, 1, 0] {
+                    switchTo(pages[i], state: state, controller: controller, wait: 0.15)
+                    startDiagramDraft(controller, tag: "F\(i)")
+                    controller.textView?.setSelectedRange(NSRange(location: 8, length: 0))
+                }
+
+                pumpEvents(interval: interval, steps: seq.map { k in { state.page = k < 0 ? nil : pages[k] } })
+                state.page = nil
+                spin(0.3)
+
+                for i in 0..<3 {
+                    switchTo(pages[i], state: state, controller: controller, wait: 0.2)
+                    XCTAssertEqual(controller.diagramEditor?.draft, "graph TD; F\(i)DRAFT-->X",
+                                   "\(label) @ \(interval)s: F\(i) lost or corrupted its parked diagram draft")
+                    XCTAssertEqual(controller.diagramDraft, "graph TD; F\(i)DRAFT-->X",
+                                   "\(label) @ \(interval)s: F\(i) diagramDraft mismatch")
+                    XCTAssertEqual(controller.textView?.selectedRange().location, 8,
+                                   "\(label) @ \(interval)s: F\(i) lost its saved caret")
+                }
+                lib.saveAll()
+                XCTAssertEqual(pages.map(readFile), before,
+                               "\(label) @ \(interval)s: parked drafts must never write to disk")
+                let w = windows.removeLast()
+                w.contentView = nil
+                w.close()
+            }
+        }
+    }
+
+    /// Canceling a previously parked diagram editor and then removing the file externally while open
+    /// must clear the stale cached view state on leave so a new file at that path starts clean.
+    func testExternalRemovalAfterCancelingDiagramClearsStaleViewState() throws {
+        let lib = LibraryStore.shared
+        let nb = try makeNotebook(prefix: "00-VS-R2-Ext")
+        let a = try lib.createPage(in: nb, title: "A", text: "# A\n\nwords\n")
+        let b = try lib.createPage(in: nb, title: "B", text: "# B\n\nwords\n")
+        let (state, controller) = try openWindow(notebook: nb, page: a)
+
+        startDiagramDraft(controller, tag: "STALE")
+        switchTo(b, state: state, controller: controller, wait: 0.2)
+        XCTAssertNotNil(controller.viewStates[AnyHashable(a.standardizedFileURL)]?.diagramEditor,
+                        "precondition: parked diagram state cached for A")
+
+        switchTo(a, state: state, controller: controller, wait: 0.2)
+        XCTAssertNotNil(controller.diagramEditor, "precondition: diagram editor reopened on A")
+        controller.cancelDiagram()
+        spin(0.2)
+        XCTAssertNil(controller.diagramEditor, "precondition: user canceled diagram draft")
+
+        // File removed externally while still open, then user switches away.
+        try FileManager.default.removeItem(at: a)
+        lib.refresh()
+        spin(0.15)
+        switchTo(b, state: state, controller: controller, wait: 0.2)
+        XCTAssertNil(controller.viewStates[AnyHashable(a.standardizedFileURL)],
+                     "leaving an externally deleted page must drop its stale cached view state")
+
+        // New outside file created at the same path must not resurrect the canceled draft.
+        let fresh = "# A\n\nfresh words\n"
+        try Data(fresh.utf8).write(to: a)
+        lib.refresh()
+        switchTo(a, state: state, controller: controller, wait: 0.25)
+        XCTAssertNil(controller.diagramEditor, "fresh file at removed path must not reopen canceled diagram draft")
+        XCTAssertEqual(readFile(a), fresh)
+    }
+
+    /// Rapidly trashing an open `Untitled.md` and creating a new page at the exact same path
+    /// (same tick, one run-loop pass, or queued events) must never re-save or restore the trashed draft.
+    func testQueuedTrashThenNewPageAtSamePathDoesNotLeakTrashedDraft() throws {
+        let lib = LibraryStore.shared
+        let cases: [(String, (@escaping () -> Void, @escaping () -> Void) -> Void)] = [
+            ("sameTick", { trash, create in trash(); create() }),
+            ("oneRunLoopPass", { trash, create in
+                trash()
+                RunLoop.main.run(mode: .default, before: Date())
+                create()
+            }),
+            ("queuedEvents", { trash, create in
+                self.pumpEvents(interval: 0.0, steps: [trash, create])
+            }),
+            ("spacedEvents", { trash, create in
+                self.pumpEvents(interval: 0.01, steps: [trash, create])
+            }),
+        ]
+
+        for (label, run) in cases {
+            let nb = try makeNotebook(prefix: "00-VS-R2-TN")
+            let other = try lib.createPage(in: nb, title: "Other", text: pageBody("Other"))
+            let untitled = try lib.createPage(in: nb, title: "Untitled", text: "# \n\n- item\n    - child\n\nend\n")
+            let (state, controller) = try openWindow(notebook: nb, page: untitled)
+            startDiagramDraft(controller, tag: "TRASHED")
+            let undoManager = UndoManager()
+
+            run(
+                { state.trashPage(untitled, selecting: other, undoManager: undoManager) },
+                { state.newPage() }
+            )
+            spin(0.5)
+
+            XCTAssertEqual(state.page?.standardizedFileURL, untitled.standardizedFileURL,
+                           "\(label): precondition — newPage reuses Untitled.md path")
+            XCTAssertNil(controller.diagramEditor,
+                         "\(label): new page at trashed path must not inherit trashed diagram editor")
+            XCTAssertNil(controller.diagramDraft,
+                         "\(label): new page at trashed path must not inherit trashed diagram draft")
+            lib.saveAll()
+            XCTAssertFalse(readFile(untitled).contains("TRASHED"),
+                           "\(label): trashed draft must never leak into new Untitled.md")
+            let w = windows.removeLast()
+            w.contentView = nil
+            w.close()
+        }
+    }
 }

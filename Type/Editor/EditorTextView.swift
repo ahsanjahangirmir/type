@@ -108,9 +108,15 @@ struct EditorTextView: NSViewRepresentable {
         controller.onRelocateViewState = { [weak coordinator] oldPath, newPath in
             coordinator?.relocateStateKey(fromPath: oldPath, toPath: newPath)
         }
+        controller.onForgetViewState = { [weak coordinator] path in
+            guard let url = coordinator?.stateKey?.base as? URL else { return }
+            let current = url.standardizedFileURL.path
+            if current == path || current.hasPrefix(path + "/") { coordinator?.forgotten = true }
+        }
         context.coordinator.load(text, into: tv)
         context.coordinator.placeCaretForNewDocument(tv)
         if let key = resolvedStateKey {
+            context.coordinator.awaitingRestore = true
             let staleDiagramID = controller.diagramEditor?.id
             // Rebuilt editor (e.g. after hiding the lists): put the caret and scroll back.
             DispatchQueue.main.async { [weak tv] in
@@ -118,6 +124,7 @@ struct EditorTextView: NSViewRepresentable {
                 if let staleDiagramID, controller.diagramEditor?.id == staleDiagramID {
                     controller.parkDiagramEditor()
                 }
+                context.coordinator.awaitingRestore = false
                 context.coordinator.restoreViewState(for: context.coordinator.stateKey ?? key, in: tv)
                 controller.documentLoaded()
             }
@@ -189,6 +196,8 @@ struct EditorTextView: NSViewRepresentable {
 
         var documentID: AnyHashable?
         var stateKey: AnyHashable?
+        var awaitingRestore = false
+        var forgotten = false
 
         private var viewStates: [AnyHashable: EditorViewState] {
             get { MainActor.assumeIsolated { parent.controller.viewStates } }
@@ -209,8 +218,11 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         func saveViewState(of tv: TypeTextView) {
-            guard let key = stateKey, let clip = tv.enclosingScrollView?.contentView else { return }
-            if let url = key.base as? URL, !FileManager.default.fileExists(atPath: url.path) { return }
+            guard !awaitingRestore, !forgotten, let key = stateKey, let clip = tv.enclosingScrollView?.contentView else { return }
+            if let url = key.base as? URL, !FileManager.default.fileExists(atPath: url.path) {
+                viewStates[key] = nil
+                return
+            }
             viewStates[key] = MainActor.assumeIsolated {
                 EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: tv.outlining.state,
                                 boards: tv.boardMemory, diagramEditor: parent.controller.diagramEditorToPark)
@@ -248,6 +260,8 @@ struct EditorTextView: NSViewRepresentable {
             MainActor.assumeIsolated { parent.controller.parkDiagramEditor() }
             documentID = id
             stateKey = nextKey
+            awaitingRestore = false
+            forgotten = false
             tv.breakUndoCoalescing()
             MainActor.assumeIsolated {
                 parent.controller.cancelSlash()
