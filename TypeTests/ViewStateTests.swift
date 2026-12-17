@@ -539,4 +539,208 @@ final class ViewStateTests: XCTestCase {
         spin(0.25)
         XCTAssertNotNil(tv.outlining.zoom, "Back keeps page A's zoom")
     }
+
+    // MARK: 4. Trashed paths and empty-selection dismantle (B1, B2)
+
+    /// Trashing an open page must not re-save its folds, caret, or parked diagram editor under the
+    /// deleted path when SwiftUI switches away, and duplicating or creating an outside file at that
+    /// path must start completely clean with no leaked draft.
+    func testTrashedPageStateDoesNotLeakToReusedPath() throws {
+        let lib = LibraryStore.shared
+        let nb = try makeNotebook(prefix: "00-VS-B1")
+        let alpha = try lib.createPage(in: nb, title: "Alpha", text: pageBody("Alpha"))
+        let bravo = try lib.createPage(in: nb, title: "Bravo", text: pageBody("Bravo"))
+        let (state, controller) = try openWindow(notebook: nb, page: bravo)
+        let undoManager = UndoManager()
+
+        // 1. Duplicate Alpha -> open copy -> fold + start unfinished diagram -> trash copy (switching to Bravo).
+        let copy1 = try lib.duplicatePage(alpha)
+        switchTo(copy1, state: state, controller: controller, wait: 0.2)
+        var tv = try XCTUnwrap(controller.textView)
+        var ns = tv.string as NSString
+        tv.fold(ns.range(of: "- item").location, animated: false)
+        tv.setSelectedRange(NSRange(location: ns.range(of: "end").location, length: 0))
+        controller.newDiagram(at: ns.length, code: "graph TD; TRASHED-->LEAK")
+        controller.diagramDraft = "graph TD; TRASHED_DRAFT-->LEAK"
+        spin(0.15)
+        XCTAssertFalse(tv.outlining.folds.isEmpty, "precondition: fold applied on copy")
+        XCTAssertNotNil(controller.diagramEditor, "precondition: diagram editor open on copy")
+
+        state.trashPage(copy1, selecting: bravo, undoManager: undoManager)
+        spin(until: {
+            state.model?.url.standardizedFileURL == bravo.standardizedFileURL
+                && controller.textView?.string == state.model?.text
+        }, timeout: 2.0)
+        spin(0.2)
+        XCTAssertNil(controller.viewStates[AnyHashable(copy1.standardizedFileURL)],
+                     "trashing an open page must not re-save view state under the deleted path")
+        XCTAssertNil(controller.diagramEditor, "diagram editor must close when switching away from trashed copy")
+
+        // Duplicate Alpha again: reuses the trashed path and must start completely clean.
+        let copy2 = try lib.duplicatePage(alpha)
+        XCTAssertEqual(copy2.standardizedFileURL, copy1.standardizedFileURL, "precondition: second duplicate reuses trashed path")
+        let copy2Before = readFile(copy2)
+        switchTo(copy2, state: state, controller: controller, wait: 0.2)
+        tv = try XCTUnwrap(controller.textView)
+        XCTAssertTrue(tv.outlining.folds.isEmpty, "new duplicate at trashed path must not inherit folds")
+        XCTAssertLessThanOrEqual(tv.selectedRange().location, 2, "new duplicate at trashed path must open at the top")
+        XCTAssertNil(controller.diagramEditor, "new duplicate at trashed path must not reopen trashed diagram editor")
+        if controller.diagramEditor != nil {
+            _ = controller.finishDiagram(code: controller.diagramDraft ?? "graph TD; LEAK-->BAD")
+            spin(0.15)
+            lib.saveAll()
+        }
+        XCTAssertEqual(readFile(copy2), copy2Before, "trashed diagram draft must never leak into new duplicate")
+
+        // 2. Outside file placed at a trashed path must also start completely clean.
+        ns = tv.string as NSString
+        tv.fold(ns.range(of: "- item").location, animated: false)
+        tv.setSelectedRange(NSRange(location: ns.range(of: "end").location, length: 0))
+        controller.newDiagram(at: ns.length, code: "graph TD; OUTSIDE-->LEAK")
+        controller.diagramDraft = "graph TD; OUTSIDE_DRAFT-->LEAK"
+        spin(0.15)
+
+        state.trashPage(copy2, selecting: bravo, undoManager: undoManager)
+        spin(until: {
+            state.model?.url.standardizedFileURL == bravo.standardizedFileURL
+                && controller.textView?.string == state.model?.text
+        }, timeout: 2.0)
+        spin(0.2)
+        XCTAssertNil(controller.viewStates[AnyHashable(copy2.standardizedFileURL)],
+                     "deleted path must remain absent from viewStates")
+
+        let outsideText = pageBody("Alpha copy")
+        try Data(outsideText.utf8).write(to: copy2)
+        lib.refresh()
+        switchTo(copy2, state: state, controller: controller, wait: 0.2)
+        tv = try XCTUnwrap(controller.textView)
+        XCTAssertTrue(tv.outlining.folds.isEmpty, "outside file at trashed path must not inherit folds")
+        XCTAssertLessThanOrEqual(tv.selectedRange().location, 2, "outside file at trashed path must open at the top")
+        XCTAssertNil(controller.diagramEditor, "outside file at trashed path must not inherit diagram editor")
+        XCTAssertEqual(readFile(copy2), outsideText, "no draft may leak into outside file at trashed path")
+
+        // 3. Path removed externally while view state was already parked, then reused by duplicatePage.
+        ns = tv.string as NSString
+        tv.fold(ns.range(of: "- item").location, animated: false)
+        controller.newDiagram(at: ns.length, code: "graph TD; EXT-->LEAK")
+        controller.diagramDraft = "graph TD; EXT_DRAFT-->LEAK"
+        spin(0.15)
+        switchTo(bravo, state: state, controller: controller, wait: 0.2)
+        XCTAssertNotNil(controller.viewStates[AnyHashable(copy2.standardizedFileURL)], "precondition: parked state exists")
+        try FileManager.default.removeItem(at: copy2)
+        let copy3 = try lib.duplicatePage(alpha)
+        XCTAssertEqual(copy3.standardizedFileURL, copy2.standardizedFileURL)
+        let copy3Before = readFile(copy3)
+        switchTo(copy3, state: state, controller: controller, wait: 0.2)
+        tv = try XCTUnwrap(controller.textView)
+        XCTAssertTrue(tv.outlining.folds.isEmpty, "duplicatePage must clear any prior view state at destination")
+        XCTAssertNil(controller.diagramEditor, "duplicatePage must not reopen prior parked diagram editor")
+        XCTAssertEqual(readFile(copy3), copy3Before, "no prior draft may leak into duplicatePage output")
+    }
+
+    /// Deleting the last open page (or its whole notebook) dismantles the editor and must park any
+    /// open diagram editor so it never stays open on the next page; meanwhile, deselecting to `nil`
+    /// without deleting and returning to the same page must still restore its parked diagram draft.
+    func testDeletingLastPageOrNotebookParksDiagramEditorAndNilPreservesDraft() throws {
+        let lib = LibraryStore.shared
+        let nb1 = try makeNotebook(prefix: "00-VS-B2-One")
+        let nb2 = try makeNotebook(prefix: "01-VS-B2-Two")
+        let nb3 = try makeNotebook(prefix: "02-VS-B2-Three")
+        let only1 = try lib.createPage(in: nb1, title: "Only1", text: "# Only1\n\nfirst notebook\n")
+        let other2 = try lib.createPage(in: nb2, title: "Other2", text: "# Other2\n\nsecond notebook\n")
+        let only3 = try lib.createPage(in: nb3, title: "Only3", text: "# Only3\n\nthird notebook\n")
+        let (state, controller) = try openWindow(notebook: nb1, page: only1)
+
+        // (a) Delete the only page in nb1 -> open a new page in the same notebook.
+        var tv = try XCTUnwrap(controller.textView)
+        controller.newDiagram(at: (tv.string as NSString).length, code: "graph TD; ONLY1-->LEAK")
+        controller.diagramDraft = "graph TD; ONLY1_DRAFT-->LEAK"
+        spin(0.15)
+        XCTAssertNotNil(controller.diagramEditor, "precondition: diagram editor open on only page")
+
+        state.deletePage(only1)
+        XCTAssertNil(state.page, "precondition: no page remains open")
+        spin(0.3)
+        XCTAssertNil(controller.diagramEditor, "dismantling editor after deleting last page must park diagram editor")
+        XCTAssertNil(controller.diagramDraft)
+
+        let freshSame = try lib.createPage(in: nb1, title: "FreshSame", text: "# FreshSame\n\nbrand new\n")
+        let freshSameBefore = readFile(freshSame)
+        switchTo(freshSame, state: state, controller: controller, wait: 0.25)
+        XCTAssertNil(controller.diagramEditor, "(a) new page in same notebook must not inherit deleted page's diagram editor")
+        if controller.diagramEditor != nil {
+            _ = controller.finishDiagram(code: controller.diagramDraft ?? "graph TD; LEAK-->A")
+            spin(0.15)
+            lib.saveAll()
+        }
+        XCTAssertEqual(readFile(freshSame), freshSameBefore, "(a) no draft may leak into new page in same notebook")
+
+        // (b) Delete the only page in nb1 -> open a page in another notebook (nb2).
+        tv = try XCTUnwrap(controller.textView)
+        controller.newDiagram(at: (tv.string as NSString).length, code: "graph TD; CROSS-->LEAK")
+        controller.diagramDraft = "graph TD; CROSS_DRAFT-->LEAK"
+        spin(0.15)
+        XCTAssertNotNil(controller.diagramEditor)
+
+        state.deletePage(freshSame)
+        XCTAssertNil(state.page)
+        spin(0.3)
+        XCTAssertNil(controller.diagramEditor, "dismantling editor must park diagram editor before switching notebooks")
+
+        let other2Before = readFile(other2)
+        state.notebook = nb2
+        switchTo(other2, state: state, controller: controller, wait: 0.25)
+        XCTAssertNil(controller.diagramEditor, "(b) page in another notebook must not inherit deleted page's diagram editor")
+        if controller.diagramEditor != nil {
+            _ = controller.finishDiagram(code: controller.diagramDraft ?? "graph TD; LEAK-->B")
+            spin(0.15)
+            lib.saveAll()
+        }
+        XCTAssertEqual(readFile(other2), other2Before, "(b) no draft may leak into page in another notebook")
+
+        // (c) Delete a whole notebook (nb3) -> open a page in another notebook (nb2).
+        state.notebook = nb3
+        switchTo(only3, state: state, controller: controller, wait: 0.2)
+        tv = try XCTUnwrap(controller.textView)
+        controller.newDiagram(at: (tv.string as NSString).length, code: "graph TD; DELNB-->LEAK")
+        controller.diagramDraft = "graph TD; DELNB_DRAFT-->LEAK"
+        spin(0.15)
+        XCTAssertNotNil(controller.diagramEditor)
+
+        state.deleteNotebook(nb3)
+        XCTAssertNil(state.notebook)
+        XCTAssertNil(state.page)
+        spin(0.3)
+        XCTAssertNil(controller.diagramEditor, "(c) deleting whole notebook must park diagram editor")
+
+        let other2BeforeC = readFile(other2)
+        state.notebook = nb2
+        switchTo(other2, state: state, controller: controller, wait: 0.25)
+        XCTAssertNil(controller.diagramEditor, "(c) opening another notebook after deleting a notebook must not show old diagram editor")
+        if controller.diagramEditor != nil {
+            _ = controller.finishDiagram(code: controller.diagramDraft ?? "graph TD; LEAK-->C")
+            spin(0.15)
+            lib.saveAll()
+        }
+        XCTAssertEqual(readFile(other2), other2BeforeC, "(c) no draft may leak after deleting whole notebook")
+
+        // (d) Deselecting to nil without deleting and returning to the SAME page restores its parked draft.
+        tv = try XCTUnwrap(controller.textView)
+        let savedDraft = "graph TD; KEEP-->MINE"
+        controller.newDiagram(at: (tv.string as NSString).length, code: "graph TD; INIT-->A")
+        controller.diagramDraft = savedDraft
+        spin(0.15)
+        XCTAssertNotNil(controller.diagramEditor)
+
+        state.page = nil
+        spin(0.3)
+        XCTAssertNil(controller.diagramEditor, "diagram editor parks while no page is selected")
+
+        switchTo(other2, state: state, controller: controller, wait: 0.25)
+        XCTAssertNotNil(controller.diagramEditor, "returning to the same page after nil must reopen its parked diagram editor")
+        XCTAssertEqual(controller.diagramEditor?.draft, savedDraft, "parked diagram draft must survive switching through nil")
+        XCTAssertEqual(controller.diagramDraft, savedDraft)
+        XCTAssertTrue(controller.finishDiagram(code: savedDraft), "Done must write the restored draft into its own page")
+        XCTAssertTrue(controller.textView?.string.contains(savedDraft) == true)
+    }
 }

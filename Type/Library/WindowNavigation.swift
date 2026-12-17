@@ -63,7 +63,6 @@ final class WindowNavigation: ObservableObject {
         if relocated, let old, let new {
             history.relocate(from: old, to: new)
             RecentPages.shared.relocate(from: old, to: new)
-            editor?.relocateViewState(from: old, to: new)
             return
         }
         lastPageChange = ProcessInfo.processInfo.systemUptime

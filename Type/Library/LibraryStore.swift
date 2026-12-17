@@ -336,6 +336,7 @@ final class LibraryStore: ObservableObject {
         let dest = uniqueURL(in: url.deletingLastPathComponent(), base: url.deletingPathExtension().lastPathComponent + " copy", ext: url.pathExtension.isEmpty ? "md" : url.pathExtension)
         try fm.copyItem(at: url, to: dest)
         tags.copy(from: url, to: dest)
+        WindowNavigation.forgetViewState(for: dest)
         arrangement.pageCopied(from: url, to: dest)
         refresh()
         return dest.standardizedFileURL

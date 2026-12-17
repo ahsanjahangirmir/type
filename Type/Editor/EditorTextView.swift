@@ -111,9 +111,13 @@ struct EditorTextView: NSViewRepresentable {
         context.coordinator.load(text, into: tv)
         context.coordinator.placeCaretForNewDocument(tv)
         if let key = resolvedStateKey {
+            let staleDiagramID = controller.diagramEditor?.id
             // Rebuilt editor (e.g. after hiding the lists): put the caret and scroll back.
             DispatchQueue.main.async { [weak tv] in
                 guard let tv, context.coordinator.documentID == documentID else { return }
+                if let staleDiagramID, controller.diagramEditor?.id == staleDiagramID {
+                    controller.parkDiagramEditor()
+                }
                 context.coordinator.restoreViewState(for: context.coordinator.stateKey ?? key, in: tv)
                 controller.documentLoaded()
             }
@@ -129,6 +133,12 @@ struct EditorTextView: NSViewRepresentable {
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         guard let tv = scroll.documentView as? TypeTextView else { return }
         coordinator.saveViewState(of: tv)
+        guard coordinator.stateKey != nil else { return }
+        let controller = coordinator.parent.controller
+        DispatchQueue.main.async { [weak controller, weak tv] in
+            guard let controller, controller.textView == nil || controller.textView === tv else { return }
+            controller.parkDiagramEditor()
+        }
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
@@ -200,6 +210,7 @@ struct EditorTextView: NSViewRepresentable {
 
         func saveViewState(of tv: TypeTextView) {
             guard let key = stateKey, let clip = tv.enclosingScrollView?.contentView else { return }
+            if let url = key.base as? URL, !FileManager.default.fileExists(atPath: url.path) { return }
             viewStates[key] = MainActor.assumeIsolated {
                 EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: tv.outlining.state,
                                 boards: tv.boardMemory, diagramEditor: parent.controller.diagramEditorToPark)
