@@ -6,7 +6,7 @@ import XCTest
 final class LibraryGrowthTests: XCTestCase {
     private let fm = FileManager.default
 
-    private func makeStore() throws -> LibraryStore {
+    private func makeStore(watch: Bool = false) throws -> LibraryStore {
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let bin = root.appendingPathComponent(".bin", isDirectory: true)
         try fm.createDirectory(at: bin, withIntermediateDirectories: true)
@@ -15,7 +15,7 @@ final class LibraryGrowthTests: XCTestCase {
             try FileManager.default.removeItem(at: root)
             UserDefaults.standard.removePersistentDomain(forName: suite)
         }
-        let store = LibraryStore(rootURL: root)
+        let store = LibraryStore(rootURL: root, watch: watch)
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         store.tags = PageTags(defaults: defaults)
         store.arrangement = PageArrangement(defaults: defaults)
@@ -179,6 +179,42 @@ final class LibraryGrowthTests: XCTestCase {
         try await waitUntil { !store.scanning }
         XCTAssertEqual(store.backgroundScanCount - before, 2)
         XCTAssertEqual(Set(store.pages[nb]!.map(\.title)), Set((0..<200).map { "After \($0)" } + ["Local"]))
+    }
+
+    func testWatcherFiresDuringSteadyOutsideChanges() async throws {
+        let store = try makeStore(watch: true), nb = store.notebooks[0].url
+        let open = try store.createPage(in: nb, title: "One", text: "# One\n")
+        let page = store.page(for: open)
+        // Drain initial creation events so the open page's mtime is distinct from later writes.
+        try await Task.sleep(for: .milliseconds(1500))
+
+        let start = Date()
+        var pageUpdatedAt: TimeInterval?
+        var listUpdatedAt: TimeInterval?
+        var step = 0
+        while Date().timeIntervalSince(start) < 5 {
+            try Data("# Sync \(step)\n".utf8).write(to: nb.appendingPathComponent("sync\(step % 40).md"), options: .atomic)
+            if step == 2 {
+                try Data("# One\n\noutside\n".utf8).write(to: open, options: .atomic)
+            }
+            step += 1
+            try await Task.sleep(for: .milliseconds(150))
+            if pageUpdatedAt == nil, page.text.contains("outside") {
+                pageUpdatedAt = Date().timeIntervalSince(start)
+            }
+            if listUpdatedAt == nil, (store.pages[nb]?.count ?? 0) > 1 {
+                listUpdatedAt = Date().timeIntervalSince(start)
+            }
+            if pageUpdatedAt != nil && listUpdatedAt != nil { break }
+        }
+        XCTAssertNotNil(pageUpdatedAt, "open page did not reload while external sync stream was active")
+        XCTAssertNotNil(listUpdatedAt, "sidebar listing did not update while external sync stream was active")
+        if let pageUpdatedAt {
+            XCTAssertLessThan(pageUpdatedAt, 3.0, "open page took too long to reload under steady stream")
+        }
+        if let listUpdatedAt {
+            XCTAssertLessThan(listUpdatedAt, 3.0, "sidebar listing took too long to update under steady stream")
+        }
     }
 
     func testBackgroundRenameLinkSearchFindsExactSameLinksAndIgnoresStaleCallback() async throws {

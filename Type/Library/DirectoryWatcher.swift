@@ -7,6 +7,7 @@ final class DirectoryWatcher {
     private var stream: FSEventStreamRef?
     private let onChange: ([String], Bool) -> Void
     private var pending: DispatchWorkItem?
+    private var firstPending: DispatchTime?
     private var mustScan = false
     private var changedPaths: Set<String> = []
 
@@ -38,16 +39,22 @@ final class DirectoryWatcher {
             guard let self else { return }
             let paths = Array(self.changedPaths)
             self.changedPaths = []
+            self.firstPending = nil
             let full = self.mustScan
             self.mustScan = false
             self.onChange(paths, full)
         }
         pending = work
-        // FSEvents batches can arrive a stream latency apart during a bulk rewrite.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+        let first = firstPending ?? .now()
+        firstPending = first
+        // FSEvents batches can arrive a stream latency apart during a bulk rewrite,
+        // but cap the wait so a steady external sync stream cannot starve updates.
+        DispatchQueue.main.asyncAfter(deadline: min(.now() + 0.6, first + 1), execute: work)
     }
 
     deinit {
+        pending?.cancel()
+        firstPending = nil
         if let stream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)

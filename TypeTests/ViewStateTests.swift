@@ -230,7 +230,6 @@ final class ViewStateTests: XCTestCase {
             }
             spin(0.04)
         }
-        print("ViewStateTests newlyOpened: opened=\(opened) reused=\(reused) folded=\(folded) zoomed=\(zoomed) caret=\(caret)")
         XCTAssertEqual(folded + zoomed + caret, 0,
                        "fresh pages leaked state (folded=\(folded), zoomed=\(zoomed), caret=\(caret), reused=\(reused))")
     }
@@ -269,7 +268,6 @@ final class ViewStateTests: XCTestCase {
             controller.newDiagram(at: (tv.string as NSString).length, code: "graph TD; SECRET-->B")
             spin(0.03)
         }
-        print("ViewStateTests diagramTour: opened=\(opened) reused=\(reused) wrong=\(wrong) changed=\(changed)")
         XCTAssertEqual(wrong, 0, "another page's diagram editor appeared on \(wrong) fresh page(s)")
         XCTAssertEqual(changed, 0, "Done wrote a diagram into \(changed) wrong file(s)")
 
@@ -308,7 +306,6 @@ final class ViewStateTests: XCTestCase {
                 tv.zoomIntoSectionAtCaret()
                 spin(wait)
             }
-            print("ViewStateTests N1 (wait \(wait)s): moved=\(moved) of \(opened)")
             totalMoved += moved
             totalOpened += opened
         }

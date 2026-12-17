@@ -296,7 +296,6 @@ final class WindowNavigation: ObservableObject {
             guard let self, !model.isDeleted, model.title == newTitle else { return }
             self.directory.rebuild()
             guard let page = self.directory.page(for: model.url), page.title == newTitle else { return }
-            let selection = self.state?.page
             let pending = self.directory.pendingDocuments()
             let pages = self.directory.pages, order = self.directory.notebookOrder
             let changes = await Task.detached(priority: .utility) {
@@ -304,7 +303,6 @@ final class WindowNavigation: ObservableObject {
                                 pages: pages, notebookOrder: order)
                     .map { RenamePrompt.Change(page: $0.0.page, count: $0.1.count) }
             }.value
-            guard self.state?.page == selection else { return }
             self.presentLinkUpdate(for: model, page: page, from: oldTitle, changes: changes)
         }
     }

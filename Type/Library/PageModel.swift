@@ -28,7 +28,7 @@ final class PageModel: ObservableObject, Identifiable {
         // A lone editor already has its keystrokes. Publish everything other views need,
         // including a heading changed through an undoable rename in that editor.
         if !localTyping || title != heading { revision &+= 1 }
-        let changed = localTyping || storedText != value
+        let changed = storedText != value
         storedText = value
         heading = title
         guard !isLoading, changed else { return }

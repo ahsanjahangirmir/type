@@ -227,15 +227,17 @@ struct EditorTextView: NSViewRepresentable {
             stateKey = AnyHashable(dest)
         }
 
-        func saveViewState(of tv: TypeTextView) {
-            guard !awaitingRestore, !forgotten, let key = stateKey, let clip = tv.enclosingScrollView?.contentView else { return }
+        func saveViewState(of tv: TypeTextView, switching: Bool = false) {
+            guard !forgotten, let key = stateKey,
+                  !awaitingRestore || (switching && viewStates[key] == nil),
+                  let clip = tv.enclosingScrollView?.contentView else { return }
             if let url = key.base as? URL, !FileManager.default.fileExists(atPath: url.path) {
                 viewStates[key] = nil
                 return
             }
             viewStates[key] = MainActor.assumeIsolated {
                 EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: tv.outlining.state,
-                                boards: tv.boardMemory, diagramEditor: parent.controller.diagramEditorToPark)
+                                boards: tv.boardMemory, diagramEditor: awaitingRestore ? nil : parent.controller.diagramEditorToPark)
             }
         }
 
@@ -265,7 +267,7 @@ struct EditorTextView: NSViewRepresentable {
         /// caret and scroll position were in the previous one.
         func switchDocument(to id: AnyHashable?, stateKey nextKey: AnyHashable?, text: String, baseURL: URL?, in tv: TypeTextView) {
             guard let scroll = tv.enclosingScrollView else { return }
-            saveViewState(of: tv)
+            saveViewState(of: tv, switching: true)
             // An open diagram editor stays with its page (saved above, nothing written): it reopens there.
             MainActor.assumeIsolated { parent.controller.parkDiagramEditor() }
             documentID = id
