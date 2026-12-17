@@ -49,11 +49,41 @@ final class EditorPerformanceTests: XCTestCase {
 
     private var windows: [NSWindow] = []
     private var notebook: URL?
+    private var savedAutoCapitalize = true
+    private var savedSmartQuotes = true
+    private var savedSmartDashes = true
+    private var savedSmartEllipses = true
+    private var savedSmartArrows = true
+    private var savedTypingSounds = false
+
+    override func setUp() {
+        super.setUp()
+        let s = AppSettings.shared
+        savedAutoCapitalize = s.autoCapitalize
+        savedSmartQuotes = s.smartQuotes
+        savedSmartDashes = s.smartDashes
+        savedSmartEllipses = s.smartEllipses
+        savedSmartArrows = s.smartArrows
+        savedTypingSounds = s.typingSounds
+        s.autoCapitalize = false
+        s.smartQuotes = false
+        s.smartDashes = false
+        s.smartEllipses = false
+        s.smartArrows = false
+        s.typingSounds = false
+    }
 
     override func tearDown() {
         for window in windows { window.contentView = nil; window.close() }
         windows.removeAll()
         if let notebook { try? FileManager.default.removeItem(at: notebook) }
+        let s = AppSettings.shared
+        s.autoCapitalize = savedAutoCapitalize
+        s.smartQuotes = savedSmartQuotes
+        s.smartDashes = savedSmartDashes
+        s.smartEllipses = savedSmartEllipses
+        s.smartArrows = savedSmartArrows
+        s.typingSounds = savedTypingSounds
         super.tearDown()
     }
 
