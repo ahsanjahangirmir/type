@@ -13,6 +13,18 @@ struct PageInfo: Identifiable, Hashable {
     let modified: Date
     /// Text of the page's first heading, if it has one.
     let heading: String?
+    /// Reused by the sidebar for sorting and matching stored pins and tags.
+    let name: String
+    let path: String
+
+    init(url: URL, modified: Date, heading: String?) {
+        self.url = url
+        self.modified = modified
+        self.heading = heading
+        name = url.lastPathComponent
+        path = url.standardizedFileURL.path
+    }
+
     var id: URL { url }
     var fileName: String { url.deletingPathExtension().lastPathComponent }
     /// Pages are named by their first heading (like OneNote), falling back to the file name.
@@ -29,7 +41,8 @@ final class LibraryStore: ObservableObject {
 
     @Published private(set) var rootURL: URL
     @Published private(set) var notebooks: [Notebook] = []
-    @Published private(set) var pages: [URL: [PageInfo]] = [:]
+    @Published private(set) var pages: [URL: [PageInfo]] = [:] { didSet { pagesVersion += 1 } }
+    private(set) var pagesVersion = 0
 
     private let openPages = NSMapTable<NSURL, PageModel>.strongToWeakObjects()
     private var watcher: DirectoryWatcher?

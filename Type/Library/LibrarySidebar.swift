@@ -90,11 +90,9 @@ struct LibrarySidebar: View {
     @ObservedObject private var hover = SidebarHover.shared
     @EnvironmentObject private var settings: AppSettings
     @Namespace private var selectionSpace
-    /// The page order shown while you stay in a notebook, so a page you edit doesn't jump to the top.
-    @State private var order: [URL] = []
-    /// Where the page rows and the pinned hairline are in the list, for dragging pages into order.
-    @State private var rowFrames: [URL: CGRect] = [:]
-    @State private var hairlineFrame: CGRect?
+    @State private var model = PageListModel()
+    @State private var frames = RowFrames()
+    @State private var fit = ListFit()
     /// A page being dragged over the list, and where it would land.
     @State private var drag: PageListDrag?
     /// Counts drags entering and leaving the list, so a drag's data arriving late is ignored.
@@ -102,8 +100,6 @@ struct LibrarySidebar: View {
     /// The page list's scroll view: scrolled while a page is dragged near its top or bottom edge.
     @State private var listScroll = ScrollPosition()
     @State private var listViewport = ListViewport()
-    /// How tall the page list is at least: down to the bottom of the scroll view.
-    @State private var listMinHeight: CGFloat = 0
     /// The notebook list waits to slide in while the pages go back to the top (see `notebookListOpened`).
     @State private var notebookPanelWaits = false
     /// Changed to start the list's scroll view afresh, at the top.
@@ -125,13 +121,8 @@ struct LibrarySidebar: View {
     /// How the current notebook's pages are sorted: its own choice, else the default in Settings.
     private var sort: PageSort { arrangement.sort(for: state.notebook, fallback: settings.pageSort) }
 
-    /// The current notebook's pages, pinned ones first: in sort order when you arrive, then kept in
-    /// place (arranged by hand, they are always in their arranged order).
-    private var groups: PageGroups {
-        let sort = self.sort
-        let arranged = Set(state.notebook.map(arrangement.order(for:)) ?? [])
-        return Self.grouped(library.pages(in: state.notebook, sort: sort), sort: sort, isPinned: arrangement.isPinned,
-                            isArranged: { arranged.contains($0.lastPathComponent) }, previous: order, renames: library.renames)
+    private var lists: PageListModel.Lists {
+        model.lists(library: library, notebook: state.notebook, sort: sort, filter: state.tagFilter)
     }
 
     /// `sorted` split into pinned pages and the rest. Sorted by date or name, pages already on
@@ -152,23 +143,13 @@ struct LibrarySidebar: View {
         return PageGroups(pinned: manual(pinned), rest: manual(rest))
     }
 
-    /// The tags the current notebook's pages have (the filter above the bottom bar offers these).
-    private func tagsInUse(_ pages: [PageInfo]) -> [PageTag] { pageTags.inUse(among: pages.map(\.url)) }
-
-    /// `pages`, or only those with the tag being filtered by.
-    private func filtered(_ pages: [PageInfo]) -> [PageInfo] { Self.filter(pages, by: state.tagFilter, tags: pageTags) }
-
     static func filter(_ pages: [PageInfo], by tag: PageTag?, tags: PageTags) -> [PageInfo] {
         guard let tag else { return pages }
         return pages.filter { tags.has(tag, $0.url) }
     }
 
     var body: some View {
-        let groups = self.groups
-        let all = groups.all
-        let shown = PageGroups(pinned: filtered(groups.pinned), rest: filtered(groups.rest))
-        let urls = shown.all.map(\.url)
-        let inUse = tagsInUse(all)
+        let lists = search.isActive ? nil : self.lists
         VStack(spacing: 0) {
             SidebarSearchField(state: state, search: search)
                 .padding(.horizontal, 8)
@@ -176,13 +157,13 @@ struct LibrarySidebar: View {
             if search.isActive {
                 SearchResultsList(state: state, search: search)
                     .transition(.opacity)
-            } else {
-                browser(shown, all: groups)
+            } else if let lists {
+                browser(lists.shown, all: lists.all)
                     .transition(.opacity)
             }
             // Below the lists, not over them: they end at its hairline, so nothing shows through it.
             // The dots filter the page list: not while searching, nor while the notebook list covers it.
-            bottomBar(tags: search.isActive || state.notebookListOpen ? [] : inUse)
+            bottomBar(tags: state.notebookListOpen ? [] : lists?.inUse ?? [])
         }
         .environment(\.sidebarHoverHeld, hover.held)
         .animation(.easeOut(duration: 0.15), value: search.isActive)
@@ -213,24 +194,23 @@ struct LibrarySidebar: View {
             }
         }
         #endif
-        .onChange(of: all.map(\.url), initial: true) { _, new in order = new }
-        .onChange(of: urls, initial: true) { _, new in state.pageOrder = new }
-        // A filter whose tag no page here has any more would leave the list empty with nothing to undo it.
-        .onChange(of: inUse) { _, tags in
-            if let tag = state.tagFilter, !tags.contains(tag) { state.tagFilter = nil }
+        .onChange(of: lists?.stamp, initial: true) {
+            guard let lists else { return }
+            state.pageOrder = lists.urls
+            // Clear a filter when its last tag disappears.
+            if let tag = state.tagFilter, !lists.inUse.contains(tag) { state.tagFilter = nil }
         }
         .onChange(of: state.notebookListOpen) { _, open in if open { notebookListOpened() } }
         .onChange(of: state.notebook) {
-            order = []
             drag = nil
-            rowFrames = [:]
+            frames.rows.removeAll()
+            frames.hairline = nil
             state.tagFilter = nil
         }
         #if DEBUG
         // Tests draw the list mid-drag (a real drag needs the window server).
         .onChange(of: state.previewDrag) { _, preview in drag = preview }
         #endif
-        .onChange(of: sort) { order = [] }
         .confirmationDialog(trashTitle, isPresented: trashPrompt, titleVisibility: .visible, presenting: state.pendingTrash) { url in
             Button("Move to Trash", role: .destructive) { state.confirmTrash(url) }
             Button("Cancel", role: .cancel) { state.pendingTrash = nil }
@@ -440,7 +420,7 @@ struct LibrarySidebar: View {
             .transition(.opacity)
         } else {
             let layout = PageReorder.Layout(pinned: pages.pinned.map(\.url), rest: pages.rest.map(\.url),
-                                            frames: rowFrames, hairline: hairlineFrame)
+                                            frames: frames.rows, hairline: frames.hairline)
             let moving = drag?.target != nil ? drag?.page : nil
             let offsets = drag.map { PageReorder.offsets(for: $0.page, target: $0.target, in: layout) } ?? ([:], 0)
             // Ticks once a minute so the "5m", "2h" dates stay current.
@@ -452,12 +432,12 @@ struct LibrarySidebar: View {
                             PinnedHairline()
                                 .offset(y: offsets.1)
                                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.listSpace)) } action: { frame in
-                                    if drag == nil { hairlineFrame = frame }
+                                    if drag == nil { frames.hairline = frame }
                                 }
                                 .transition(.opacity)
                         case .page(let page, let pinned):
                             PageRow(page: page, now: context.date, state: state,
-                                    live: page.url == state.page ? state.model : nil, tags: pageTags.tags(for: page.url),
+                                    live: page.url == state.page ? state.model : nil, tags: pageTags.tags(path: page.path),
                                     pinned: pinned, dragging: drag != nil, tint: settings.theme.tint, selectionSpace: selectionSpace) {
                                 let editorOpens = state.model == nil
                                 state.page = page.url
@@ -469,7 +449,7 @@ struct LibrarySidebar: View {
                             .opacity(moving == page.url ? 0 : 1)
                             .offset(y: offsets.0[page.url] ?? 0)
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.listSpace)) } action: { frame in
-                                if drag == nil { rowFrames[page.url] = frame }
+                                if drag == nil { frames.rows[page.url] = frame }
                             }
                             .transition(Motion.transition(.opacity.combined(with: .offset(y: -6))))
                         }
@@ -477,7 +457,7 @@ struct LibrarySidebar: View {
                 }
                 .coordinateSpace(.named(Self.listSpace))
                 // Down to the bottom of what shows, so a page let go below the last row goes last.
-                .frame(minHeight: listMinHeight, alignment: .top)
+                .modifier(AtLeastAsTall(fit: fit))
                 // Scrolled to the end, the last row sits clear of the fade at the foot of the list.
                 .padding(.bottom, SidebarListEdge.fade)
                 .contentShape(.rect)
@@ -507,7 +487,7 @@ struct LibrarySidebar: View {
         guard let scroll = listViewport.scroll else { return }
         // Less the room kept for the fade below it, so a short list never scrolls.
         let fit = max(0, (scroll.visibleHeight - listViewport.listTop - SidebarListEdge.fade).rounded(.down))
-        if abs(fit - listMinHeight) >= 1 { listMinHeight = fit }
+        if abs(fit - self.fit.height) >= 1 { self.fit.height = fit }
     }
 
     /// Puts a dragged page where it was dropped: the notebook is arranged by hand from then on,
@@ -520,7 +500,8 @@ struct LibrarySidebar: View {
         // Dropped where it was: nothing changes, and the sort stays as it is.
         guard result.order != before || result.pinned != arrangement.isPinned(page) else { return }
         arrangement.setPinned(result.pinned, page)
-        arrangement.arrange(result.order, in: notebook)
+        let names = Dictionary(uniqueKeysWithValues: all.all.map { ($0.url, $0.name) })
+        arrangement.arrange(names: result.order.compactMap { names[$0] }, in: notebook)
     }
 
     /// Whether the keyboard is in a text field (a rename, a new notebook's name) or a page, where
@@ -618,7 +599,7 @@ struct LibrarySidebar: View {
         guard let notebook = state.notebook else { return }
         withAnimation(Motion.animation(.snappy(duration: 0.25))) {
             if choice == .manual, arrangement.order(for: notebook).isEmpty {
-                arrangement.arrange(groups.all.map(\.url), in: notebook)
+                arrangement.arrange(names: lists.all.all.map(\.name), in: notebook)
             } else {
                 arrangement.setSort(choice, for: notebook)
             }
@@ -667,10 +648,10 @@ struct LibrarySidebar: View {
 
     /// `sorted`, but with pages already on screen kept where they were (following
     /// renames); new pages go where the sort puts them.
-    static func stableOrder(previous: [URL], sorted: [URL], renames: [URL: URL] = [:]) -> [URL] {
+    static func stableOrder<Key: Hashable>(previous: [Key], sorted: [Key], renames: [Key: Key] = [:]) -> [Key] {
         let present = Set(sorted)
-        var result: [URL] = []
-        var used = Set<URL>()
+        var result: [Key] = []
+        var used = Set<Key>()
         for var url in previous {
             var hops = 0
             while !present.contains(url), let next = renames[url], hops < 16 { url = next; hops += 1 }
@@ -730,6 +711,24 @@ struct PageGroups {
     /// The rows in order, with the hairline between the groups when asked for.
     func items(hairline: Bool) -> [Item] {
         pinned.map { .page($0, pinned: true) } + (hairline ? [.hairline] : []) + rest.map { .page($0, pinned: false) }
+    }
+}
+
+/// Geometry reports never invalidate the sidebar. Only the minimum-height modifier observes the viewport fit.
+final class RowFrames {
+    var rows: [URL: CGRect] = [:]
+    var hairline: CGRect?
+}
+
+final class ListFit: ObservableObject {
+    @Published var height: CGFloat = 0
+}
+
+private struct AtLeastAsTall: ViewModifier {
+    @ObservedObject var fit: ListFit
+
+    func body(content: Content) -> some View {
+        content.frame(minHeight: fit.height, alignment: .top)
     }
 }
 
