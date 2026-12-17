@@ -1,0 +1,12 @@
+[
+  { "do": "go", "page": "{{SMALL_PAGE}}" },
+  { "do": "dumpViews", "label": "Small: sidebar" },
+  { "do": "toggleList", "count": 6, "label": "Small: notebook list" },
+  { "do": "reorder", "count": 4, "distance": 560, "label": "Small: reorder" },
+  { "do": "go", "page": "{{LARGE_PAGE}}" },
+  { "do": "dumpViews", "label": "Large: sidebar" },
+  { "do": "toggleList", "count": 6, "label": "Large: notebook list" },
+  { "do": "toggleList", "count": 6, "scrolledTo": 0.4, "label": "Large, scrolled: notebook list" },
+  { "do": "reorder", "count": 4, "distance": 560, "label": "Large: reorder" },
+  { "do": "reorder", "count": 2, "distance": 940, "scrolledTo": 0.4, "autoscroll": 2, "label": "Large, 30 rows then autoscroll: reorder" }
+]

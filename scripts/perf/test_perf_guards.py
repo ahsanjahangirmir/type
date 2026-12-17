@@ -466,6 +466,48 @@ class HarnessScriptGuardTests(unittest.TestCase):
         finally:
             shutil.rmtree(base, ignore_errors=True)
 
+    def test_benchmark_templates_are_generic_and_render_cleanly(self):
+        bench_dir = os.path.join(PERF_DIR, "benchmarks")
+        self.assertTrue(os.path.isdir(bench_dir))
+        files = sorted(f for f in os.listdir(bench_dir) if f.endswith(".json"))
+        self.assertGreaterEqual(len(files), 3)
+
+        allowed_tokens = {
+            "{{SMALL_NB}}",
+            "{{LARGE_NB}}",
+            "{{EXTRA_NB}}",
+            "{{SMALL_PAGE}}",
+            "{{LARGE_PAGE}}",
+            "{{PAGE_200KB}}",
+        }
+        base = tempfile.mkdtemp(prefix="type-perf-bench-test-", dir="/tmp")
+        try:
+            lib = os.path.join(base, "lib")
+            mklib.generate_synthetic(
+                lib, count=20, small_count=5, large_name="Large", small_name="Small", extra_name="Extra", seed=1
+            )
+            for fname in files:
+                path = os.path.join(bench_dir, fname)
+                with open(path, encoding="utf-8") as fh:
+                    steps = json.load(fh)
+                self.assertIsInstance(steps, list, fname)
+                for step in steps:
+                    for field in ("page", "notebook", "to"):
+                        if field in step:
+                            self.assertIn(
+                                step[field],
+                                allowed_tokens,
+                                f"{fname} field {field!r} must use a generic placeholder, got {step[field]!r}",
+                            )
+                out = os.path.join(base, f"rendered-{fname}")
+                res = self._run([sys.executable, os.path.join(PERF_DIR, "render-script.py"), path, lib, out])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                with open(out, encoding="utf-8") as fh:
+                    rendered_text = fh.read()
+                self.assertNotIn("{{", rendered_text, f"Unreplaced placeholder in {fname}")
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

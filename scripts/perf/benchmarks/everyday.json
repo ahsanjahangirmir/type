@@ -1,0 +1,16 @@
+[
+  { "do": "go", "page": "{{SMALL_PAGE}}" },
+  { "do": "openPages", "count": 8, "seed": 2, "label": "Small: open page" },
+  { "do": "toggleSidebar", "count": 3, "label": "Small: sidebar" },
+  { "do": "hover", "count": 4, "label": "Small: hover down the rows" },
+  { "do": "contextMenu", "count": 4, "label": "Small: right-click menu" },
+  { "do": "tagFilter", "count": 3, "label": "Small: tag filter" },
+  { "do": "dropOnNotebook", "count": 2, "to": "{{EXTRA_NB}}", "label": "Small: page onto a notebook" },
+  { "do": "go", "page": "{{LARGE_PAGE}}" },
+  { "do": "openPages", "count": 8, "seed": 2, "label": "Large: open page" },
+  { "do": "toggleSidebar", "count": 3, "label": "Large: sidebar" },
+  { "do": "hover", "count": 4, "label": "Large: hover down the rows" },
+  { "do": "contextMenu", "count": 4, "label": "Large: right-click menu" },
+  { "do": "tagFilter", "count": 3, "label": "Large: tag filter" },
+  { "do": "dropOnNotebook", "count": 2, "to": "{{EXTRA_NB}}", "label": "Large: page onto a notebook" }
+]
