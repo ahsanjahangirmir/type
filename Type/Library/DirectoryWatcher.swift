@@ -43,7 +43,8 @@ final class DirectoryWatcher {
             self.onChange(paths, full)
         }
         pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+        // FSEvents batches can arrive a stream latency apart during a bulk rewrite.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
 
     deinit {

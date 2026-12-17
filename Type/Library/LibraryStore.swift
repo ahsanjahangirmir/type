@@ -98,11 +98,21 @@ final class LibraryStore: ObservableObject {
     /// otherwise rescan the whole library on every pause in typing, and re-sort
     /// the open page to the top of the list while it is being written).
     func externalChange(_ paths: [String], mustScan: Bool = false) {
-        guard mustScan || paths.contains(where: { !isOwnWrite($0) }) else { return }
+        guard mustScan || paths.contains(where: { affectsListing($0) && !isOwnWrite($0) }) else { return }
         refreshInBackground()
         for case let page as PageModel in openPages.objectEnumerator()?.allObjects ?? [] {
             if fm.fileExists(atPath: page.url.path) { page.reloadIfChangedOnDisk() }
         }
+    }
+
+    /// Keep root and notebook events, even for folders whose names have extensions.
+    private func affectsListing(_ path: String) -> Bool {
+        let root = rootURL.standardizedFileURL.path
+        let file = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard file.hasPrefix(root + "/") else { return true }
+        let parts = file.dropFirst(root.count + 1).split(separator: "/")
+        guard !parts.contains(where: { $0.hasPrefix(".") }) else { return false }
+        return parts.count < 2 || (parts.count == 2 && FolderListing.isPage(String(parts[1])))
     }
 
     /// Whether an event at `path` is the echo of a page saving itself: the
@@ -127,11 +137,13 @@ final class LibraryStore: ObservableObject {
 
     func refresh() {
         scanGeneration += 1
-        scanning = false
+        rescanRequested = false
         apply(scanner.scan(root: rootURL))
     }
 
-    private var scanning = false
+    private(set) var scanning = false
+    private var rescanRequested = false
+    private(set) var backgroundScanCount = 0
 
     /// Update known page paths only. Compare against the original listing even when
     /// the old path of a rename is processed before its destination.
@@ -172,14 +184,24 @@ final class LibraryStore: ObservableObject {
     /// Rebuilds the listing off the main thread (headings are read from disk).
     private func refreshInBackground() {
         scanGeneration += 1
+        guard !scanning else {
+            rescanRequested = true
+            return
+        }
         scanning = true
+        backgroundScanCount += 1
         let generation = scanGeneration, root = rootURL, scanner = scanner
         Task.detached(priority: .utility) {
             let result = scanner.scan(root: root)
             await MainActor.run { [weak self] in
-                guard let self, generation == self.scanGeneration else { return }
+                guard let self else { return }
                 self.scanning = false
-                self.apply(result)
+                if self.rescanRequested {
+                    self.rescanRequested = false
+                    self.refreshInBackground()
+                } else if generation == self.scanGeneration {
+                    self.apply(result)
+                }
             }
         }
     }
