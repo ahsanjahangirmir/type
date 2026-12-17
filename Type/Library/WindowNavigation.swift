@@ -290,18 +290,35 @@ final class WindowNavigation: ObservableObject {
     func offerLinkUpdate(for model: PageModel, from oldTitle: String) {
         let newTitle = model.title
         titleAtOpen[ObjectIdentifier(model)] = (model, newTitle)
-        // After the file has followed its new title.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, !model.isDeleted else { return }
+        // Let the file follow its new title before taking the snapshot.
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !model.isDeleted, model.title == newTitle else { return }
             self.directory.rebuild()
-            guard let page = self.directory.page(for: model.url) else { return }
-            let found = PageLinks.links(to: page, titled: oldTitle, in: PageDirectory.read(self.directory.pendingDocuments()),
-                                        pages: self.directory.pages, notebookOrder: self.directory.notebookOrder)
-            guard !found.isEmpty, let nav = self.editor?.navigation else { return }
-            let changes = found.map { RenamePrompt.Change(page: $0.0.page, count: $0.1.count) }
-            withAnimation(Motion.animation(.snappy(duration: 0.24))) {
-                nav.renamePrompt = RenamePrompt(model: ObjectIdentifier(model), pageURL: model.url, oldTitle: oldTitle, newTitle: newTitle, changes: changes)
-            }
+            guard let page = self.directory.page(for: model.url), page.title == newTitle else { return }
+            let selection = self.state?.page
+            let pending = self.directory.pendingDocuments()
+            let pages = self.directory.pages, order = self.directory.notebookOrder
+            let changes = await Task.detached(priority: .utility) {
+                PageLinks.links(to: page, titled: oldTitle, in: PageDirectory.read(pending),
+                                pages: pages, notebookOrder: order)
+                    .map { RenamePrompt.Change(page: $0.0.page, count: $0.1.count) }
+            }.value
+            guard self.state?.page == selection else { return }
+            self.presentLinkUpdate(for: model, page: page, from: oldTitle, changes: changes)
+        }
+    }
+
+    /// The search may have outlived the file, its title, or the model at this path.
+    func presentLinkUpdate(for model: PageModel, page: LinkablePage, from oldTitle: String, changes: [RenamePrompt.Change]) {
+        guard !changes.isEmpty, let nav = editor?.navigation, !model.isDeleted,
+              model.url == page.url, model.title == page.title, library.openModel(for: page.url) === model,
+              let date = PageModel.modificationDate(page.url), date == model.lastSavedModification else { return }
+        directory.rebuild()
+        guard directory.page(for: page.url)?.title == page.title else { return }
+        withAnimation(Motion.animation(.snappy(duration: 0.24))) {
+            nav.renamePrompt = RenamePrompt(model: ObjectIdentifier(model), pageURL: page.url, oldTitle: oldTitle,
+                                            newTitle: page.title, changes: changes)
         }
     }
 
