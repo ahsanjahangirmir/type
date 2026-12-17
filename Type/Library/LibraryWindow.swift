@@ -390,6 +390,7 @@ private struct LibraryPageEditor: View {
     var body: some View {
         EditorPane(text: $page.text, controller: controller, fileURL: page.url,
                    undoManager: page.undoManager, documentID: ObjectIdentifier(page),
+                   stateKey: AnyHashable(page.url.standardizedFileURL),
                    inLibrary: true, showOutline: $showOutline, onNewPage: newPage)
             .overlay(alignment: .top) {
                 if let conflict = page.conflict {

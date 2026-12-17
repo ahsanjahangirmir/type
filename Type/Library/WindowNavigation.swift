@@ -63,6 +63,7 @@ final class WindowNavigation: ObservableObject {
         if relocated, let old, let new {
             history.relocate(from: old, to: new)
             RecentPages.shared.relocate(from: old, to: new)
+            editor?.relocateViewState(from: old, to: new)
             return
         }
         lastPageChange = ProcessInfo.processInfo.systemUptime
@@ -116,21 +117,21 @@ final class WindowNavigation: ObservableObject {
 
     private func restore(_ entry: HistoryEntry, forward: Bool) {
         guard let state, let controller = editor else { return }
-        if state.page == entry.page {
+        let pageURL = entry.page.standardizedFileURL
+        if state.page?.standardizedFileURL == pageURL {
             controller.restorePosition(selection: entry.selection, scrollY: entry.scrollY, animated: true)
             return
         }
-        let model = library.page(for: entry.page)
         // Keep the page's folds and zoom; only the caret and scroll come from the history entry.
-        let key = AnyHashable(ObjectIdentifier(model))
+        let key = AnyHashable(pageURL)
         var viewState = controller.viewStates[key] ?? EditorViewState(selection: entry.selection, scrollY: entry.scrollY)
         viewState.selection = entry.selection
         viewState.scrollY = entry.scrollY
         controller.viewStates[key] = viewState
         if let overlay = controller.beginPageTransition() { pendingTransition = (forward, overlay) }
         restoring = true
-        state.page = entry.page
-        state.notebook = entry.page.deletingLastPathComponent().standardizedFileURL
+        state.page = pageURL
+        state.notebook = pageURL.deletingLastPathComponent().standardizedFileURL
         restoring = false
         // If the editor never reports the new page, don't leave the old one's picture up.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
@@ -138,7 +139,22 @@ final class WindowNavigation: ObservableObject {
             self.pendingTransition = nil
             t.overlay.removeFromSuperview()
         }
-        withExtendedLifetime(model) {}
+    }
+
+    /// Updates every open window's saved view state and history when a page or notebook moves.
+    static func relocateAll(from old: URL, to new: URL) {
+        RecentPages.shared.relocate(from: old, to: new)
+        for nav in all.allObjects {
+            nav.history.relocate(from: old, to: new)
+            nav.editor?.relocateViewState(from: old, to: new)
+        }
+    }
+
+    /// Drops saved view state for a deleted or newly created path across every open window.
+    static func forgetViewState(for url: URL) {
+        for nav in all.allObjects {
+            nav.editor?.forgetViewState(for: url)
+        }
     }
 
     // MARK: Opening

@@ -26,6 +26,8 @@ struct EditorPane: View {
     var undoManager: UndoManager? = nil
     /// Identifies the document shown; when it changes the editor swaps its text in place.
     var documentID: AnyHashable? = nil
+    /// Stable key under which view state is kept (defaults to `documentID` when nil).
+    var stateKey: AnyHashable? = nil
     var inLibrary = false
     @Binding var showOutline: Bool
     /// Library pages: a New Page button in the toolbar (standalone documents have no notebook to add to).
@@ -110,7 +112,8 @@ struct EditorPane: View {
     /// The text view and everything that floats over it, in its (top-left origin) coordinates.
     private var editor: some View {
         EditorTextView(text: $text, config: settings.editorConfig, controller: controller,
-                       baseURL: fileURL?.deletingLastPathComponent(), undoManager: undoManager, documentID: documentID)
+                       baseURL: fileURL?.deletingLastPathComponent(), undoManager: undoManager,
+                       documentID: documentID, stateKey: stateKey)
             // The page runs under the toolbar, as before: the toolbar floats over the text.
             .ignoresSafeArea(.container, edges: .top)
             .overlay(alignment: .top) {

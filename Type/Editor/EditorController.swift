@@ -234,6 +234,39 @@ final class EditorController: ObservableObject {
     /// Caret and scroll position per document shown in this window, so they
     /// survive switching pages and rebuilding the editor.
     var viewStates: [AnyHashable: EditorViewState] = [:]
+    /// Notified when a page or notebook moves so the active editor's `stateKey` follows it.
+    var onRelocateViewState: ((_ oldPath: String, _ newPath: String) -> Void)?
+
+    /// Moves saved view state (for a page or every page in a notebook) when its path changes.
+    func relocateViewState(from old: URL, to new: URL) {
+        let oldPath = old.standardizedFileURL.path, newPath = new.standardizedFileURL.path
+        guard oldPath != newPath else { return }
+        let moved = viewStates.compactMap { key, state -> (AnyHashable, AnyHashable, EditorViewState)? in
+            guard let url = key.base as? URL,
+                  let dest = Self.relocatedURL(url, fromPath: oldPath, toPath: newPath) else { return nil }
+            return (key, AnyHashable(dest), state)
+        }
+        for (oldKey, _, _) in moved { viewStates.removeValue(forKey: oldKey) }
+        forgetViewState(for: new)
+        for (_, newKey, state) in moved { viewStates[newKey] = state }
+        onRelocateViewState?(oldPath, newPath)
+    }
+
+    /// Drops saved view state for a page (or every page in a notebook) at `url`.
+    func forgetViewState(for url: URL) {
+        let target = url.standardizedFileURL.path
+        for key in Array(viewStates.keys) {
+            guard let u = key.base as? URL else { continue }
+            let path = u.standardizedFileURL.path
+            if path == target || path.hasPrefix(target + "/") { viewStates.removeValue(forKey: key) }
+        }
+    }
+
+    nonisolated static func relocatedURL(_ url: URL, fromPath oldPath: String, toPath newPath: String) -> URL? {
+        let path = url.standardizedFileURL.path
+        guard path == oldPath || path.hasPrefix(oldPath + "/") else { return nil }
+        return URL(fileURLWithPath: newPath + path.dropFirst(oldPath.count)).standardizedFileURL
+    }
 
     /// Copies pasteboard images into the document's assets folder.
     func saveImages(from pb: NSPasteboard) -> [ImageStore.Saved]? {

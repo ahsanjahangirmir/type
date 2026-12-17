@@ -241,6 +241,7 @@ final class LibraryStore: ObservableObject {
             page.didMove(to: moved)
             openPages.setObject(page, forKey: moved as NSURL)
         }
+        WindowNavigation.relocateAll(from: old, to: new)
     }
 
     // MARK: Notebooks
@@ -275,6 +276,7 @@ final class LibraryStore: ObservableObject {
         if let trashed = try trash(url) { tags.move(from: url, to: trashed) } else { tags.forget(url) }
         arrangement.forgetNotebook(url)
         forget(doomed)
+        WindowNavigation.forgetViewState(for: url)
         refresh()
     }
 
@@ -285,6 +287,7 @@ final class LibraryStore: ObservableObject {
         let url = uniqueURL(in: notebook, base: Self.sanitize(title, fallback: "Untitled"), ext: "md")
         try Data(text.utf8).write(to: url, options: .withoutOverwriting)
         tags.forget(url)  // a new page starts untagged, whatever was once at its path
+        WindowNavigation.forgetViewState(for: url)
         arrangement.pageCreated(url)
         refresh()
         return url.standardizedFileURL
@@ -349,6 +352,7 @@ final class LibraryStore: ObservableObject {
         if let trashed { tags.move(from: url, to: trashed) } else { tags.forget(url) }
         arrangement.pageTrashed(url, to: trashed)
         forget(doomed)
+        WindowNavigation.forgetViewState(for: url)
         refresh()
         return trashed
     }
