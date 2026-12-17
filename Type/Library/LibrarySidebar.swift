@@ -325,7 +325,7 @@ struct LibrarySidebar: View {
                 Image(systemName: state.notebookListOpen ? "book" : "book.closed")
                     .foregroundStyle(.secondary)
                     .frame(width: 18)
-                    .contentTransition(.symbolEffect(.replace))
+                    .contentTransition(.opacity)
                 Text(current?.name ?? (library.notebooks.isEmpty ? "No Notebooks" : "Choose a Notebook"))
                     .font(.headline)
                     .lineLimit(1)
