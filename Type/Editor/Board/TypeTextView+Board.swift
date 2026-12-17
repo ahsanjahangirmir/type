@@ -339,7 +339,8 @@ extension TypeTextView {
     func updateBoardSelection() {
         let sel = selectedRange()
         for v in boardViews {
-            v.controller.isSelected = sel.length > 0 && sel.location <= v.sourceRange.location && NSMaxRange(sel) >= NSMaxRange(v.sourceRange)
+            let selected = sel.length > 0 && sel.location <= v.sourceRange.location && NSMaxRange(sel) >= NSMaxRange(v.sourceRange)
+            if selected != v.controller.isSelected { v.controller.isSelected = selected }
         }
     }
 

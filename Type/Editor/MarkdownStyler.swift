@@ -825,6 +825,11 @@ final class MarkdownStyler {
             return ns.paragraphRange(for: NSRange(location: location, length: min(max(0, r.length), full.length - location)))
         } ?? full
         if range.location == NSNotFound { range = full }
+        // A Return splits a paragraph. The suffix inherits the old styling until restyled.
+        if let requested, NSMaxRange(requested) <= ns.length,
+           ns.rangeOfCharacter(from: .newlines, range: requested).location != NSNotFound {
+            range = NSUnionRange(range, ns.paragraphRange(for: NSRange(location: NSMaxRange(requested), length: 0)))
+        }
         // A list item's spacing depends on the line after it, so restyle the line above too.
         if range.location > 0 { range = NSUnionRange(range, ns.paragraphRange(for: NSRange(location: range.location - 1, length: 0))) }
         // A list item's continuation lines sit under its text, so they follow it (MarkdownStyler+Outline).

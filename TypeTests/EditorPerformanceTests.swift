@@ -199,4 +199,59 @@ final class EditorPerformanceTests: XCTestCase {
         XCTAssertGreaterThan(page.revision, revision)
         XCTAssertEqual(tv.string, try contents(a))
     }
+
+    func testReturnInsideHeadingStylesSuffixAsBody() throws {
+        let editor = RegressionEditor("## Hello world")
+        defer { editor.close() }
+        editor.caret("## Hello ".utf16.count)
+        editor.type("\n")
+        XCTAssertEqual(editor.text, "## Hello \nworld")
+        let storage = try XCTUnwrap(editor.tv.textStorage)
+        let start = (editor.text as NSString).range(of: "world").location
+        let font = try XCTUnwrap(storage.attribute(.font, at: start, effectiveRange: nil) as? NSFont)
+        XCTAssertEqual(font.pointSize, 16)
+    }
+
+    func testCopyDecodedImageToPrivatePasteboard() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let image = NSImage(size: NSSize(width: 100, height: 50), flipped: false) { rect in
+            NSColor.systemTeal.setFill()
+            rect.fill()
+            return true
+        }
+        try XCTUnwrap(ImageStore.pngData(image)).write(to: url)
+        let decoded = expectation(description: "Display bitmap ready")
+        ImageCache.shared.decode(at: url) { _ in decoded.fulfill() }
+        wait(for: [decoded], timeout: 5)
+        XCTAssertNotNil(ImageCache.shared.decodedImage(at: url))
+        let tv = TypeTextView(usingTextLayoutManager: false)
+        tv.documentBaseURL = url.deletingLastPathComponent()
+        let view = ImageBlockView(frame: .zero)
+        view.textView = tv
+        let spec = ImageSpec(alt: "", path: url.lastPathComponent, width: nil, displaySize: image.size)
+        XCTAssertEqual(tv.resolveImageURL(spec.path), url)
+        view.configure(image: try XCTUnwrap(tv.image(for: spec.path)), spec: spec, range: NSRange())
+        let board = NSPasteboard(name: .init("TypeTests.\(UUID())"))
+        defer { board.releaseGlobally() }
+        view.copyImage(to: board)
+        let copy = try XCTUnwrap(NSImage(pasteboard: board))
+        XCTAssertEqual(copy.size.width / copy.size.height, 2, accuracy: 0.01)
+    }
+
+    func testCaretOutsideBoardDoesNotInvalidateBoard() throws {
+        let editor = BoardKeys("Before\n\n<!-- board -->\n- Todo\n  - Card\n\nAfter\n")
+        defer { editor.close() }
+        let board = try XCTUnwrap(editor.tv.boardViews.first)
+        var invalidations = 0
+        let subscription = board.controller.objectWillChange.sink { invalidations += 1 }
+        defer { subscription.cancel() }
+        for i in 0..<40 {
+            editor.tv.setSelectedRange(NSRange(location: i % 6, length: 0))
+        }
+        XCTAssertEqual(invalidations, 0)
+        editor.tv.setSelectedRange(board.sourceRange)
+        XCTAssertTrue(board.controller.isSelected)
+        XCTAssertGreaterThan(invalidations, 0)
+    }
 }

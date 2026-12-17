@@ -286,6 +286,13 @@ final class ImageBlockView: NSView {
         if abs(bounds.width - startWidth) >= 1, let spec { textView?.commitImageWidth(Int(bounds.width), spec: spec, range: sourceRange) }
     }
 
+    /// Copy the original image even after its layer has switched to a decoded CGImage.
+    func copyImage(to pasteboard: NSPasteboard) {
+        guard let shownImage else { return }
+        pasteboard.clearContents()
+        pasteboard.writeObjects([shownImage])
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let spec, let tv = textView else { return nil }
         let menu = NSMenu()
@@ -293,10 +300,7 @@ final class ImageBlockView: NSView {
         menu.addItem(ClosureMenuItem(title: "Fit Width") { tv.commitImageWidth(Int(tv.columnWidth - spec.inset), spec: spec, range: self.sourceRange) })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem(title: "Copy Image") {
-            if let img = self.imageLayer.contents as? NSImage {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([img])
-            }
+            self.copyImage(to: .general)
         })
         if let url = tv.resolveImageURL(spec.path) {
             menu.addItem(ClosureMenuItem(title: "Open in Preview") { NSWorkspace.shared.open(url) })
