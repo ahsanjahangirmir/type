@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -246,6 +248,223 @@ class HelperScriptGuardTests(unittest.TestCase):
             for p in (lock_file, lock_file + ".gate"):
                 if os.path.exists(p):
                     os.remove(p)
+
+
+class HarnessScriptGuardTests(unittest.TestCase):
+    def _run(self, args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        merged = os.environ.copy()
+        if env:
+            merged.update(env)
+        return subprocess.run(args, capture_output=True, text=True, env=merged)
+
+    def _make_fake_app(self, root: str, bundle_id: str, with_doc_types: bool = False) -> str:
+        app = os.path.join(root, "FakeType.app")
+        contents = os.path.join(app, "Contents")
+        os.makedirs(contents, exist_ok=True)
+        plist: dict = {"CFBundleIdentifier": bundle_id, "CFBundleExecutable": "Type"}
+        if with_doc_types:
+            plist["CFBundleDocumentTypes"] = [{"CFBundleTypeName": "Markdown"}]
+        with open(os.path.join(contents, "Info.plist"), "wb") as fh:
+            plistlib.dump(plist, fh)
+        return app
+
+    def test_install_driver_refuses_main_checkout_and_git_worktree(self):
+        repo_root = os.path.dirname(os.path.dirname(PERF_DIR))
+        for target in ("/Users/ajm/Code/type", repo_root):
+            with self.subTest(target=target):
+                res = self._run([sys.executable, os.path.join(PERF_DIR, "install-driver.py"), target, "pr2"])
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("SAFETY REFUSAL", res.stderr)
+
+        tmp_git = tempfile.mkdtemp(prefix="type-perf-install-git-", dir="/tmp")
+        try:
+            os.mkdir(os.path.join(tmp_git, ".git"))
+            res = self._run([sys.executable, os.path.join(PERF_DIR, "install-driver.py"), tmp_git, "pr2"])
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("SAFETY REFUSAL", res.stderr)
+        finally:
+            shutil.rmtree(tmp_git, ignore_errors=True)
+
+    def test_build_perf_app_refuses_unsafe_derived_data_and_names(self):
+        build_sh = os.path.join(PERF_DIR, "build-perf-app.sh")
+        for bad_dd in ("build", "build-release", "~/Documents/dd"):
+            with self.subTest(dd=bad_dd):
+                res = self._run([build_sh, "pr2", "--derived-data", bad_dd])
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("SAFETY REFUSAL", res.stderr)
+
+        res_bad_name = self._run([build_sh, "../escape"])
+        self.assertNotEqual(res_bad_name.returncode, 0)
+        self.assertIn("SAFETY REFUSAL", res_bad_name.stderr)
+
+    def test_run_live_refuses_alpha_bundle_doctypes_documents_and_installed_app(self):
+        run_sh = os.path.join(PERF_DIR, "run-live.sh")
+        base = tempfile.mkdtemp(prefix="type-perf-run-guard-", dir="/tmp")
+        try:
+            lib = os.path.join(base, "lib")
+            os.makedirs(os.path.join(lib, "Large"))
+            script = os.path.join(base, "s.json")
+            with open(script, "w", encoding="utf-8") as fh:
+                json.dump([{"do": "go"}], fh)
+            out = os.path.join(base, "out.json")
+            good_app = self._make_fake_app(os.path.join(base, "good"), "com.ajm.type.perf.guard", False)
+            real_bid_app = self._make_fake_app(os.path.join(base, "realbid"), "com.ajm.type", False)
+            doctypes_app = self._make_fake_app(os.path.join(base, "doctypes"), "com.ajm.type.perf.guard", True)
+
+            # Opacity > 0.05 (env and CLI)
+            r1 = self._run([run_sh, lib, script, out, "--app", good_app], env={"LIVE_ALPHA": "0.06"})
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertIn("SAFETY REFUSAL", r1.stderr)
+
+            r2 = self._run([run_sh, lib, script, out, "--app", good_app, "--alpha", "0.2"])
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("SAFETY REFUSAL", r2.stderr)
+
+            # ~/Documents/Type library path
+            r3 = self._run([run_sh, "~/Documents/Type", script, out, "--app", good_app])
+            self.assertNotEqual(r3.returncode, 0)
+            self.assertIn("SAFETY REFUSAL", r3.stderr)
+
+            # /Applications/Type.app
+            r4 = self._run([run_sh, lib, script, out, "--app", "/Applications/Type.app"])
+            self.assertNotEqual(r4.returncode, 0)
+            self.assertIn("SAFETY REFUSAL", r4.stderr)
+
+            # App declaring real bundle ID com.ajm.type
+            r5 = self._run([run_sh, lib, script, out, "--app", real_bid_app])
+            self.assertNotEqual(r5.returncode, 0)
+            self.assertIn("SAFETY REFUSAL", r5.stderr)
+
+            # App that failed to strip CFBundleDocumentTypes
+            r6 = self._run([run_sh, lib, script, out, "--app", doctypes_app])
+            self.assertNotEqual(r6.returncode, 0)
+            self.assertIn("SAFETY REFUSAL", r6.stderr)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_cleanup_perf_refuses_installed_app_and_invalid_name(self):
+        cleanup_sh = os.path.join(PERF_DIR, "cleanup-perf.sh")
+        r1 = self._run([cleanup_sh, "pr2", "/Applications/Type.app"])
+        self.assertNotEqual(r1.returncode, 0)
+        self.assertIn("SAFETY REFUSAL", r1.stderr)
+
+        r2 = self._run([cleanup_sh, "com.ajm.type"])
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("SAFETY REFUSAL", r2.stderr)
+
+    def test_render_script_substitutes_defaults_and_overrides(self):
+        base = tempfile.mkdtemp(prefix="type-perf-render-test-", dir="/tmp")
+        try:
+            lib = os.path.join(base, "lib")
+            mklib.generate_synthetic(
+                lib, count=12, small_count=4, large_name="Large", small_name="Small", extra_name="Extra", seed=1
+            )
+            tpl = os.path.join(base, "tpl.json")
+            out = os.path.join(base, "out.json")
+            with open(tpl, "w", encoding="utf-8") as fh:
+                json.dump(
+                    [
+                        {"do": "go", "page": "{{SMALL_PAGE}}"},
+                        {"do": "go", "page": "{{LARGE_PAGE}}"},
+                        {"do": "type", "page": "{{PAGE_200KB}}"},
+                        {"do": "dropOnNotebook", "to": "{{EXTRA_NB}}"},
+                    ],
+                    fh,
+                )
+            res = self._run(
+                [sys.executable, os.path.join(PERF_DIR, "render-script.py"), tpl, lib, out, "--print-200kb"]
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "Extra/Perf 200 KB.md")
+            with open(out, encoding="utf-8") as fh:
+                rendered = json.load(fh)
+            self.assertTrue(rendered[0]["page"].startswith("Small/"))
+            self.assertTrue(rendered[1]["page"].startswith("Large/"))
+            self.assertEqual(rendered[2]["page"], "Extra/Perf 200 KB.md")
+            self.assertEqual(rendered[3]["to"], "Extra")
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_perf_driver_swift_enforces_all_safety_invariants(self):
+        driver_path = os.path.join(PERF_DIR, "PerfDriver.swift")
+        with open(driver_path, encoding="utf-8") as fh:
+            src = fh.read()
+
+        # Enforces bundle ID, opacity <= 0.05, explicit -libraryPath, ~/Documents refusal.
+        self.assertIn('perfBundlePrefix = "com.ajm.type.perf."', src)
+        self.assertIn("maxAllowedAlpha: Double = 0.05", src)
+        self.assertIn('label: "-libraryPath"', src)
+        self.assertIn('.appendingPathComponent("Documents")', src)
+        self.assertIn("w.ignoresMouseEvents = true", src)
+        self.assertIn("#selector(getter: NSWindow.canBecomeKey)", src)
+        self.assertIn("#selector(getter: NSWindow.canBecomeMain)", src)
+        self.assertIn("NSApp.setActivationPolicy(.accessory)", src)
+
+        # Must NEVER call focus-stealing APIs.
+        for forbidden in ("makeKey(", "makeKeyAndOrderFront(", "makeMain(", "NSApp.activate("):
+            self.assertNotIn(forbidden, src, f"PerfDriver.swift must never call {forbidden}")
+
+        # Must pass -libraryPath in run-live.sh.
+        with open(os.path.join(PERF_DIR, "run-live.sh"), encoding="utf-8") as fh:
+            run_src = fh.read()
+        self.assertIn('-libraryPath "$RUN/lib"', run_src)
+
+    def test_live_perf_binary_guards_when_app_provided(self):
+        app = os.environ.get("PERF_TEST_APP")
+        if not app:
+            return
+        exe = os.path.join(app, "Contents", "MacOS", "Type")
+        self.assertTrue(os.path.isfile(exe), f"Executable not found: {exe}")
+
+        base = tempfile.mkdtemp(prefix="type-perf-bin-guard-", dir="/tmp")
+        try:
+            script = os.path.join(base, "s.json")
+            out = os.path.join(base, "out.json")
+            with open(script, "w", encoding="utf-8") as fh:
+                json.dump([{"do": "go"}], fh)
+
+            # 1. Missing -libraryPath must exit 2 immediately.
+            r_missing = self._run(
+                [exe, "-TypePerfScript", script, "-TypePerfOut", out, "-TypePerfAlpha", "0.02"]
+            )
+            self.assertEqual(r_missing.returncode, 2, r_missing.stderr)
+            self.assertIn("PERF SAFETY REFUSAL", r_missing.stderr)
+
+            # 2. ~/Documents/Type libraryPath must exit 2 immediately.
+            r_docs = self._run(
+                [
+                    exe,
+                    "-libraryPath",
+                    os.path.expanduser("~/Documents/Type"),
+                    "-TypePerfScript",
+                    script,
+                    "-TypePerfOut",
+                    out,
+                    "-TypePerfAlpha",
+                    "0.02",
+                ]
+            )
+            self.assertEqual(r_docs.returncode, 2, r_docs.stderr)
+            self.assertIn("PERF SAFETY REFUSAL", r_docs.stderr)
+
+            # 3. Opacity > 0.05 must exit 2 immediately.
+            r_alpha = self._run(
+                [
+                    exe,
+                    "-libraryPath",
+                    base,
+                    "-TypePerfScript",
+                    script,
+                    "-TypePerfOut",
+                    out,
+                    "-TypePerfAlpha",
+                    "0.08",
+                ]
+            )
+            self.assertEqual(r_alpha.returncode, 2, r_alpha.stderr)
+            self.assertIn("PERF SAFETY REFUSAL", r_alpha.stderr)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
 
 
 if __name__ == "__main__":
