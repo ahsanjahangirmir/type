@@ -15,6 +15,7 @@ final class PageListModel {
         let urls: [URL]
         let inUse: [PageTag]
         let stamp: Int
+        let items: [PageGroups.Placed]
     }
 
     private var key: Key?
@@ -61,7 +62,8 @@ final class PageListModel {
         }
         let shown = PageGroups(pinned: filtered(all.pinned), rest: filtered(all.rest))
         let result = Lists(all: all, shown: shown, urls: shown.all.map(\.url),
-                           inUse: PageTag.allCases.filter { used.contains($0.rawValue) }, stamp: (value?.stamp ?? 0) + 1)
+                           inUse: PageTag.allCases.filter { used.contains($0.rawValue) }, stamp: (value?.stamp ?? 0) + 1,
+                           items: shown.placed())
         key = new
         value = result
         return result
