@@ -4,6 +4,8 @@ import AppKit
 /// SwiftUI wrapper around `TypeTextView`.
 struct EditorTextView: NSViewRepresentable {
     @Binding var text: String
+    var page: PageModel? = nil
+    var revision: Int = 0
     var config: EditorConfig
     var controller: EditorController
     /// Folder that relative image paths resolve against.
@@ -13,6 +15,12 @@ struct EditorTextView: NSViewRepresentable {
     /// Identifies the document shown. When it changes, the text view is reused
     /// and its contents swapped (much faster than building a new editor).
     var documentID: AnyHashable?
+    /// Stable key under which view state (caret, scroll, folds, zoom, parked diagram editor) is filed.
+    /// Defaults to `documentID` when nil; library pages pass their standardized file URL so a reused
+    /// `PageModel` address can never inherit another page's state.
+    var stateKey: AnyHashable? = nil
+
+    private var resolvedStateKey: AnyHashable? { stateKey ?? documentID }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -97,14 +105,30 @@ struct EditorTextView: NSViewRepresentable {
         scroll.onFindBarChange = { [weak controller] visible in
             MainActor.assumeIsolated { controller?.findBarChanged(visible: visible) }
         }
+        page?.activeEditors.add(tv)
         context.coordinator.documentID = documentID
+        context.coordinator.stateKey = resolvedStateKey
+        controller.onRelocateViewState = { [weak coordinator] oldPath, newPath in
+            coordinator?.relocateStateKey(fromPath: oldPath, toPath: newPath)
+        }
+        controller.onForgetViewState = { [weak coordinator] path in
+            guard let url = coordinator?.stateKey?.base as? URL else { return }
+            let current = url.standardizedFileURL.path
+            if current == path || current.hasPrefix(path + "/") { coordinator?.forgotten = true }
+        }
         context.coordinator.load(text, into: tv)
         context.coordinator.placeCaretForNewDocument(tv)
-        if let documentID {
+        if let key = resolvedStateKey {
+            context.coordinator.awaitingRestore = true
+            let staleDiagramID = controller.diagramEditor?.id
             // Rebuilt editor (e.g. after hiding the lists): put the caret and scroll back.
             DispatchQueue.main.async { [weak tv] in
-                guard let tv else { return }
-                context.coordinator.restoreViewState(for: documentID, in: tv)
+                guard let tv, context.coordinator.documentID == documentID else { return }
+                if let staleDiagramID, controller.diagramEditor?.id == staleDiagramID {
+                    controller.parkDiagramEditor()
+                }
+                context.coordinator.awaitingRestore = false
+                context.coordinator.restoreViewState(for: context.coordinator.stateKey ?? key, in: tv)
                 controller.documentLoaded()
             }
         }
@@ -118,16 +142,30 @@ struct EditorTextView: NSViewRepresentable {
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         guard let tv = scroll.documentView as? TypeTextView else { return }
+        coordinator.parent.page?.activeEditors.remove(tv)
         coordinator.saveViewState(of: tv)
+        guard coordinator.stateKey != nil else { return }
+        let controller = coordinator.parent.controller
+        DispatchQueue.main.async { [weak controller, weak tv] in
+            guard let controller, controller.textView == nil || controller.textView === tv else { return }
+            controller.parkDiagramEditor()
+        }
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let coordinator = context.coordinator
-        coordinator.parent = self
         guard let tv = scroll.documentView as? TypeTextView else { return }
+        if coordinator.parent.page !== page {
+            coordinator.parent.page?.activeEditors.remove(tv)
+            page?.activeEditors.add(tv)
+        }
+        coordinator.parent = self
         if controller.textView !== tv { controller.textView = tv }
+        let nextKey = resolvedStateKey
         if coordinator.documentID != documentID {
-            coordinator.switchDocument(to: documentID, text: text, baseURL: baseURL, in: tv)
+            coordinator.switchDocument(to: documentID, stateKey: nextKey, text: text, baseURL: baseURL, in: tv)
+        } else if coordinator.stateKey != nextKey {
+            coordinator.relocateStateKey(to: nextKey)
         }
         if tv.documentBaseURL != baseURL {
             tv.documentBaseURL = baseURL
@@ -155,6 +193,8 @@ struct EditorTextView: NSViewRepresentable {
         var isEditing = false
         private(set) var hasImages = false
         private var blocks = BlockRanges()
+        private var blockText: NSString = ""
+        private var pendingChanges = 0
         private var pendingEdit: NSRange?
         /// How much the text grew (or shrank) over the pending edit.
         private var pendingDelta = 0
@@ -165,17 +205,39 @@ struct EditorTextView: NSViewRepresentable {
         }
 
         var documentID: AnyHashable?
+        var stateKey: AnyHashable?
+        var awaitingRestore = false
+        var forgotten = false
 
         private var viewStates: [AnyHashable: EditorViewState] {
             get { MainActor.assumeIsolated { parent.controller.viewStates } }
             set { MainActor.assumeIsolated { parent.controller.viewStates = newValue } }
         }
 
-        func saveViewState(of tv: TypeTextView) {
-            guard let id = documentID, let clip = tv.enclosingScrollView?.contentView else { return }
-            viewStates[id] = MainActor.assumeIsolated {
+        func relocateStateKey(to nextKey: AnyHashable?) {
+            if let old = stateKey, let nextKey, old != nextKey, let saved = viewStates.removeValue(forKey: old) {
+                viewStates[nextKey] = saved
+            }
+            stateKey = nextKey
+        }
+
+        func relocateStateKey(fromPath oldPath: String, toPath newPath: String) {
+            guard let url = stateKey?.base as? URL,
+                  let dest = EditorController.relocatedURL(url, fromPath: oldPath, toPath: newPath) else { return }
+            stateKey = AnyHashable(dest)
+        }
+
+        func saveViewState(of tv: TypeTextView, switching: Bool = false) {
+            guard !forgotten, let key = stateKey,
+                  !awaitingRestore || (switching && viewStates[key] == nil),
+                  let clip = tv.enclosingScrollView?.contentView else { return }
+            if let url = key.base as? URL, !FileManager.default.fileExists(atPath: url.path) {
+                viewStates[key] = nil
+                return
+            }
+            viewStates[key] = MainActor.assumeIsolated {
                 EditorViewState(selection: tv.selectedRange(), scrollY: clip.bounds.origin.y, outline: tv.outlining.state,
-                                boards: tv.boardMemory, diagramEditor: parent.controller.diagramEditorToPark)
+                                boards: tv.boardMemory, diagramEditor: awaitingRestore ? nil : parent.controller.diagramEditorToPark)
             }
         }
 
@@ -203,19 +265,27 @@ struct EditorTextView: NSViewRepresentable {
 
         /// Shows another document in the same text view, remembering where the
         /// caret and scroll position were in the previous one.
-        func switchDocument(to id: AnyHashable?, text: String, baseURL: URL?, in tv: TypeTextView) {
+        func switchDocument(to id: AnyHashable?, stateKey nextKey: AnyHashable?, text: String, baseURL: URL?, in tv: TypeTextView) {
             guard let scroll = tv.enclosingScrollView else { return }
-            saveViewState(of: tv)
+            saveViewState(of: tv, switching: true)
             // An open diagram editor stays with its page (saved above, nothing written): it reopens there.
             MainActor.assumeIsolated { parent.controller.parkDiagramEditor() }
             documentID = id
+            stateKey = nextKey
+            awaitingRestore = false
+            forgotten = false
             tv.breakUndoCoalescing()
-            MainActor.assumeIsolated { parent.controller.cancelSlash() }
+            MainActor.assumeIsolated {
+                parent.controller.cancelSlash()
+                // Clear the previous page's zoom and folds before resetting the caret to 0,
+                // otherwise setSelectedRange(0) is clamped into the old zoomed section.
+                tv.resetOutline()
+                tv.resetBoards()
+            }
             tv.documentBaseURL = baseURL
             tv.setSelectedRange(NSRange(location: 0, length: 0))
-            MainActor.assumeIsolated { tv.resetBoards() }
-            load(text, into: tv)
-            if id == nil || !restoreViewState(for: id!, in: tv) {
+            load(text, into: tv, resetSelection: true)
+            if nextKey == nil || !restoreViewState(for: nextKey!, in: tv) {
                 placeCaretForNewDocument(tv)
                 scroll.contentView.scroll(to: NSPoint(x: 0, y: -scroll.contentInsets.top))
                 scroll.reflectScrolledClipView(scroll.contentView)
@@ -234,10 +304,13 @@ struct EditorTextView: NSViewRepresentable {
             }
         }
 
-        func load(_ text: String, into tv: TypeTextView) {
-            let selection = tv.selectedRange()
+        func load(_ text: String, into tv: TypeTextView, resetSelection: Bool = false) {
+            let selection = resetSelection ? NSRange(location: 0, length: 0) : tv.selectedRange()
             tv.resetTypingEffects()
-            MainActor.assumeIsolated { tv.resetOutline() }
+            MainActor.assumeIsolated {
+                parent.controller.documentWillLoad()
+                tv.resetOutline()
+            }
             tv.string = text
             tv.bodyAttributes = styler.baseAttributes
             restyle(tv, range: nil)
@@ -249,7 +322,16 @@ struct EditorTextView: NSViewRepresentable {
 
         func restyle(_ tv: TypeTextView, range: NSRange?, delta: Int? = nil) {
             guard let storage = tv.textStorage else { return }
-            let newBlocks = MarkdownStyler.scanBlocks(storage.string as NSString)
+            let text = storage.string as NSString
+            let newBlocks: BlockRanges
+            if let range, let delta, pendingChanges == 1,
+               let edit = BlockRanges.LocalEdit(from: blockText, to: text, range: range, delta: delta) {
+                newBlocks = blocks.updating(edit)
+            } else {
+                newBlocks = MarkdownStyler.scanBlocks(text)
+            }
+            blockText = text
+            pendingChanges = 0
             var target = range
             if let r = range, newBlocks.code.count != blocks.code.count || newBlocks.comments.count != blocks.comments.count
                 || newBlocks.intersects(r) || blocks.intersects(r) {
@@ -293,6 +375,7 @@ struct EditorTextView: NSViewRepresentable {
         func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions, range editedRange: NSRange, changeInLength delta: Int) {
             guard editedMask.contains(.editedCharacters) else { return }
             pendingEdit = pendingEdit.map { NSUnionRange($0, editedRange) } ?? editedRange
+            pendingChanges += 1
             pendingDelta += delta
         }
 
@@ -314,9 +397,13 @@ struct EditorTextView: NSViewRepresentable {
                 restyle(tv, range: clamped, delta: delta)
             }
             isEditing = true
-            parent.text = tv.string
-            isEditing = false
             let text = tv.string
+            if let page = parent.page {
+                MainActor.assumeIsolated { page.edited(text, by: tv) }
+            } else {
+                parent.text = text
+            }
+            isEditing = false
             Task { @MainActor in
                 self.parent.controller.scheduleAnalysis(text)
                 self.parent.controller.updateSlash()

@@ -1,0 +1,11 @@
+[
+  { "do": "go", "page": "{{LARGE_PAGE}}" },
+  { "do": "toggleList", "count": 6, "label": "Large: notebook list" },
+  { "do": "reorder", "count": 4, "distance": 560, "label": "Large: reorder" },
+  { "do": "openPages", "count": 10, "seed": 2, "label": "Large: open page" },
+  { "do": "holdArrow", "count": 40, "hz": 30, "label": "Large: hold Down at 30/s" },
+  { "do": "tagFilter", "count": 4, "label": "Large: tag filter" },
+  { "do": "scrollSidebar", "count": 2, "speed": 6000, "cap": 4, "label": "Large: flick the sidebar" },
+  { "do": "type", "page": "{{LARGE_PAGE}}", "count": 120, "hz": 12, "label": "Large: typing, typical page" },
+  { "do": "type", "page": "{{PAGE_200KB}}", "count": 120, "hz": 12, "label": "Typing, 200 KB page" }
+]

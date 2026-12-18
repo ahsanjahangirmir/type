@@ -31,17 +31,23 @@ final class PageDirectory {
     /// The notebooks in the order the sidebar shows them.
     var notebookOrder: [URL] { AppSettings.shared.ordered(library.notebooks).map(\.url) }
 
+    private var built: (version: Int, order: [URL], titles: [URL: String])?
+
     /// Reads the listing again. Posts `pageTitlesChanged` when a title came or went.
     func rebuild() {
+        let order = notebookOrder
+        let titles = library.openModelsByURL.mapValues(\.title)
+        if let built, built.version == library.pagesVersion, built.order == order, built.titles == titles { return }
+        built = (library.pagesVersion, order, titles)
         var list: [LinkablePage] = []
-        for notebook in notebookOrder {
-            for page in library.pages[notebook.standardizedFileURL] ?? [] {
-                let title = library.openModel(for: page.url)?.title ?? page.title
-                list.append(LinkablePage(url: page.url, notebook: notebook.standardizedFileURL, title: title, modified: page.modified))
+        for notebook in order {
+            for page in library.pages[notebook] ?? [] {
+                let title = titles[page.url] ?? page.title
+                list.append(LinkablePage(url: page.url, notebook: notebook, title: title, modified: page.modified))
             }
         }
         pages = list
-        resolver = PageLinkResolver(pages: list, notebookOrder: notebookOrder)
+        resolver = PageLinkResolver(pages: list, notebookOrder: order)
         let keys = Dictionary(list.map { ($0.url, PageLinks.key($0.title)) }, uniquingKeysWith: { a, _ in a })
         if keys != titleKeys {
             titleKeys = keys
@@ -69,7 +75,8 @@ final class PageDirectory {
 
     /// What reading every page needs, gathered on the main actor: open pages' live text, the rest read later.
     func pendingDocuments() -> [(page: LinkablePage, live: String?)] {
-        pages.map { ($0, library.openModel(for: $0.url)?.text) }
+        let open = library.openModelsByURL
+        return pages.map { ($0, open[$0.url]?.text) }
     }
 
     /// Reads the pages gathered by `pendingDocuments` (off the main actor).

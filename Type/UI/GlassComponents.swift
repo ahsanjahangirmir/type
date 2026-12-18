@@ -27,8 +27,8 @@ struct StatusPill: View {
                 Text(summary)
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .contentTransition(.numericText())
-                    .animation(Motion.animation(.snappy), value: stats.words)
+                    .contentTransition(controller.rollsWordCount ? .numericText() : .identity)
+                    .animation(controller.rollsWordCount ? Motion.animation(.snappy) : nil, value: stats.words)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 9)

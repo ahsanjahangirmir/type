@@ -12,13 +12,14 @@ final class PageArrangement: ObservableObject {
     static let pinsKey = "pinnedPages"
 
     private let defaults: UserDefaults
+    private(set) var version = 0
     /// Notebook path → the sort picked for it in the sidebar. A notebook with none uses the
     /// default in Settings.
-    @Published private(set) var sorts: [String: String]
+    @Published private(set) var sorts: [String: String] { didSet { version += 1 } }
     /// Notebook path → its pages' file names in the order they were arranged by hand.
-    @Published private(set) var orders: [String: [String]]
+    @Published private(set) var orders: [String: [String]] { didSet { version += 1 } }
     /// Paths of pinned pages.
-    @Published private(set) var pins: Set<String>
+    @Published private(set) var pins: Set<String> { didSet { version += 1 } }
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
@@ -53,14 +54,14 @@ final class PageArrangement: ObservableObject {
 
     /// Arranges the notebook's pages in `pages`' order and shows them that way (Manual).
     func arrange(_ pages: [URL], in notebook: URL) {
+        arrange(names: pages.map(Self.name), in: notebook)
+    }
+
+    func arrange(names: [String], in notebook: URL) {
         let key = Self.path(notebook)
-        var all = orders
-        all[key] = pages.map(Self.name)
-        var allSorts = sorts
-        allSorts[key] = PageSort.manual.rawValue
-        guard all != orders || allSorts != sorts else { return }
-        orders = all
-        sorts = allSorts
+        guard orders[key] != names || sorts[key] != PageSort.manual.rawValue else { return }
+        orders[key] = names
+        if sorts[key] != PageSort.manual.rawValue { sorts[key] = PageSort.manual.rawValue }
         persist()
     }
 
@@ -68,11 +69,16 @@ final class PageArrangement: ObservableObject {
     /// come first, newest first.
     nonisolated static func manuallyOrdered(_ pages: [PageInfo], by order: [String]) -> [PageInfo] {
         let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-        let arranged = pages.filter { rank[$0.url.lastPathComponent] != nil }
-            .sorted { rank[$0.url.lastPathComponent]! < rank[$1.url.lastPathComponent]! }
-        let fresh = pages.filter { rank[$0.url.lastPathComponent] == nil }
-            .sorted { $0.modified != $1.modified ? $0.modified > $1.modified : $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        return fresh + arranged
+        var arranged: [(Int, PageInfo)] = []
+        var fresh: [PageInfo] = []
+        for page in pages {
+            if let index = rank[page.name] { arranged.append((index, page)) }
+            else { fresh.append(page) }
+        }
+        fresh.sort {
+            $0.modified != $1.modified ? $0.modified > $1.modified : $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
+        return fresh + arranged.sorted { $0.0 < $1.0 }.map(\.1)
     }
 
     // MARK: Pins

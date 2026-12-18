@@ -64,7 +64,8 @@ final class PageTags: ObservableObject {
 
     private let defaults: UserDefaults
     /// Page path → its tags' raw values, in `PageTag` order.
-    @Published private(set) var byPath: [String: [String]]
+    @Published private(set) var byPath: [String: [String]] { didSet { version += 1 } }
+    private(set) var version = 0
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
@@ -75,7 +76,11 @@ final class PageTags: ObservableObject {
 
     /// The page's tags, in Finder's order.
     func tags(for url: URL) -> [PageTag] {
-        let raw = Set(byPath[Self.path(url)] ?? [])
+        tags(path: Self.path(url))
+    }
+
+    func tags(path: String) -> [PageTag] {
+        guard let raw = byPath[path] else { return [] }
         return PageTag.allCases.filter { raw.contains($0.rawValue) }
     }
 

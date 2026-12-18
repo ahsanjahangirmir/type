@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Combine
 
 struct Notebook: Identifiable, Hashable {
     let url: URL
@@ -13,6 +14,17 @@ struct PageInfo: Identifiable, Hashable {
     let modified: Date
     /// Text of the page's first heading, if it has one.
     let heading: String?
+    /// Reused by the sidebar for sorting and matching stored pins and tags.
+    let name: String
+    let path: String
+
+    init(url: URL, modified: Date, heading: String?) {
+        self.url = url
+        self.modified = modified
+        self.heading = heading
+        name = url.lastPathComponent
+        path = url.standardizedFileURL.path
+    }
     var id: URL { url }
     var fileName: String { url.deletingPathExtension().lastPathComponent }
     /// Pages are named by their first heading (like OneNote), falling back to the file name.
@@ -29,7 +41,9 @@ final class LibraryStore: ObservableObject {
 
     @Published private(set) var rootURL: URL
     @Published private(set) var notebooks: [Notebook] = []
-    @Published private(set) var pages: [URL: [PageInfo]] = [:]
+    @Published private(set) var pages: [URL: [PageInfo]] = [:] { didSet { pagesVersion += 1 } }
+    private(set) var pagesVersion = 0
+    private var activation: AnyCancellable?
 
     private let openPages = NSMapTable<NSURL, PageModel>.strongToWeakObjects()
     private var watcher: DirectoryWatcher?
@@ -59,6 +73,10 @@ final class LibraryStore: ObservableObject {
         prepareRoot()
         refresh()
         startWatching()
+        if watch, !AppSettings.isTestHost {
+            activation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+                .sink { [weak self] _ in self?.externalChange([], mustScan: true) }
+        }
     }
 
     func setRoot(_ url: URL) {
@@ -71,20 +89,30 @@ final class LibraryStore: ObservableObject {
 
     private func startWatching() {
         guard watch else { return }
-        watcher = DirectoryWatcher(url: rootURL) { [weak self] paths in
-            Task { @MainActor in self?.externalChange(paths) }
+        watcher = DirectoryWatcher(url: rootURL) { [weak self] paths, mustScan in
+            Task { @MainActor in self?.externalChange(paths, mustScan: mustScan) }
         }
     }
 
     /// Reacts to file system events. Our own autosaves are skipped (they would
     /// otherwise rescan the whole library on every pause in typing, and re-sort
     /// the open page to the top of the list while it is being written).
-    func externalChange(_ paths: [String]) {
-        guard paths.contains(where: { !isOwnWrite($0) }) else { return }
+    func externalChange(_ paths: [String], mustScan: Bool = false) {
+        guard mustScan || paths.contains(where: { affectsListing($0) && !isOwnWrite($0) }) else { return }
         refreshInBackground()
         for case let page as PageModel in openPages.objectEnumerator()?.allObjects ?? [] {
             if fm.fileExists(atPath: page.url.path) { page.reloadIfChangedOnDisk() }
         }
+    }
+
+    /// Keep root and notebook events, even for folders whose names have extensions.
+    private func affectsListing(_ path: String) -> Bool {
+        let root = rootURL.standardizedFileURL.path
+        let file = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard file.hasPrefix(root + "/") else { return true }
+        let parts = file.dropFirst(root.count + 1).split(separator: "/")
+        guard !parts.contains(where: { $0.hasPrefix(".") }) else { return false }
+        return parts.count < 2 || (parts.count == 2 && FolderListing.isPage(String(parts[1])))
     }
 
     /// Whether an event at `path` is the echo of a page saving itself: the
@@ -109,18 +137,71 @@ final class LibraryStore: ObservableObject {
 
     func refresh() {
         scanGeneration += 1
+        rescanRequested = false
         apply(scanner.scan(root: rootURL))
+    }
+
+    private(set) var scanning = false
+    private var rescanRequested = false
+    private(set) var backgroundScanCount = 0
+
+    /// Update known page paths only. Compare against the original listing even when
+    /// the old path of a rename is processed before its destination.
+    func refresh(changed urls: [URL]) {
+        var updated = pages
+        var counts: [URL: Int] = [:]
+        for url in Set(urls.map(\.standardizedFileURL)) {
+            let notebook = url.deletingLastPathComponent().standardizedFileURL
+            guard var list = updated[notebook], let original = pages[notebook] else { refresh(); return }
+            let index = list.firstIndex { $0.url == url }
+            let name = url.lastPathComponent
+            let exact = index.map { list[$0].name.utf8.elementsEqual(name.utf8) } ?? false
+            if !exact, original.contains(where: {
+                $0.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+            }) {
+                refresh()
+                return
+            }
+            if FolderListing.isPage(name), let modified = FolderListing.date(of: url.path, visibleOnly: true) {
+                if let index, list[index].modified == modified { continue }
+                let row = PageInfo(url: url, modified: modified, heading: FolderListing.heading(of: url))
+                if let index { list[index] = row }
+                else { list.insert(row, at: list.firstIndex { $0.name > name } ?? list.count) }
+            } else if let index {
+                list.remove(at: index)
+            } else { continue }
+            updated[notebook] = list
+            counts[notebook] = list.count
+        }
+        guard !counts.isEmpty else { return }
+        // An older background snapshot must never overwrite a local change.
+        if scanning { refreshInBackground() }
+        let revised = notebooks.map { Notebook(url: $0.url, pageCount: counts[$0.url] ?? $0.pageCount) }
+        if revised != notebooks { notebooks = revised }
+        pages = updated
     }
 
     /// Rebuilds the listing off the main thread (headings are read from disk).
     private func refreshInBackground() {
         scanGeneration += 1
+        guard !scanning else {
+            rescanRequested = true
+            return
+        }
+        scanning = true
+        backgroundScanCount += 1
         let generation = scanGeneration, root = rootURL, scanner = scanner
         Task.detached(priority: .utility) {
             let result = scanner.scan(root: root)
             await MainActor.run { [weak self] in
-                guard let self, generation == self.scanGeneration else { return }
-                self.apply(result)
+                guard let self else { return }
+                self.scanning = false
+                if self.rescanRequested {
+                    self.rescanRequested = false
+                    self.refreshInBackground()
+                } else if generation == self.scanGeneration {
+                    self.apply(result)
+                }
             }
         }
     }
@@ -170,7 +251,12 @@ final class LibraryStore: ObservableObject {
             let skip = frontMatterLength(in: text as NSString)
             if skip > 0 { body = Substring((text as NSString).substring(from: skip)) }
         }
-        for line in body.split(separator: "\n", omittingEmptySubsequences: false).prefix(400) {
+        // Stop at the first heading without splitting the rest of a long page.
+        for _ in 0..<400 {
+            guard !body.isEmpty else { break }
+            let end = body.firstIndex(of: "\n") ?? body.endIndex
+            let line = body[..<end]
+            body = body[end...].dropFirst()
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { inFence.toggle(); continue }
             guard !inFence, trimmed.hasPrefix("#") else { continue }
@@ -213,16 +299,29 @@ final class LibraryStore: ObservableObject {
 
     // MARK: Open pages
 
-    /// The shared model for a page (one per file, across all windows).
+    var openModelsByURL: [URL: PageModel] {
+        Dictionary(openModels.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
     /// The page's model when it is already loaded (its text may be newer than the file).
     func openModel(for url: URL) -> PageModel? {
         openPages.object(forKey: url.standardizedFileURL as NSURL)
     }
 
     func page(for url: URL) -> PageModel {
-        let key = url.standardizedFileURL as NSURL
+        var standard = url.standardizedFileURL
+        // A window may still refer to a previous spelling. Only redirect it
+        // when both paths actually identify the same file on this volume.
+        if renames[standard] != nil,
+           let rows = pages[standard.deletingLastPathComponent().standardizedFileURL],
+           let row = rows.first(where: { $0.name.caseInsensitiveCompare(standard.lastPathComponent) == .orderedSame }),
+           row.url != standard, let oldID = Self.fileIdentity(of: standard),
+           oldID.isEqual(Self.fileIdentity(of: row.url)) {
+            standard = row.url
+        }
+        let key = standard as NSURL
         if let existing = openPages.object(forKey: key) { return existing }
-        let model = PageModel(url: url.standardizedFileURL)
+        let model = PageModel(url: standard)
         openPages.setObject(model, forKey: key)
         return model
     }
@@ -241,6 +340,7 @@ final class LibraryStore: ObservableObject {
             page.didMove(to: moved)
             openPages.setObject(page, forKey: moved as NSURL)
         }
+        WindowNavigation.relocateAll(from: old, to: new)
     }
 
     // MARK: Notebooks
@@ -275,6 +375,7 @@ final class LibraryStore: ObservableObject {
         if let trashed = try trash(url) { tags.move(from: url, to: trashed) } else { tags.forget(url) }
         arrangement.forgetNotebook(url)
         forget(doomed)
+        WindowNavigation.forgetViewState(for: url)
         refresh()
     }
 
@@ -285,15 +386,20 @@ final class LibraryStore: ObservableObject {
         let url = uniqueURL(in: notebook, base: Self.sanitize(title, fallback: "Untitled"), ext: "md")
         try Data(text.utf8).write(to: url, options: .withoutOverwriting)
         tags.forget(url)  // a new page starts untagged, whatever was once at its path
+        WindowNavigation.forgetViewState(for: url)
         arrangement.pageCreated(url)
-        refresh()
+        refresh(changed: [url])
         return url.standardizedFileURL
     }
 
     @discardableResult
     func renamePage(_ url: URL, to title: String) throws -> URL {
         let base = Self.sanitize(title, fallback: url.deletingPathExtension().lastPathComponent)
-        guard base != url.deletingPathExtension().lastPathComponent else { return url }
+        let current = url.deletingPathExtension().lastPathComponent
+        if base == current {
+            if !base.utf8.elementsEqual(current.utf8) { refresh() }
+            return url
+        }
         page(for: url).saveNow()
         let dest = uniqueURL(in: url.deletingLastPathComponent(), base: base, ext: url.pathExtension.isEmpty ? "md" : url.pathExtension, excluding: url)
         guard dest.standardizedFileURL.path != url.standardizedFileURL.path else { return url }
@@ -303,7 +409,7 @@ final class LibraryStore: ObservableObject {
         arrangement.pageRenamed(from: url, to: dest)
         reassignOpenPages(from: url, to: dest)
         renames[url.standardizedFileURL] = dest.standardizedFileURL
-        refresh()
+        refresh(changed: [url, dest])
         return dest.standardizedFileURL
     }
 
@@ -323,7 +429,7 @@ final class LibraryStore: ObservableObject {
             try? Data(rewritten.utf8).write(to: dest, options: .atomic)
             openPages.object(forKey: dest.standardizedFileURL as NSURL)?.load()
         }
-        refresh()
+        refresh(changed: [url, dest])
         return dest.standardizedFileURL
     }
 
@@ -333,8 +439,9 @@ final class LibraryStore: ObservableObject {
         let dest = uniqueURL(in: url.deletingLastPathComponent(), base: url.deletingPathExtension().lastPathComponent + " copy", ext: url.pathExtension.isEmpty ? "md" : url.pathExtension)
         try fm.copyItem(at: url, to: dest)
         tags.copy(from: url, to: dest)
+        WindowNavigation.forgetViewState(for: dest)
         arrangement.pageCopied(from: url, to: dest)
-        refresh()
+        refresh(changed: [url, dest])
         return dest.standardizedFileURL
     }
 
@@ -349,7 +456,8 @@ final class LibraryStore: ObservableObject {
         if let trashed { tags.move(from: url, to: trashed) } else { tags.forget(url) }
         arrangement.pageTrashed(url, to: trashed)
         forget(doomed)
-        refresh()
+        WindowNavigation.forgetViewState(for: url)
+        refresh(changed: [url])
         return trashed
     }
 
@@ -375,7 +483,7 @@ final class LibraryStore: ObservableObject {
         try fm.moveItem(at: trashed, to: dest)
         tags.move(from: trashed, to: dest)
         arrangement.pageRestored(from: trashed, to: dest)
-        refresh()
+        refresh(changed: [dest])
         return dest.standardizedFileURL
     }
 
@@ -490,32 +598,78 @@ final class LibraryScanner: @unchecked Sendable {
         var pages: [URL: [PageInfo]]
     }
 
-    private var headings: [URL: (modified: Date, heading: String?)] = [:]
+    private var rows: [URL: [String: PageInfo]] = [:]
     private let lock = NSLock()
 
     func scan(root: URL) -> Result {
         let fm = FileManager.default
         let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey], options: [.skipsHiddenFiles])) ?? []
+        let previous = lock.withLock { rows }
         var pages: [URL: [PageInfo]] = [:]
         var notebooks: [Notebook] = []
-        var seen: [URL: (modified: Date, heading: String?)] = [:]
+        var seen: [URL: [String: PageInfo]] = [:]
         for dir in dirs {
             let values = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
             guard values?.isDirectory == true, values?.isPackage != true else { continue }
-            let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []
-            let list = files.filter { LibraryStore.pageExtensions.contains($0.pathExtension.lowercased()) }.map { file -> PageInfo in
-                let url = file.standardizedFileURL
-                let modified = PageModel.modificationDate(url) ?? .distantPast
-                lock.lock(); let cached = headings[url]; lock.unlock()
-                let heading = cached?.modified == modified ? cached?.heading : LibraryStore.heading(of: url)
-                seen[url] = (modified, heading)
-                return PageInfo(url: url, modified: modified, heading: heading)
+            let notebook = dir.standardizedFileURL
+            let known = previous[notebook] ?? [:]
+            var list: [PageInfo] = []
+            var current: [String: PageInfo] = [:]
+            let path = notebook.path
+            let names = (try? fm.contentsOfDirectory(atPath: path)) ?? []
+            for name in names.filter(FolderListing.isPage).sorted() {
+                guard let date = FolderListing.date(of: path + "/" + name, visibleOnly: true) else { continue }
+                let row: PageInfo
+                // Swift strings compare equal across normalization forms. URLs can differ.
+                if let old = known[name], old.modified == date, old.name.utf8.elementsEqual(name.utf8) {
+                    row = old
+                } else {
+                    let url = notebook.appendingPathComponent(name, isDirectory: false).standardizedFileURL
+                    row = PageInfo(url: url, modified: date, heading: FolderListing.heading(of: url))
+                }
+                current[name] = row
+                list.append(row)
             }
-            pages[dir.standardizedFileURL] = list
-            notebooks.append(Notebook(url: dir.standardizedFileURL, pageCount: list.count))
+            seen[notebook] = current
+            pages[notebook] = list
+            notebooks.append(Notebook(url: notebook, pageCount: list.count))
         }
         notebooks.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        lock.lock(); headings = seen; lock.unlock()
+        lock.withLock { rows = seen }
         return Result(notebooks: notebooks, pages: pages)
     }
+}
+
+enum FolderListing {
+    static func isPage(_ name: String) -> Bool {
+        !name.hasPrefix(".") && LibraryStore.pageExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    static func date(of path: String, visibleOnly: Bool = false) -> Date? {
+        var info = stat()
+        guard lstat(path, &info) == 0, !visibleOnly || info.st_flags & UInt32(UF_HIDDEN) == 0 else { return nil }
+        let time = info.st_mtimespec
+        return Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
+    }
+
+    /// A complete, plain ASCII first line needs no Markdown parsing. Delegate
+    /// markup, Unicode, malformed bytes and partial lines to the original reader.
+    static func heading(of url: URL) -> String? {
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var bytes = [UInt8](repeating: 0, count: 4096)
+        let count = read(fd, &bytes, bytes.count)
+        if count > 3, bytes[0] == 35, bytes[1] == 32,
+           let end = bytes[..<count].firstIndex(of: 10) {
+            let title = bytes[2..<end]
+            if title.allSatisfy({ plain.contains($0) }) {
+                let text = String(decoding: title, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+                if !text.isEmpty { return text }
+            }
+        }
+        return LibraryStore.heading(of: url)
+    }
+
+    private static let plain = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,:;()-".utf8)
 }

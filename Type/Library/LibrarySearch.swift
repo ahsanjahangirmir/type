@@ -198,9 +198,12 @@ final class LibrarySearchCache: @unchecked Sendable {
         lock.lock()
         if let entry = entries[url], entry.modified == modified { lock.unlock(); return entry.text }
         lock.unlock()
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        let markdown = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-        let text = LibrarySearch.plainText(markdown)
+        let result: String? = autoreleasepool {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            let markdown = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            return LibrarySearch.plainText(markdown)
+        }
+        guard let text = result else { return nil }
         lock.lock()
         entries[url] = (modified, text)
         lock.unlock()
